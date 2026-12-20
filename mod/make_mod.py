@@ -99,8 +99,33 @@ RIGHT_STILL = 221
 # ArmR bone group turned into Root alone (its one other user, the right arm of the menu's hot and cold idle, loses it)
 CLIMB_STILL, CLIMB_GROUP = 225, 'ArmR'
 # (blender: (his unarmed bool selector, its two leaves for up and down, the flat clip, uphill, downhill); see main)
+# Standing with his weapon out: Link's own armed idles (the menu's plain idle held the sword 30 deg off in his hand and
+# his hand 50 deg off yours, measured: the weapon bone is the clip's). His idle's first node is a bool selector on
+# "Carrying" (the menu's "holding a pile of items" pose, which he never needs); it reads IsAttachedWeapon now (his
+# weapons out, which the patch writes every frame; the game writes Carrying too, and on it the armed idle only showed
+# after a fresh start of his body command, measured), and its true side goes to a float selector of
+# that pose, now on Temperature, which the patch writes while he stands armed: the weapon's kind, +10 fused. Six cases,
+# as the climbs' selector (a seventh crashed the game).
+ARMED_WAIT, WAIT_PICK = 207, 336
+DIVE_BOOL = 'Burning'   # (his high dive, under his fall: see main)
+# Link has no whole-body armed idle: he plays Nml_Wait with both arms from these arm poses (his own tree, by WeaponType).
+# (Made-up names here, "Sword_Wait" etc., aren't clips at all: a leaf with no clip plays nothing and he froze in the last
+# pose he had, mid-stride after a walk, measured. Every name this script writes is checked against the clips now.)
+WAITS = ((2001.0, 'A_Pose_Sword_Wait'), (2002.0, 'A_Pose_Lsword_Wait'), (2003.0, 'A_Pose_Spear_Wait'),
+         (2011.0, 'A_Pose_Sword_Build_Wait'), (2012.0, 'A_Pose_Lsword_Build_Wait'))
 SLOPES = {170: (223, (171, 173), 'Nml_Move_Walk', 'Nml_Move_Walk_Slope_U45', None),
           174: (226, (175, 177), 'Nml_Move_Run', 'Nml_Move_Run_Slope_U45', None)}
+
+
+def children(node):
+    """A node's child nodes (not its frame controls)."""
+    out = []
+    for child in node.get('Body', {}).get('Child Nodes', []) or []:
+        if isinstance(child, int):
+            out.append(child)
+        elif isinstance(child, dict):   # (a bool selector's are {'Condition True': n}, {'Condition False': n})
+            out += [v for k, v in child.items() if k in ('Node Index', 'Condition True', 'Condition False') and isinstance(v, int)]
+    return out
 
 
 def reached(doc):
@@ -113,11 +138,7 @@ def reached(doc):
             continue
         seen.add(i)
         body = nodes[i].get('Body', {})
-        for child in body.get('Child Nodes', []):
-            if isinstance(child, int):
-                todo.append(child)
-            elif isinstance(child, dict):   # (a bool selector's are {'Condition True': n}, {'Condition False': n})
-                todo += [v for k, v in child.items() if k in ('Node Index', 'Condition True', 'Condition False') and isinstance(v, int)]
+        todo += children(nodes[i])
         for control in body.get('Frame Controls', []) or []:
             if isinstance(control, int):
                 todo.append(control)
@@ -317,10 +338,42 @@ def main():
     # bones took the swim clip's tilt away, and he swam upright, arms and face up (seen). Treading water stays under it
     # (without, its own root bones sank him, seen)
     water = pickers[6]
-    pick(water, F, ROOT, STILL)
+    # (on "Burning", which the patch writes with WeaponFire, and for his high dive too: its clip tips him head first in its
+    # root bones, and under the blender he dived upright, measured)
+    pick(water, DIVE_BOOL, ROOT, STILL)
     next(c for c in doc['Commands'] if c['Name'] == 'PauseMenuWait')['Node Index'] = water['Node Index']
     if (taken & {n['Node Index'] for n in (guard, shield, shield2, fire, fire2, fire3, water)} | ({CLIMB_PICK, RIGHT_STILL, CLIMB_STILL} & taken)) or ROOT in reached({'Nodes': doc['Nodes'], 'Commands': [{'Node Index': guard['Node Index']}]}):
         sys.exit('the loops would loop back into his tree')
+    carry, pick_wait = nodes.get(ARMED_WAIT, {}), nodes.get(WAIT_PICK, {})
+    true = next((c for c in carry.get('Body', {}).get('Child Nodes', []) if 'Condition True' in c), None)
+    parents = [n['Node Index'] for n in doc['Nodes'] if WAIT_PICK in children(n)]
+    if (carry.get('Node Type') != 'BoolSelector' or carry['Body']['Parameter'].get('Blackboard Index') != bools.index('Carrying') or
+            true is None or pick_wait.get('Node Type') != 'FloatSelector' or len(pick_wait['Body']['Child Nodes']) != 4 or
+            'Default' not in pick_wait['Body']['Child Nodes'][3] or parents != [true['Condition True']]):
+        sys.exit('no free selector for his armed idle: not the 1.4.3 ASB?')
+    sword = clip(WAITS[0][1])
+    pick_wait['Body']['Parameter'] = {'Blackboard Index': 0, 'Type': 'float', 'Select Flag': 'SelectOnUpdate'}
+    pick_wait['Body']['Child Nodes'] = ([{'Condition Min': t - 0.5, 'Condition Max': t + 0.5, 'Node Index': sword if name == WAITS[0][1] else clip(name)}
+                                         for t, name in WAITS] + [{'Default': pick_wait['Body']['Child Nodes'][3]['Default'], 'Node Index': sword}])
+    true['Condition True'] = WAIT_PICK
+    carry['Body']['Parameter'] = {'Blackboard Index': bools.index('IsAttachedWeapon'), 'Type': 'bool', 'Select Flag': 'SelectOnUpdate'}
+    # His high dive into water (Link's WaterDiveJump: Swim_Dive_St once, at 0.55, then held): his fall, with "Burning" (which
+    # the menu never needs) on, while he drops 6.5 m+ into water. Its selector is one the armed idle above set free (the
+    # menu's carry poses); its leaf keeps a frame controller of its own, which plays the clip once (stripped, it would loop
+    # and throw his arms forward again every second)
+    now = reached(doc)
+    dive = next((n for n in doc['Nodes'] if n['Node Type'] == 'BoolSelector' and n['Node Index'] not in now), None)
+    held = next((n for n in clips if any(nodes[c]['Node Type'] == 'FrameController' for c in n['Body'].get('Frame Controls') or [])), None)
+    if dive is None or held is None or held['Node Index'] in now:
+        sys.exit('no free selector and clip for his dive: not the 1.4.3 ASB?')
+    held['Body']['Animation'] = 'Swim_Dive_St'
+    held['Body'].pop('Events', None)
+    held['Body']['Frame Controls'] = [c for c in held['Body']['Frame Controls'] if nodes[c]['Node Type'] == 'FrameController'][:1]   # (not its start frame)
+    nodes[held['Body']['Frame Controls'][0]]['Body'].update({'Animation Rate': 0.55, 'Start Frame': 0.0, 'End Frame': -1.0, 'Loop Flags': 0, 'Loop Num': -1})
+    print(f'Swim_Dive_St: node {held["Node Index"]} (played once), picked by node {dive["Node Index"]}')
+    falls = fire3['Body']['Child Nodes'][1]   # (his plain fall: the loops' bools all off)
+    pick(dive, DIVE_BOOL, held['Node Index'], falls['Condition False'])
+    falls['Condition False'] = dive['Node Index']
     # Slopes: Link's walk and run blend into their up and down 45-degree versions (longer, slower steps uphill) by the
     # slope's grade, in a one-dimensional blender: uphill -45..-15, flat -45..45, downhill 15..45 (as Link's own, which
     # reads PerimeterGrade: negative is uphill). His tree's four such blenders are the menu's "Lift" poses (holding an
@@ -351,6 +404,13 @@ def main():
         b['Body']['Child Nodes'] = [{'Condition Min': -45.0, 'Condition Max': -15.0, 'Node Index': leaves[0]},
                                     {'Condition Min': -45.0, 'Condition Max': 45.0, 'Node Index': leaves[1]}]
         false['Condition False'] = blender
+    # every clip his tree names must be one of Link's (a missing one plays nothing: he freezes in his last pose)
+    anims = b''.join(zstandard.ZstdDecompressor(dict_data=zs).decompress(read(f'Model/{f}.anim.bfres.zs'), max_output_size=1 << 28)
+                     for f in ('Player_Animation', 'Player_Demo_Animation'))
+    missing = sorted({n['Body']['Animation'] for n in doc['Nodes'] if n.get('Node Type') == 'SkeletalAnimation' and
+                      n['Body'].get('Animation') and b'\0' + n['Body']['Animation'].encode() + b'\0' not in anims})
+    if missing:
+        sys.exit(f'clips that aren\'t Link\'s: {missing}')
     AsbFile.from_dict(doc).to_binary(str(work) + '/')
     edited = (work / 'PouchPlayer.root.asb').read_bytes()
 
