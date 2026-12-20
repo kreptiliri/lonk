@@ -425,18 +425,42 @@ def main():
                     [nodes[c]['Body'] for c in left['Frame Controls']] != [nodes[c]['Body'] for c in right['Frame Controls']]):
                 sys.exit('menu poses differ')
         copy['Body']['Child Nodes'] = source['Body']['Child Nodes']
+    # Reuse identical face clips, including their voice events and timing.
+    # Keep each simultaneous node's material track and random selection.
+    def face_body(i):
+        body = nodes[i]['Body'].copy()
+        for key in ('Events', 'Frame Controls'):
+            body[key] = [nodes[k]['Body'] for k in body.get(key, [])]
+        return body
+
+    for parent, old, shared in ((7, 8, 5), (15, 16, 13), (20, 21, 13), (23, 24, 13), (117, 118, 72)):
+        tracks = nodes[parent]['Body']['Child Nodes']
+        if tracks[0] != old or face_body(old) != face_body(shared):
+            sys.exit('unexpected face track for sword attacks')
+        tracks[0] = shared
+    hot = nodes[389]['Body']['Child Nodes']
+    if (children(nodes[389]) != [391, 283] or
+            nodes[391]['Body']['Animation'] != nodes[283]['Body']['Animation'] or
+            nodes[391]['Body']['Frame Controls'] != nodes[283]['Body']['Frame Controls'][::-1]):
+        sys.exit('unexpected hot weapon pose')
+    hot[0]['Node Index'] = 283
     taken = reached(doc)
     poses = ('Squat_Wait_FootL', 'Squat_Move_Walk', 'Squat_Move_Run', 'Squat_Step_F',
              'Nml_LockonBattle_Wait', 'Nml_LockonBattle_Run_F', 'Nml_LockonBattle_Run_B',
              'Nml_LockonBattle_Run_L', 'Nml_LockonBattle_Run_R', 'Nml_Lockon_Step_L_St',
              'Nml_Lockon_Step_R_St', 'Nml_Lockon_Jump_B_St', 'Nml_Lockon_Jump_B_Ed',
-             'Nml_Lockon_Step_F_St')
+             'Nml_Lockon_Step_F_St', 'Sword_Attack_S1', 'Sword_Attack_S2', 'Sword_Attack_S3',
+             'Sword_Attack_SF', 'Sword_Attack_Dash', 'Sword_Attack_Jump_F_St', 'Sword_Attack_Jump_F_Ed')
     choices = []
-    for i, name in zip((241, 243, 374, 375, 210, 212, 215, 216, 377, 378, 384, 398, 400, 277), poses):
+    for i, name in zip((241, 243, 374, 375, 210, 212, 215, 216, 377, 378, 384, 398, 400, 277, 266, 8, 16, 21, 24, 118, 391), poses):
         leaf = nodes[i]
-        if i in taken or leaf['Node Type'] != 'SkeletalAnimation':
+        # Share the existing sparring swing with the first strike.
+        if i == 266 and leaf['Body']['Animation'] != name:
+            sys.exit('unexpected sparring clip')
+        if (i in taken and i != 266) or leaf['Node Type'] != 'SkeletalAnimation':
             sys.exit(f'no spare clip for {name}')
         leaf.pop('Sync Controls', None)
+        leaf.pop('Tags', None)
         for key in ('Frame Controls', 'Events'):
             leaf['Body'].pop(key, None)
         leaf['Body']['Animation'] = name
