@@ -404,6 +404,30 @@ def main():
         b['Body']['Child Nodes'] = [{'Condition Min': -45.0, 'Condition Max': -15.0, 'Node Index': leaves[0]},
                                     {'Condition Min': -45.0, 'Condition Max': 45.0, 'Node Index': leaves[1]}]
         false['Condition False'] = blender
+    # Case 14 keeps the celebration as its default. The unused Lift selector
+    # lets us choose a low pose without growing the tree or losing any emotes.
+    squat = nodes[178]
+    lift_cmd = next(c for c in doc['Commands'] if c['Name'] == 'Lift')
+    if lift_cmd['Node Index'] != 178 or squat['Node Type'] != 'FloatSelector':
+        sys.exit('unexpected Lift tree for sneaking')
+    cases = squat['Body']['Child Nodes']
+    lift_cmd['Node Index'] = cases[-1]['Node Index']
+    squat.pop('Sync Controls', None)
+    taken = reached(doc)
+    poses = ('Squat_Wait_FootL', 'Squat_Move_Walk', 'Squat_Move_Run', 'Squat_Step_F')
+    choices = []
+    for i, name in zip((241, 243, 374, 375), poses):
+        leaf = nodes[i]
+        if i in taken or leaf['Node Type'] != 'SkeletalAnimation':
+            sys.exit(f'no spare clip for {name}')
+        leaf.pop('Sync Controls', None)
+        for key in ('Frame Controls', 'Events'):
+            leaf['Body'].pop(key, None)
+        leaf['Body']['Animation'] = name
+        t = 3000.0 + len(choices)
+        choices.append({'Condition Min': t - 0.5, 'Condition Max': t + 0.5, 'Node Index': i})
+    squat['Body']['Child Nodes'] = choices + [{'Default': cases[-1]['Default'], 'Node Index': entries[4]['Node Index']}]
+    entries[4]['Node Index'] = 178
     # every clip his tree names must be one of Link's (a missing one plays nothing: he freezes in his last pose)
     anims = b''.join(zstandard.ZstdDecompressor(dict_data=zs).decompress(read(f'Model/{f}.anim.bfres.zs'), max_output_size=1 << 28)
                      for f in ('Player_Animation', 'Player_Demo_Animation'))

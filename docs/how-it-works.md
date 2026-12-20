@@ -599,3 +599,11 @@ with the gaps worked out a little each frame so the game doesn't hitch. Alarms w
 floor, a foot floating or sliding, a limb or his waist jumping in a frame, a clip not moving, a clip that goes somewhere
 while he doesn't, a sudden turn, two of him, or gear in his hand while it's put away; each also marks the recorder.
 Your own Link runs the same tests, only counted, to show how touchy each one is.
+
+### Sneaking through low openings
+
+The body command is `Crouch` or `CrouchMove`. The low hop is `FrontRoll`. Its ground point stays on the floor while the feet lift inside the animation. Case 14 now reuses the menu's Lift selector on Temperature. Values 3000–3003 select the crouched idle, walk, run and forward step. The celebration remains the default. Rebuild the RomFS mod together with the patch.
+
+The standing root keeps the clip from moving him twice. It also removes the squat's change in height, so the runtime measures waist to toe distance before foot IK, lowers the drawn body and adds a short rise during the hop. The ground point still drives steering.
+
+When a ceiling ray hits above a crouching player, he aims for recent footsteps in order. He checks his own clearance before standing again. The lower wall probes still check for solid obstacles and ledges. This follows a recent route and can miss a tight turn or a moving obstacle.
