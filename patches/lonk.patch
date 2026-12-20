@@ -26,7 +26,7 @@ index 9179e3c..95d94aa 100644
  #endif
  #ifndef GAME_NAME
 diff --git a/games/totk/runtime/world_survey.c b/games/totk/runtime/world_survey.c
-index c05d6c3..2376890 100644
+index c05d6c3..848b45b 100644
 --- a/games/totk/runtime/world_survey.c
 +++ b/games/totk/runtime/world_survey.c
 @@ -5,7 +5,10 @@
@@ -3238,9 +3238,9 @@ index c05d6c3..2376890 100644
 +    if (!draw || !sheathe || !drawn || !pe) return;
 +    static int was, reaching, fresh;   /* reaching: 1 drawing, 2 putting away (his clip is on its way); fresh: it's started over */
 +    static unsigned settle;   /* frames he's had to stop in (you'd stopped walking, he was still braking: they just switched) */
-+    /* your weapon decides: a shield alone in your hand is your guard (holding ZL, everything else on your back), which he
-+       has no pose for: he drew "the air" from his back and held his shield at his side (tested: should he even copy it) */
-+    int yours = drawn(pe, 0);
++    /* Guarding with an empty sword hand still draws the shield. Keep the
++       sword's reach animation and armed poses independent of that hand. */
++    int yours = drawn(pe, 0), shield = drawn(pe, 4);
 +    lonk_armed = yours;
 +    if (yours) { int v = bb_bool(player, "IsAttachedWeapon"); if (v != -9) lonk_arm_fused = v == 1; }
 +    if (yours != was) fprintf(stderr, "[survey] twins: you %s your weapons, so does he\n", yours ? "draw" : "put away");
@@ -3283,7 +3283,7 @@ index c05d6c3..2376890 100644
 +        reaching = 0;
 +        for (unsigned k = 0; k < 2; k++) {   /* each one as yours: with a two-hander your shield stays on your back (tested) */
 +            uint32_t link = k ? 4 : 0;
-+            int want = yours && drawn(pe, link);
++            int want = k ? shield : yours;
 +            if (want && !drawn(eu, link)) draw(eu, link);
 +            else if (!want && drawn(eu, link)) sheathe(eu, link, 0);
 +        }
@@ -7071,7 +7071,7 @@ index c05d6c3..2376890 100644
 +    if (mark_due_ns && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= mark_due_ns) { mark_due_ns = 0; mark_alarm_ns = t0; mark_alarm_files++; mark_start(mark_why, ""); }
 +    mark_continue();
 +    if (lonk_twin && stalker_count && actor && frame % 60 == 0) twin_watch(actor);
-+    if (lonk_twin && stalker_count && actor) PART(2, twin_draw(actor));
++    if (lonk_twin && stalker_count && actor && !lonk_paused) PART(2, twin_draw(actor));
 +    if (dress_watch && actor && (--dress_watch % 30) == 0) dress_log(dress_watch ? "waiting" : "done watching", actor);
 +    else if (stalker_count && actor) PART(3, dress_keep(actor));
 +    if (anim_info_request && actor) {

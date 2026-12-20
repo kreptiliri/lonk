@@ -227,10 +227,9 @@ run method `0x2507a80`: with nothing held it calls `0x4f5194(eu, link, 0)` on th
 
 As your twin he draws when you draw and puts them away when you do: each frame, his weapon (0) and shield (4) follow
 yours, through the game's own draw `0x4f5700(eu, link)` and put-away `0x4f5194(eu, link, 0)`, checked with
-`0x3e322c(eu, link)` (is it drawn). Your weapon decides: a shield alone in your hand is your guard (holding ZL with
-everything on your back), and he has no pose for it (he reached for "the air" over his shoulder and held his shield at
-his side), so he ignores it; his shield only comes out with his weapon, and only if yours is out (with a two-hander
-yours stays on your back, so his does too). Standing with a two-hander out he holds it in one hand (his tree has no
+`0x3e322c(eu, link)` (is it drawn). The shield follows link 4 independently, so holding ZL with a sheathed
+sword brings out his shield without triggering a sword draw. The weapon alone controls his reach animation and armed
+poses. If your shield stays on your back with a two-hander, his stays there too. Standing with a two-hander out he holds it in one hand (his tree has no
 two-handed idle): I like it, it stays.
 
 Fused weapons: the equip with an empty name already reads your fuse from the pouch (`0x1b7c3f4` sets
