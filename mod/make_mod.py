@@ -413,13 +413,26 @@ def main():
     cases = squat['Body']['Child Nodes']
     lift_cmd['Node Index'] = cases[-1]['Node Index']
     squat.pop('Sync Controls', None)
+    # Two pairs of identical cold/hot menu poses use separate frame
+    # controllers with identical settings. Share each original pair.
+    for parent, original in ((276, 271), (307, 302)):
+        copy, source = nodes[parent], nodes[original]
+        if copy['Node Type'] != 'BoolSelector' or copy['Body']['Parameter'] != source['Body']['Parameter']:
+            sys.exit('unexpected menu selector for guard')
+        for a, b in zip(children(copy), children(source)):
+            left, right = nodes[a]['Body'], nodes[b]['Body']
+            if (left['Animation'] != right['Animation'] or
+                    [nodes[c]['Body'] for c in left['Frame Controls']] != [nodes[c]['Body'] for c in right['Frame Controls']]):
+                sys.exit('menu poses differ')
+        copy['Body']['Child Nodes'] = source['Body']['Child Nodes']
     taken = reached(doc)
     poses = ('Squat_Wait_FootL', 'Squat_Move_Walk', 'Squat_Move_Run', 'Squat_Step_F',
              'Nml_LockonBattle_Wait', 'Nml_LockonBattle_Run_F', 'Nml_LockonBattle_Run_B',
              'Nml_LockonBattle_Run_L', 'Nml_LockonBattle_Run_R', 'Nml_Lockon_Step_L_St',
-             'Nml_Lockon_Step_R_St', 'Nml_Lockon_Jump_B_St', 'Nml_Lockon_Jump_B_Ed')
+             'Nml_Lockon_Step_R_St', 'Nml_Lockon_Jump_B_St', 'Nml_Lockon_Jump_B_Ed',
+             'Nml_Lockon_Step_F_St')
     choices = []
-    for i, name in zip((241, 243, 374, 375, 210, 212, 215, 216, 377, 378, 384, 398, 400), poses):
+    for i, name in zip((241, 243, 374, 375, 210, 212, 215, 216, 377, 378, 384, 398, 400, 277), poses):
         leaf = nodes[i]
         if i in taken or leaf['Node Type'] != 'SkeletalAnimation':
             sys.exit(f'no spare clip for {name}')
@@ -431,6 +444,21 @@ def main():
         choices.append({'Condition Min': t - 0.5, 'Condition Max': t + 0.5, 'Node Index': i})
     squat['Body']['Child Nodes'] = choices + [{'Default': cases[-1]['Default'], 'Node Index': entries[4]['Node Index']}]
     entries[4]['Node Index'] = 178
+    # The same stride selector drives his legs with or without a shield.
+    # Keep the rotating flip on its own full-body branch.
+    for case, blend, arm, name, group in ((16, 227, 279, 'Shield_Guard_Wait', 'ArmL'),
+                                          (17, 222, 308, 'Sword_Guard_Wait', 'ArmLR')):
+        if (blend in taken or arm in taken or nodes[blend]['Node Type'] != 'BoneBlender' or
+                nodes[arm]['Node Type'] != 'SkeletalAnimation' or nodes[blend]['Body']['Bone Group Name'] != group):
+            sys.exit('no free guard blend')
+        nodes[arm].pop('Sync Controls', None)
+        nodes[arm]['Body'].pop('Frame Controls', None)
+        nodes[arm]['Body']['Animation'] = name
+        body = nodes[blend]['Body']
+        for key in ('Unknown 1', 'Blend Rate', 'Unknown 3', 'Unknown 4'):
+            body[key] = still['Body'][key]
+        body['Child Nodes'] = [arm, 178]
+        root['Body']['Child Nodes'].insert(-1, {'Condition': case, 'Node Index': blend})
     # every clip his tree names must be one of Link's (a missing one plays nothing: he freezes in his last pose)
     anims = b''.join(zstandard.ZstdDecompressor(dict_data=zs).decompress(read(f'Model/{f}.anim.bfres.zs'), max_output_size=1 << 28)
                      for f in ('Player_Animation', 'Player_Demo_Animation'))

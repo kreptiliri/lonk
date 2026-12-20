@@ -176,7 +176,7 @@ reload.
   he just walks over.
 - As your twin he only reaches for his weapons standing still; moving, they just switch between his back and his hands.
 - As your twin he holds a two-hander in one hand when he stands still (his tree has no two-handed idle; it looks tough, so
-  it stays). He draws his shield when you do, even with your sword put away. He doesn't block hits yet.
+  it stays). He raises his shield in front of him while targeting, even with your sword put away. He doesn't block hits yet.
 - As your twin he's in his underwear for about half a second after he spawns, until his clothes are on.
 - On slopes his feet sit like yours now (measured), but only uphill does he switch to the slope clips: downhill, and with
   his weapons out, he keeps his flat walk and run. On ground steeper than about 50 degrees he still just runs, where your

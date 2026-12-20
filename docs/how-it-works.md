@@ -613,4 +613,6 @@ While following nearby, he watches for LockOnWait, LockOnMove and LockOnTurn. A 
 
 SideStep covers both forward jumps and side hops. The first movement after the command distinguishes them. A side hop can curve as you circle an enemy. BackFlip has a separate take-off and landing. The flip bypasses the standing root so he can rotate, with a height correction to avoid adding the animation's rise to the jump twice. He still checks headroom and walls.
 
-Rebuild the mod alongside the runtime. Case 14 uses Temperature values 3004–3012 for the stance, four strides, two side hops, flip and landing. The stance uses the general battle animations. Weapon-specific guarding and automatic dodges are separate work.
+Rebuild the mod alongside the runtime. Case 14 uses Temperature values 3004–3013 for the stance, four strides, two side hops, flip, landing and forward hop. The forward hop keeps its own lock-on animation through the descent.
+
+With the shield drawn, case 16 layers Shield_Guard_Wait on the left arm. With a sword too, case 17 uses Sword_Guard_Wait on both arms. The same stride selector drives the legs in both cases. The flip and its landing keep their full-body poses. These poses don't intercept attacks.
