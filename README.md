@@ -58,6 +58,7 @@ Runs on the [MacNativeGames](https://github.com/ly05010419/MacNativeGames) nativ
 
 And whatever the mood, he watches you:
 
+- while targeting, he faces your opponent, strafes, backs up and copies your side hops and backflips. If he can't see the target, he faces the same way you do.
 - he copies your crouch, slow walk, quick sneak and low hop. Under a low ceiling he follows your recent footsteps and checks for room to stand. Tight corners can still catch him.
 - he jumps when you jump or flip, higher on the run and higher still sprinting
 - you get hit: he startles

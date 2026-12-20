@@ -405,7 +405,7 @@ def main():
                                     {'Condition Min': -45.0, 'Condition Max': 45.0, 'Node Index': leaves[1]}]
         false['Condition False'] = blender
     # Case 14 keeps the celebration as its default. The unused Lift selector
-    # lets us choose a low pose without growing the tree or losing any emotes.
+    # lets us choose a crouch or targeting pose without growing the tree or losing any emotes.
     squat = nodes[178]
     lift_cmd = next(c for c in doc['Commands'] if c['Name'] == 'Lift')
     if lift_cmd['Node Index'] != 178 or squat['Node Type'] != 'FloatSelector':
@@ -414,9 +414,12 @@ def main():
     lift_cmd['Node Index'] = cases[-1]['Node Index']
     squat.pop('Sync Controls', None)
     taken = reached(doc)
-    poses = ('Squat_Wait_FootL', 'Squat_Move_Walk', 'Squat_Move_Run', 'Squat_Step_F')
+    poses = ('Squat_Wait_FootL', 'Squat_Move_Walk', 'Squat_Move_Run', 'Squat_Step_F',
+             'Nml_LockonBattle_Wait', 'Nml_LockonBattle_Run_F', 'Nml_LockonBattle_Run_B',
+             'Nml_LockonBattle_Run_L', 'Nml_LockonBattle_Run_R', 'Nml_Lockon_Step_L_St',
+             'Nml_Lockon_Step_R_St', 'Nml_Lockon_Jump_B_St', 'Nml_Lockon_Jump_B_Ed')
     choices = []
-    for i, name in zip((241, 243, 374, 375), poses):
+    for i, name in zip((241, 243, 374, 375, 210, 212, 215, 216, 377, 378, 384, 398, 400), poses):
         leaf = nodes[i]
         if i in taken or leaf['Node Type'] != 'SkeletalAnimation':
             sys.exit(f'no spare clip for {name}')

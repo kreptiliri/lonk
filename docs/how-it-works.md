@@ -607,3 +607,11 @@ The body command is `Crouch` or `CrouchMove`. The low hop is `FrontRoll`. Its gr
 The standing root keeps the clip from moving him twice. It also removes the squat's change in height, so the runtime measures waist to toe distance before foot IK, lowers the drawn body and adds a short rise during the hop. The ground point still drives steering.
 
 When a ceiling ray hits above a crouching player, he aims for recent footsteps in order. He checks his own clearance before standing again. The lower wall probes still check for solid obstacles and ledges. This follows a recent route and can miss a tight turn or a moving obstacle.
+
+### Lock-on movement
+
+While following nearby, he watches for LockOnWait, LockOnMove and LockOnTurn. A short ray along your facing checks for an enemy. He can also use a recent sighting near that line. This estimates your target, so groups and changes in elevation can fool him. Without a match he faces your way. He picks a stride from his own movement relative to that facing and holds changes for 50 ms to filter small corrections.
+
+SideStep covers both forward jumps and side hops. The first movement after the command distinguishes them. A side hop can curve as you circle an enemy. BackFlip has a separate take-off and landing. The flip bypasses the standing root so he can rotate, with a height correction to avoid adding the animation's rise to the jump twice. He still checks headroom and walls.
+
+Rebuild the mod alongside the runtime. Case 14 uses Temperature values 3004–3012 for the stance, four strides, two side hops, flip and landing. The stance uses the general battle animations. Weapon-specific guarding and automatic dodges are separate work.

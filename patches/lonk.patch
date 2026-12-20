@@ -26,7 +26,7 @@ index 9179e3c..95d94aa 100644
  #endif
  #ifndef GAME_NAME
 diff --git a/games/totk/runtime/world_survey.c b/games/totk/runtime/world_survey.c
-index c05d6c3..72971c5 100644
+index c05d6c3..2376890 100644
 --- a/games/totk/runtime/world_survey.c
 +++ b/games/totk/runtime/world_survey.c
 @@ -5,7 +5,10 @@
@@ -57,7 +57,7 @@ index c05d6c3..72971c5 100644
  
  #ifdef GAME_BOTW
  /* Breath of the Wild 1.6.0: no frame-end hook (the survey sync object is never found, see runtime_survey_sync), so
-@@ -181,24 +193,228 @@ void runtime_survey_init(Module *m) {
+@@ -181,24 +193,229 @@ void runtime_survey_init(Module *m) {
  int runtime_survey_command(const char *line) { (void)line; return 0; }
  #endif
  #else
@@ -168,7 +168,8 @@ index c05d6c3..72971c5 100644
 +static int lonk_sneak;
 +static float step_age, sneak_release, sneak_fit;
 +static uint64_t sneak_fit_frame;
-+static unsigned test_sneak, test_step;
++static unsigned test_sneak, test_step, test_lock;
++static int test_dodge;
 +static float lonk_test_land;   /* one vertical test hop, consumed on the game thread */
 +static KEEP int lonk_emote, lonk_emoted;   /* a one-off emote (its gait: GAIT_LOOK, GAIT_EAT...) he's doing instead of moving, once per mood */
 +static KEEP unsigned lonk_emote_left, lonk_emote_late;   /* frames left; frames it's waited to start (those don't count, up to a second) */
@@ -291,7 +292,7 @@ index c05d6c3..72971c5 100644
  
  static int read_mem(uintptr_t address, void *out, size_t size) {
      if (!address || address > UINTPTR_MAX - size) return 0;
-@@ -254,6 +470,45 @@ static uintptr_t player_actor(void) {
+@@ -254,6 +471,45 @@ static uintptr_t player_actor(void) {
      }
      return 0;
  }
@@ -337,7 +338,7 @@ index c05d6c3..72971c5 100644
  void runtime_survey_init(Module *m) {
      const char *enabled = getenv("TOTK_SURVEY");
      if (!enabled || strcmp(enabled, "1")) return;
-@@ -272,6 +527,21 @@ void runtime_survey_init(Module *m) {
+@@ -272,6 +528,21 @@ void runtime_survey_init(Module *m) {
          runtime_fail("survey requires verified game-version forceSetMatrix entry");
      survey_main = (uintptr_t)m->base;
      survey_force = (void (*)(void *, const float *, uint32_t))(m->base + FORCE_MATRIX);
@@ -359,7 +360,7 @@ index c05d6c3..72971c5 100644
      survey_enabled = 1;
      fprintf(stderr, "[survey] enabled: test profile, game frame-end commands, original forceSetMatrix\n");
  }
-@@ -282,66 +552,6716 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
+@@ -282,66 +553,6857 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
                  tag, status, (unsigned long long)frame, (unsigned long long)actor, xyz[0], xyz[1], xyz[2]);
      else fprintf(stderr, "[survey] tag=%s status=%s frame=%llu actor=0\n", tag, status, (unsigned long long)frame);
  }
@@ -2556,9 +2557,11 @@ index c05d6c3..72971c5 100644
 +   the cold and hot idles at Nml_Move_Walk and Nml_Move_Run, so the temperature becomes his gait. The blackboard is
 +   [as+0x40]; its vtable+0x38 sets a float by name, the way ExecutePouchPlayerSetASBBParameter (0x241cc08) does. */
 +enum { GAIT_IDLE, GAIT_WALK, GAIT_RUN, GAIT_DASH, GAIT_PARTY, GAIT_LOOK, GAIT_SURPRISE, GAIT_EAT, GAIT_MEAL, GAIT_YUCK, GAIT_JUMP,
-+       GAIT_FALL, GAIT_SULK, GAIT_LOOKUP, GAIT_EQUIP, GAIT_SWIM, GAIT_TREAD, GAIT_CLIMB, GAIT_GLIDE, GAIT_SWING, GAIT_SWIMDASH, GAIT_LOW, GAIT_CREEP, GAIT_SCURRY, GAIT_STEP, GAITS };
++       GAIT_FALL, GAIT_SULK, GAIT_LOOKUP, GAIT_EQUIP, GAIT_SWIM, GAIT_TREAD, GAIT_CLIMB, GAIT_GLIDE, GAIT_SWING, GAIT_SWIMDASH, GAIT_LOW, GAIT_CREEP, GAIT_SCURRY, GAIT_STEP,
++       GAIT_LOCK, GAIT_ADVANCE, GAIT_RETREAT, GAIT_LEFT, GAIT_RIGHT, GAIT_HOP_L, GAIT_HOP_R, GAIT_FLIP, GAIT_FLIP_LAND, GAITS };
 +static const char *const gait_names[GAITS] = {"idle", "walk", "run", "dash", "party", "look around", "surprise", "eat", "meal", "yuck",
-+                                              "jump", "fall", "sulk", "look up", "draw", "swim", "tread water", "climb", "glide", "swing", "fast swim", "crouch", "sneak walk", "sneak run", "sneak hop"};
++                                              "jump", "fall", "sulk", "look up", "draw", "swim", "tread water", "climb", "glide", "swing", "fast swim", "crouch", "sneak walk", "sneak run", "sneak hop",
++                                              "lock", "advance", "retreat", "strafe left", "strafe right", "hop left", "hop right", "flip", "flip land"};
 +static int lonk_body_emote;   /* his body slot is playing the UseItem command (an emote, his take-off) */
 +static KEEP int lonk_pose = -1, lonk_cling;   /* "survey lonk pose <swim|fastswim|tread|climb|cling|climbdown|climbleft|climbright|glide|swing|off>": play that loop where he stands (cling: 1 hanging still, 2 to 4 down, left, right) */
 +static int lonk_pose_left;   /* (frames the pose has left) */
@@ -2580,7 +2583,8 @@ index c05d6c3..72971c5 100644
 +       Each move clip plays at Link's own rate for it, scaled by his speed. Blackboard setters by name: string +0x28,
 +       int +0x30, float +0x38, bool +0x40. */
 +    /* (the mod's cases sit at 11 to 15: at 1 to 5 the menu's AI took them for a weapon in his hands and drew his sword) */
-+    static int hold[GAITS] = {0, 11, 12, 13, 14, 0, 0, 0, 0, 0, 15, 15, 0, 0, 0, 15, 15, 15, 15, 15, 15, 14, 14, 14, 14};   /* (an emote: what's under it, the idle; the take-off: the fall after it) */
++    static int hold[GAITS] = {0, 11, 12, 13, 14, 0, 0, 0, 0, 0, 15, 15, 0, 0, 0, 15, 15, 15, 15, 15, 15, 14, 14, 14, 14,
++                              14, 14, 14, 14, 14, 14, 14, 14, 14};   /* (an emote: what's under it, the idle; the take-off: the fall after it) */
 +    /* (swimming, a fast swim, treading water, climbing, gliding and a sword swing sit under his fall in the mod, picked
 +       by four bools, below; with an older mod they're his fall) */
 +    hold[GAIT_EQUIP] = lonk_equip_clip;   /* drawing or putting away: which clip (the mod's selector under UseItem, 21 to 25) */
@@ -2668,12 +2672,12 @@ index c05d6c3..72971c5 100644
 +            int kind = !strcmp(lonk_arm_kind, "Lsword") ? 2 : !strcmp(lonk_arm_kind, "Spear") ? 3 : 1;
 +            ((void (*)(uintptr_t, const void *, float))set_float)(bb, &t_key, 2000.0f + kind + (lonk_arm_fused && kind != 3 ? 10.0f : 0.0f));
 +        }
-+        /* Case 14 also holds the four squat poses. Reset the selector for a
++        /* Case 14 also holds sneaking and lock-on poses. Reset the selector for a
 +           celebration even when he was crouching on the previous frame. */
 +        if (on >= GAIT_LOW || on == GAIT_PARTY) {
 +            struct { const char *name; uint64_t zero; } key = {"Temperature", 0};
 +            ((void (*)(uintptr_t, const void *, float))set_float)(bb, &key, on == GAIT_PARTY ? 0.f : 3000.f + on - GAIT_LOW);
-+            if (on == GAIT_STEP && lonk_gait != on && !emote_cmd) {
++            if ((on == GAIT_STEP || on >= GAIT_HOP_L) && lonk_gait != on && !emote_cmd) {
 +                anim_command(actor, "UseItem", body_slot);
 +                anim_command(actor, "PauseMenuWait", body_slot);
 +            }
@@ -2721,7 +2725,7 @@ index c05d6c3..72971c5 100644
 +            struct { const char *name; uint64_t zero; } d_key = {"Burning", 0};
 +            int dives = lonk_dive && on == GAIT_FALL;
 +            static int was_dive;
-+            ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, dives || fire_now);
++            ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, dives || fire_now || on == GAIT_FLIP);
 +            if (dives && !was_dive && !emote_cmd) { anim_command(actor, "UseItem", body_slot); anim_command(actor, "PauseMenuWait", body_slot); }
 +            was_dive = dives;
 +        }
@@ -2743,6 +2747,8 @@ index c05d6c3..72971c5 100644
 +                     fminf(fmaxf(shown == GAIT_DASH ? 1.75f * speed / LONK_SPRINT : 1.5f * speed / LONK_RUN, 1.0f), 2.5f);   /* never slow motion */
 +        /* Same clip, different clocks: in two paired dives his head passed waist
 +           height at 0.62 s, the player's at 0.34 s. Only accelerate the dive. */
++        if (shown == GAIT_FLIP) rate = 1.6f;
++        if (shown >= GAIT_ADVANCE && shown <= GAIT_RIGHT) rate = fminf(1.65f, fmaxf(.45f, speed / 3.8f));
 +        if (shown == GAIT_CREEP) rate = fminf(1.3f, fmaxf(0.5f, speed * 0.8f / 1.5f));
 +        if (shown == GAIT_SCURRY) rate = fminf(1.6f, fmaxf(0.7f, speed / 3.0f));
 +        if (shown == GAIT_FALL && lonk_dive) rate = 1.85f;
@@ -3626,6 +3632,18 @@ index c05d6c3..72971c5 100644
 +                                     brace, fx, fz, fminf(1, 3*land + 3*stop), lead};
 +}
 +#if defined(TOTK_GAME_V143)
++/* The flip needs the rotating root, which also adds its own rise on top
++   of the physical jump. Remove only that extra height by clip phase. */
++static float flip_offset(float phase) {
++    static const float at[] = {0,.03f,.12f,.15f,.24f,.30f,.38f,.50f,.64f,.80f};
++    static const float dy[] = {-.10f,.04f,.21f,.10f,-.46f,-.68f,-.77f,-.61f,-.15f,.02f};
++    for (int i = 1; i < 10; i++) {
++        if (phase > at[i]) continue;
++        float t = fmaxf(0, (phase-at[i-1])/(at[i]-at[i-1]));
++        return dy[i-1] + t*(dy[i]-dy[i-1]);
++    }
++    return 0;
++}
 +static float step_drop(float phase) {
 +    /* Relative to the standing waist (0.98 m). The command can blend
 +       back into a moving crouch at .48 or finish at rest around .80. */
@@ -3755,6 +3773,10 @@ index c05d6c3..72971c5 100644
 +    fast_for = sprint_speed > 6.7f ? fast_for + lonk_ticks : 0;
 +    if (player_pace > 6.7f || fast_for >= 6) player_sprinting = 1;
 +    else if (player_pace < 6.2f && sprint_speed < 6.4f) player_sprinting = 0;
++#if defined(TOTK_GAME_V143)
++    float across = fx*(p[2]-last_p[2]) - fz*(p[0]-last_p[0]);
++    float along = fx*(p[0]-last_p[0]) + fz*(p[2]-last_p[2]);
++#endif
 +    memcpy(last_p, p, sizeof last_p);
 +    /* footsteps: a new one every 25 cm the player moves */
 +    unsigned last = (trail_head + TRAIL_MAX - 1) % TRAIL_MAX;
@@ -4210,6 +4232,48 @@ index c05d6c3..72971c5 100644
 +            speed = 3.6f;
 +        }
 +    }
++    /* A dodge keeps its take-off direction, even if you release targeting
++       mid-jump. SideStep includes forward jumps: wait for travel to tell. */
++    static int dodge, last_step, was_side;
++    static float dodge_age, lock_left, recover, launch[2];
++    int side_step = !strncmp(all, "SideStep|", 9) || !strcmp(all, "SideStep");
++    int flip = !strncmp(all, "BackFlip|", 9) || !strcmp(all, "BackFlip");
++    int step = flip ? 2 : side_step;
++    int follows_lock = (follows_low && hypotf(p[0]-a[0],p[2]-a[2]) < 6) || test_lock;
++    if (!lonk_air || lonk_dive || lonk_swim || lonk_climb) dodge = 0;
++    if (dodge) dodge_age += lonk_dt;
++    recover = fmaxf(0, recover-lonk_dt);
++    int targeting = !strncmp(all, "LockOn", 6) || step || !strncmp(all,"SideStepLand",12) ||
++                    !strncmp(all,"BackFlipLand",12) || test_lock;
++    lock_left = !follows_lock || lonk_sneak || lonk_swim || lonk_climb || lonk_you_moved ? 0 :
++                targeting ? .14f : fmaxf(0,lock_left-lonk_dt);
++    /* Keep the stride over short drops, just as ordinary walking does.
++       A dodge still needs solid footing at take-off. */
++    int locking = lock_left > 0 && (dodge || (!lonk_air && !lonk_jump && lonk_falling <= 12 && isfinite(a[1])));
++    if (locking) {
++        idle_frames = 0;
++        if (lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP || lonk_emote == GAIT_EAT) lonk_emote_left = 0;
++    }
++    if (locking && grounded_low && !lonk_emote_left && (test_dodge || (step && step != last_step))) {
++        int dir = test_dodge ? test_dodge : flip ? 2 : fabsf(across) > fabsf(along) ? (across > 0 ? 1 : -1) : 0;
++        if (test_dodge || flip || (was_side && moved_p > .005f)) {
++            last_step = step;
++            recover = 0;
++            float ux = dir == 2 ? -fx : dir ? -fz*dir : fx;
++            float uz = dir == 2 ? -fz : dir ? fx*dir : fz;
++            if (!low_roof(a, 2.85f) && !ray_blocked(a, ux, uz, .65f)) {
++                dodge = dir == 2 ? GAIT_FLIP : dir < 0 ? GAIT_HOP_L : dir > 0 ? GAIT_HOP_R : GAIT_JUMP;
++                float pace = dir == 2 ? 4.6f : 5.55f;
++                launch[0] = ux*pace; launch[1] = uz*pace;
++                dodge_age = 0;
++                lonk_jump = dir == 2 ? 8.8f : dir ? 7.55f : 8.2f;
++                if (dodge == GAIT_JUMP) lonk_emote_start(GAIT_JUMP);
++            }
++        }
++    } else if (!step || !grounded_low || !locking) last_step = step;
++    was_side = side_step;
++    test_dodge = 0;
++    test_lock = tick_down(test_lock);
 +    lonk_fake_glide = tick_down(lonk_fake_glide);
 +    if (lonk_test_land > 0) {
 +        float height = lonk_test_land, hit[3];
@@ -4248,7 +4312,7 @@ index c05d6c3..72971c5 100644
 +        int react = -1, near = hypotf(p[0] - a[0], p[2] - a[2]) < 20 && lonk_kind != LONK_PARTY && lonk_kind != LONK_FIGHT;
 +        float lx = a[0] - p[0], lz = a[2] - p[2], ll = hypotf(lx, lz);
 +        int facing_him = ll > 0.1f && (fx * lx + fz * lz) / ll > 0.5f;
-+        if (!strcmp(cmd, "Jump") || !strcmp(cmd, "BackFlip") || !strcmp(cmd, "SideStep")) react = GAIT_JUMP;
++        if (!strcmp(cmd, "Jump") || (!follows_lock && (!strcmp(cmd, "BackFlip") || !strcmp(cmd, "SideStep")))) react = GAIT_JUMP;
 +        else if (!strncmp(cmd, "Damage", 6) || !strcmp(cmd, "Freeze") || !strcmp(cmd, "Eaten")) react = GAIT_SURPRISE;
 +        else if ((!strncmp(cmd, "CutS", 4) || !strcmp(cmd, "CutDash") || !strncmp(cmd, "ChargeAttack", 12) || !strcmp(cmd, "ChargeLSwordSpin")) &&
 +                 ll < 3 && facing_him && lonk_kind != LONK_MAD) {   /* swinging at him: he's mad (running off for good got lost on
@@ -4341,6 +4405,11 @@ index c05d6c3..72971c5 100644
 +    /* on a wall only his climb moves him (below). Walking to his spot beside you went on too: from a standing start each
 +       frame (the climb stops him), 60 m/s/s got him to 1 m/s at once, 1/60 m a frame, as fast as he slid along the wall
 +       the other way: his climb left played on the spot, swinging 0.3 m back and forth (the recorder, 2026-11-06) */
++#if defined(TOTK_GAME_V143)
++    if (recover > 0 && grounded_low && moved_p < .025f) {
++        target[0] = a[0]; target[2] = a[2]; lonk_v = 0; brake_set = 0;
++    }
++#endif
 +    if (lonk_climb) { target[0] = a[0]; target[2] = a[2]; brake_set = 0; }
 +    float before[2] = {a[0], a[2]}, speed_before = lonk_v;
 +    int wanted = 0;   /* he's trying to get somewhere this frame */
@@ -4396,6 +4465,13 @@ index c05d6c3..72971c5 100644
 +        lonk_v = v*drag; dist = 0;
 +    } else if (lonk_air) {   /* on his take-off's way, unless that's into a wall (a wall only: the ledge check stopped him dead
 +                         mid-air over any drop, and he came straight down) */
++#if defined(TOTK_GAME_V143)
++        /* Circling a close target curves a side hop with your facing. */
++        if (side_step && (dodge == GAIT_HOP_L || dodge == GAIT_HOP_R)) {
++            float side_v = dodge == GAIT_HOP_R ? 5.55f : -5.55f;
++            lonk_air_vel[0] = -fz*side_v; lonk_air_vel[1] = fx*side_v;
++        }
++#endif
 +        float v = hypotf(lonk_air_vel[0], lonk_air_vel[1]);
 +#if defined(TOTK_GAME_V143)
 +        if (!lonk_dive && v > 0.01f && isfinite(a[1]) && ray_blocked(a, lonk_air_vel[0] / v, lonk_air_vel[1] / v, 1.0f)) v = 0;
@@ -4684,11 +4760,53 @@ index c05d6c3..72971c5 100644
 +        float pace = moved / lonk_dt;
 +        int want = pace < .18f ? GAIT_LOW :
 +                   pace > 2.15f || (low_move == GAIT_SCURRY && pace > 1.75f) ? GAIT_SCURRY : GAIT_CREEP;
-+        if (lonk_gait < GAIT_LOW || lonk_gait == GAIT_STEP) low_move = want;
++        if (lonk_gait < GAIT_LOW || lonk_gait >= GAIT_STEP) low_move = want;
 +        held = want == low_move ? 0 : (candidate == want ? held : 0) + lonk_dt;
 +        candidate = want;
 +        if (held >= .065f) low_move = want;
 +        move_gait = roll ? GAIT_STEP : low_move;
++    }
++    float aim_x = fx, aim_z = fz;
++    if (locking || dodge) {
++        /* Only converge on a recently sighted enemy on your sightline.
++           Otherwise stay parallel, including when you hold ZL in the open. */
++        static float seen[3], visible, probe;
++        visible -= lonk_dt; probe -= lonk_dt;
++        if (probe <= 0 || (!dodge && lonk_gait < GAIT_LOCK)) {
++            probe = .08f;
++            float start[3] = {p[0]+fx*.45f,p[1]+.9f,p[2]+fz*.45f};
++            float end[3] = {p[0]+fx*22,p[1]+.9f,p[2]+fz*22}, hit[3], pos[3];
++            uint64_t keep = ray_layers;
++            ray_layers = 0xfffcffff00000003ull;
++            uintptr_t who = ray_cast(start,end,hit,NULL) ? ray_hit_actor() : 0;
++            ray_layers = keep;
++            char name[7] = {0};
++            if (who && read_mem(read_ptr(who+GAME_ACTOR_NAME),name,6) && !strcmp(name,"Enemy_") &&
++                read_mem(who+ACTOR_POS,pos,sizeof pos) && valid_xyz(pos)) {
++                memcpy(seen,pos,sizeof seen);
++                visible = .30f;
++            }
++        }
++        const float *enemy = visible > 0 ? seen : lonk_enemy;
++        float ex = enemy[0]-p[0], ez = enemy[2]-p[2];
++        if ((visible > 0 || lonk_enemy_left > 150) && ex*fx+ez*fz > .4f && fabsf(ez*fx-ex*fz) < .8f) {
++            float tx = enemy[0]-a[0], tz = enemy[2]-a[2], len = hypotf(tx,tz);
++            if (len > .4f) { aim_x = tx/len; aim_z = tz/len; }
++        }
++    }
++    if (locking && !dodge) {
++        if (lonk_gait >= GAIT_HOP_L && moved < 2) { mv[0] = mx/lonk_dt; mv[1] = mz/lonk_dt; }
++        float forward = mv[0]*aim_x + mv[1]*aim_z, right = mv[1]*aim_x - mv[0]*aim_z;
++        static int stride, pending;
++        static float held;
++        int want = moved < .001f || moved > 2 || hypotf(forward,right) < .2f ? GAIT_LOCK :
++                   fabsf(right) > fabsf(forward) ? (right > 0 ? GAIT_RIGHT : GAIT_LEFT) :
++                   forward > 0 ? GAIT_ADVANCE : GAIT_RETREAT;
++        if (lonk_gait < GAIT_LOCK || lonk_gait > GAIT_RIGHT || !stride) stride = want;
++        held = want == stride ? 0 : (pending == want ? held : 0) + lonk_dt;
++        pending = want;
++        if (held >= .05f) stride = want;
++        move_gait = stride;
 +    }
 +    int falls = lonk_falling > (lonk_air ? 0 : 12) || lonk_dive;   /* (his dive at once: it shows only in his fall) */
 +    if (lonk_kind != LONK_PHOTO) lonk_photo_there = 0;
@@ -4710,7 +4828,9 @@ index c05d6c3..72971c5 100644
 +    lonk_swim_gait = swim_g;
 +    /* (his jump out of the water before the swim: it only takes off once his gait is the jump, and in the water it never
 +       was, so he never got out, seen) */
-+    pouch_gait(lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? (lonk_you_glide ? GAIT_GLIDE : GAIT_FALL) : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
++    int special = dodge && dodge != GAIT_JUMP && dodge_age < .73f ? dodge :
++                  recover > 0 && grounded_low && !lonk_sneak && !lonk_emote_left ? GAIT_FLIP_LAND : -1;
++    pouch_gait(special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? (lonk_you_glide ? GAIT_GLIDE : GAIT_FALL) : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
 +               lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_v < 0.5f ? GAIT_SWING :
 +               move_gait,
 +               pushed_left ? fmaxf(lonk_v, lonk_speed) : lonk_v);   /* (his legs go at the speed he's at, getting up to it too) */
@@ -4718,6 +4838,9 @@ index c05d6c3..72971c5 100644
 +    int match_facing = buddy_face && (lonk_speed < 0.8f || settling ||
 +                                     (moved <= 0.001f && !lonk_air && !lonk_climb && !lonk_swim));
 +    if (match_facing) { dx = fx; dz = fz; }   /* standing beside you: same way you face */
++#if defined(TOTK_GAME_V143)
++    if (locking || dodge) { face_player = 0; dx = aim_x; dz = aim_z; }
++#endif
 +    if (lonk_kind != LONK_SPAR) lonk_sparring = 0;
 +    if (lonk_sparring) { face_player = 0; dx = lonk_enemy[0] - a[0]; dz = lonk_enemy[2] - a[2]; }   /* (facing what he swings at) */
 +    float hx = face_player ? p[0] - a[0] : dx, hz = face_player ? p[2] - a[2] : dz, hl = hypotf(hx, hz);
@@ -4989,12 +5112,16 @@ index c05d6c3..72971c5 100644
 +        float incoming = vy;
 +        if (snap) vy = 0;
 +        if (launch_dive) vy = LONK_DIVE_UP + 0.5f*LONK_GRAVITY*lonk_dt;
-+        if (lonk_jump > 0 && !lonk_air && lonk_gait == GAIT_JUMP) {   /* up he goes, the way he was going */
++        if (lonk_jump > 0 && !lonk_air && (lonk_gait == GAIT_JUMP || (dodge && lonk_gait == dodge))) {   /* up he goes, the way he was going */
 +            vy = lonk_jump; feet += 0.06f; lonk_jump = 0; lonk_air = 1;
 +            int going = moved < 2 && lonk_speed > 0.8f;   /* standing, he jumps on the spot (one step at take-off flew him past you) */
 +            lonk_air_vel[0] = going ? mx / lonk_dt : 0; lonk_air_vel[1] = going ? mz / lonk_dt : 0;
 +            /* on the go Link jumps higher (traced, yours: 0.64 m standing, 1.04 m running 5.6 m/s, 1.21 m sprinting 8 m/s,
 +               same gravity): the take-off speed rises with his ground speed, 6.4 -> 8.2 -> 8.8 m/s */
++            if (dodge) {
++                lonk_air_vel[0] = launch[0]; lonk_air_vel[1] = launch[1];
++                vy += .5f*LONK_GRAVITY*lonk_dt;
++            }
 +            if (!lonk_jump_aimed && vy == LONK_JUMP) {
 +                float gv = hypotf(lonk_air_vel[0], lonk_air_vel[1]);
 +                vy = gv < 5.6f ? LONK_JUMP + (8.16f - LONK_JUMP) * gv / 5.6f : fminf(8.16f + (8.8f - 8.16f) * (gv - 5.6f) / 2.4f, 8.8f);
@@ -5132,6 +5259,8 @@ index c05d6c3..72971c5 100644
 +           the next one went back to his take-off clip for a frame: "fall, jump, run" in the log after every jump) */
 +        if (lonk_air && plunge_time <= 0 && vy == 0 && strcmp(ground_src, "falling")) {
 +            lonk_air = 0;
++            if (dodge == GAIT_FLIP) recover = .24f;
++            if (dodge) { lonk_v = 0; mv[0] = mv[1] = 0; }
 +            if (lonk_emote_left && lonk_emote == GAIT_JUMP) lonk_emote_left = 1;
 +        }
 +        int grounded = vy == 0 && (!strcmp(ground_src, "ray") || !strcmp(ground_src, "stairs") ||
@@ -5270,17 +5399,22 @@ index c05d6c3..72971c5 100644
 +        float matrix[12] = {hz,  -hx * ts, hx * tc, a[0] + lonk_pop[0],
 +                            0,   tc,       ts,      y - fik_drop + lonk_pop[1],   /* (lowered on slopes: foot IK) */
 +                            -hx, -hz * ts, hz * tc, a[2] + lonk_pop[2]};
++        if (lonk_gait == GAIT_FLIP) {
++            float phase = 0;
++            if (lonk_body && read_mem(lonk_body+0x1e0, &phase, 4) && isfinite(phase))
++                matrix[7] += flip_offset(dodge_age > .01f ? phase + lonk_dt*1.6f : 0);
++        }
 +        matrix[3] -= hx*contact.back;
 +        matrix[7] -= contact.drop;
 +        /* The standing root removes horizontal clip travel (over 3 m on
 +           Squat_Step_F) but also its vertical motion. Restore the height
 +           from the legs as the poses blend. Leave the anchor on the floor. */
 +        static float squat_drop, last_fit, hop_blend;
-+        if (lonk_gait >= GAIT_LOW) sneak_release = .32f;
++        if ((lonk_gait >= GAIT_LOW && lonk_gait <= GAIT_RIGHT) || lonk_gait == GAIT_FLIP_LAND) sneak_release = .32f;
 +        else sneak_release = fmaxf(0, sneak_release-lonk_dt);
 +        if (sneak_release > 0 && !lonk_air && !lonk_climb && !lonk_swim) {
 +            float fit = frame - sneak_fit_frame <= 3 ? sneak_fit :
-+                        lonk_gait == GAIT_LOW ? .54f : lonk_gait >= GAIT_LOW ? .31f : 0;
++                        lonk_gait == GAIT_LOW ? .54f : lonk_gait >= GAIT_LOW && lonk_gait <= GAIT_STEP ? .31f : 0;
 +            float delta = fminf(.055f, fmaxf(-.065f, fit-last_fit));
 +            last_fit = fit;
 +            float limit = 4.8f * lonk_dt;
@@ -6518,6 +6652,14 @@ index c05d6c3..72971c5 100644
 +    }
 +#endif
 +#if defined(TOTK_GAME_V143)
++    int direction;
++    if (!kind && (used = 0, sscanf(line, "survey lonk testlock %d %n", &direction, &used)) == 1 &&
++        used && !line[used] && direction >= -1 && direction <= 2) {
++        pthread_mutex_lock(&survey_lock);
++        if (stalk_left && stalker_count) { test_lock = 480; test_dodge = direction; }
++        pthread_mutex_unlock(&survey_lock);
++        return 1;
++    }
 +    char test_pose[16];
 +    if (!kind && (used = 0, sscanf(line, "survey lonk test%15s %n", test_pose, &used)) == 1 && used && !line[used] &&
 +        (!strcmp(test_pose, "sneak") || !strcmp(test_pose, "step"))) {
