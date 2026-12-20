@@ -26,7 +26,7 @@ index 9179e3c..95d94aa 100644
  #endif
  #ifndef GAME_NAME
 diff --git a/games/totk/runtime/world_survey.c b/games/totk/runtime/world_survey.c
-index c05d6c3..355b415 100644
+index c05d6c3..e15f9a6 100644
 --- a/games/totk/runtime/world_survey.c
 +++ b/games/totk/runtime/world_survey.c
 @@ -5,7 +5,10 @@
@@ -169,7 +169,7 @@ index c05d6c3..355b415 100644
 +static float step_age, sneak_release, sneak_fit;
 +static uint64_t sneak_fit_frame;
 +static unsigned test_sneak, test_step, test_lock, test_combo;
-+static int test_dodge, test_guard_sword;
++static int test_dodge, test_guard_sword, test_blunt, test_jump_cut;
 +static float lonk_test_land;   /* one vertical test hop, consumed on the game thread */
 +static KEEP int lonk_emote, lonk_emoted;   /* a one-off emote (its gait: GAIT_LOOK, GAIT_EAT...) he's doing instead of moving, once per mood */
 +static KEEP unsigned lonk_emote_left, lonk_emote_late;   /* frames left; frames it's waited to start (those don't count, up to a second) */
@@ -360,7 +360,7 @@ index c05d6c3..355b415 100644
      survey_enabled = 1;
      fprintf(stderr, "[survey] enabled: test profile, game frame-end commands, original forceSetMatrix\n");
  }
-@@ -282,66 +553,6933 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
+@@ -282,66 +553,6985 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
                  tag, status, (unsigned long long)frame, (unsigned long long)actor, xyz[0], xyz[1], xyz[2]);
      else fprintf(stderr, "[survey] tag=%s status=%s frame=%llu actor=0\n", tag, status, (unsigned long long)frame);
  }
@@ -2559,22 +2559,26 @@ index c05d6c3..355b415 100644
 +enum { GAIT_IDLE, GAIT_WALK, GAIT_RUN, GAIT_DASH, GAIT_PARTY, GAIT_LOOK, GAIT_SURPRISE, GAIT_EAT, GAIT_MEAL, GAIT_YUCK, GAIT_JUMP,
 +       GAIT_FALL, GAIT_SULK, GAIT_LOOKUP, GAIT_EQUIP, GAIT_SWIM, GAIT_TREAD, GAIT_CLIMB, GAIT_GLIDE, GAIT_SWING, GAIT_SWIMDASH, GAIT_LOW, GAIT_CREEP, GAIT_SCURRY, GAIT_STEP,
 +       GAIT_LOCK, GAIT_ADVANCE, GAIT_RETREAT, GAIT_LEFT, GAIT_RIGHT, GAIT_HOP_L, GAIT_HOP_R, GAIT_FLIP, GAIT_FLIP_LAND, GAIT_HOP_F,
-+       GAIT_CUT1, GAIT_CUT2, GAIT_CUT3, GAIT_FINISH, GAIT_DASH_CUT, GAIT_JUMP_CUT, GAIT_CUT_LAND, GAITS };
++       GAIT_CUT1, GAIT_CUT2, GAIT_CUT3, GAIT_FINISH, GAIT_DASH_CUT, GAIT_JUMP_CUT, GAIT_CUT_LAND,
++       GAIT_WINDUP, GAIT_WINDUP_L, GAIT_WINDUP_3, GAITS };
 +static const char *const gait_names[GAITS] = {"idle", "walk", "run", "dash", "party", "look around", "surprise", "eat", "meal", "yuck",
 +                                              "jump", "fall", "sulk", "look up", "draw", "swim", "tread water", "climb", "glide", "swing", "fast swim", "crouch", "sneak walk", "sneak run", "sneak hop",
 +                                              "lock", "advance", "retreat", "strafe left", "strafe right", "hop left", "hop right", "flip", "flip land", "hop forward",
-+                                              "cut 1", "cut 2", "cut 3", "finisher", "dash cut", "jump cut", "cut landing"};
++                                              "cut 1", "cut 2", "cut 3", "finisher", "dash cut", "jump cut", "cut landing",
++                                              "wind up", "wind up left", "wind up third"};
 +
-+/* The lower body owns the attack. ChargeWait also precedes a single
-+   strike, so only bridge it briefly after a chainable cut. */
-+static int sword_cut(const char *all, float dt) {
++/* ChargeWait is the backswing on a tap too. The second and last
++   cuts draw back to the left, the third has its own preparation. */
++static int sword_cut(const char *all) {
 +    static const char *const names[] = {"CutS1", "CutS2", "CutS3", "CutSF", "CutDash", "CutJumpSt", "CutJumpLand"};
 +    static int last;
-+    static float gap;
 +    size_t len = strcspn(all, "|");
-+    if (last >= GAIT_CUT1 && last <= GAIT_CUT3 && len == 10 && !strncmp(all, "ChargeWait", len) &&
-+        (gap += dt) <= .15f) return last;
-+    gap = 0;
++    if (len == 10 && !strncmp(all, "ChargeWait", len)) {
++        if (last == GAIT_CUT1 || last == GAIT_CUT3) last = GAIT_WINDUP_L;
++        else if (last == GAIT_CUT2) last = GAIT_WINDUP_3;
++        else if (last < GAIT_WINDUP) last = GAIT_WINDUP;
++        return last;
++    }
 +    if (len == 9 && !strncmp(all, "CutJumpEd", len)) return last = GAIT_JUMP_CUT;
 +    for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
 +        if (strlen(names[i]) == len && !strncmp(all, names[i], len)) return last = GAIT_CUT1 + i;
@@ -2589,6 +2593,7 @@ index c05d6c3..355b415 100644
 +static int lonk_shield;   /* his shield is drawn, with or without a sword */
 +static int lonk_armed;   /* his weapons are out (twin_draw), and what kind: the mod's walk and run carry them (arms) */
 +static char lonk_arm_kind[8] = "Sword";
++static int lonk_arm_blunt;
 +static int lonk_arm_fused;   /* your weapon in hand is fused (your Link's own IsAttachedWeapon, read while it's out): his armed idle's _Build clip */
 +/* You hit him (LONK_MAD): what he does about it once he's stepped back. "survey lonk hit [gift|eat|silly]" picks one. */
 +enum { MAD_GIFT, MAD_EAT, MAD_SILLY, MAD_KINDS };   /* one in three each (tested) */
@@ -2702,9 +2707,17 @@ index c05d6c3..355b415 100644
 +           celebration even when he was crouching on the previous frame. */
 +        if (on >= GAIT_LOW || on == GAIT_PARTY) {
 +            struct { const char *name; uint64_t zero; } key = {"Temperature", 0};
-+            ((void (*)(uintptr_t, const void *, float))set_float)(bb, &key, on == GAIT_PARTY ? 0.f : 3000.f + on - GAIT_LOW);
++            float pose = on == GAIT_PARTY ? 0.f : 3000.f + on - GAIT_LOW;
++            if (lonk_arm_blunt && on >= GAIT_CUT1 && on <= GAIT_FINISH)
++                pose = 3024.f + on - GAIT_CUT1;
++            ((void (*)(uintptr_t, const void *, float))set_float)(bb, &key, pose);
 +            if ((on == GAIT_STEP || on >= GAIT_HOP_L) && lonk_gait != on && !emote_cmd) {
-+                anim_command(actor, "UseItem", body_slot);
++                /* Keep the fade into the backswing. It lasts longer than
++                   the strike, so restart the hit via Lift without it. */
++                /* The finisher starts low and turns before impact.
++                   Blend into that crouch instead of snapping down. */
++                int strike = (on >= GAIT_CUT1 && on <= GAIT_CUT3) || on == GAIT_DASH_CUT;
++                anim_command(actor, strike ? "Lift" : "UseItem", body_slot);
 +                anim_command(actor, "PauseMenuWait", body_slot);
 +            }
 +        }
@@ -2754,7 +2767,7 @@ index c05d6c3..355b415 100644
 +            /* Guard poses already anchor the root. Nesting them under the
 +               standing blender brings back a metre of travel per stride. */
 +            int guarded = hold[on] == 16 || hold[on] == 17;
-+            ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, dives || fire_now || on == GAIT_FLIP || guarded);
++            ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, dives || fire_now || on == GAIT_FLIP || on == GAIT_FINISH || on == GAIT_CUT_LAND || guarded);
 +            if (dives && !was_dive && !emote_cmd) { anim_command(actor, "UseItem", body_slot); anim_command(actor, "PauseMenuWait", body_slot); }
 +            was_dive = dives;
 +        }
@@ -2777,6 +2790,11 @@ index c05d6c3..355b415 100644
 +        /* Same clip, different clocks: in two paired dives his head passed waist
 +           height at 0.62 s, the player's at 0.34 s. Only accelerate the dive. */
 +        if (shown == GAIT_FLIP) rate = 1.6f;
++        if (shown >= GAIT_WINDUP) rate = 2.f;
++        if (shown == GAIT_CUT1) rate = 1.15f;
++        /* His first visible sample comes after two advances. Preserve
++           the overhead pose before the fast downward sweep. */
++        if (((shown >= GAIT_CUT1 && shown <= GAIT_FINISH) || shown == GAIT_DASH_CUT) && shown != lonk_gait) rate = .15f;
 +        /* At rate 1 the forward stride covers about 3.8 m/s. His shorter
 +           backward and sideways steps only cover about 2.2 m/s. */
 +        if (shown >= GAIT_ADVANCE && shown <= GAIT_RIGHT) {
@@ -3280,6 +3298,7 @@ index c05d6c3..355b415 100644
 +        if (test_guard_sword && !strcmp(lonk_arm_kind, "Sword")) yours = 1;
 +    }
 +    lonk_armed = yours;
++    lonk_arm_blunt = yours && ((test_combo && test_blunt) || bb_bool(player, "WeaponBlunt") == 1);
 +    if (yours) { int v = bb_bool(player, "IsAttachedWeapon"); if (v != -9) lonk_arm_fused = v == 1; }
 +    if (yours != was) fprintf(stderr, "[survey] twins: you %s your weapons, so does he\n", yours ? "draw" : "put away");
 +    was = yours;
@@ -4289,12 +4308,23 @@ index c05d6c3..355b415 100644
 +    const char *attack = all;
 +    if (test_combo) {
 +        unsigned elapsed = 240 - test_combo;
-+        attack = elapsed < 36 ? "" : elapsed < 57 ? "CutS1" : elapsed < 79 ? "CutS2" :
-+                 elapsed < 102 ? "CutS3" : elapsed < 156 ? "CutSF" : "";
++        attack = elapsed < 36 ? "" : elapsed < 43 ? "ChargeWait" : elapsed < 57 ? "CutS1" :
++                 elapsed < 63 ? "ChargeWait" : elapsed < 79 ? "CutS2" :
++                 elapsed < 85 ? "ChargeWait" : elapsed < 101 ? "CutS3" :
++                 elapsed < 108 ? "ChargeWait" : elapsed < 169 ? "CutSF" : "";
++        if (test_jump_cut) {
++            if (elapsed >= 36 && elapsed < 48 && grounded_low && !lonk_emote_left && !lonk_jump)
++                lonk_test_land = .64f;
++            attack = elapsed < 48 ? "" : elapsed < 66 ? "CutJumpSt" :
++                     elapsed < 84 ? "CutJumpEd" : elapsed < 120 ? "CutJumpLand" : "";
++        }
 +        test_combo = tick_down(test_combo);
 +    }
-+    int cut = sword_cut(follows_lock && lonk_twin && lonk_armed && !strcmp(lonk_arm_kind, "Sword") &&
-+                        !lonk_sneak && !lonk_swim && !lonk_climb && !lonk_you_moved ? attack : "", lonk_dt);
++    /* Sprint sheathes the sword. CutDash begins one frame before the
++       drawn flag changes, with the weapon already high on the right. */
++    int dash_start = !strncmp(attack, "CutDash", 7) && (!attack[7] || attack[7] == '|');
++    int cut = sword_cut(follows_lock && lonk_twin && (lonk_armed || dash_start) && !strcmp(lonk_arm_kind, "Sword") &&
++                        !lonk_sneak && !lonk_swim && !lonk_climb && !lonk_you_moved ? attack : "");
 +    if (cut) {
 +        idle_frames = 0;
 +        if (lonk_emote == GAIT_EQUIP || lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP ||
@@ -4886,6 +4916,14 @@ index c05d6c3..355b415 100644
 +       was, so he never got out, seen) */
 +    int special = dodge && dodge_age < .73f ? dodge :
 +                  recover > 0 && grounded_low && !lonk_sneak && !lonk_emote_left ? GAIT_FLIP_LAND : -1;
++    /* CutJumpSt adds a second upward impulse even at the top of
++       a stationary jump. Apply once, never on the descent command. */
++    static int was_jump_cut;
++    int jump_cut = cut == GAIT_JUMP_CUT && !strncmp(attack, "CutJumpSt", 9);
++    /* On uneven ground he can touch down a frame before the
++       attack arrives. Allow the same impulse from his own floor. */
++    int lift_cut = jump_cut && !was_jump_cut && (lonk_air || grounded_low) && !dodge && !lonk_dive && !lonk_climb && !lonk_swim;
++    was_jump_cut = jump_cut;
 +    if (cut && !dodge && !lonk_emote_left && !lonk_climb && !lonk_swim &&
 +        (cut == GAIT_JUMP_CUT || (!lonk_air && !lonk_jump && !falls))) special = cut;
 +    pouch_gait(special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? (lonk_you_glide ? GAIT_GLIDE : GAIT_FALL) : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
@@ -5169,6 +5207,16 @@ index c05d6c3..355b415 100644
 +        feet_mode = 1;
 +        float incoming = vy;
 +        if (snap) vy = 0;
++        else if (lift_cut) {
++            float start[3] = {a[0], feet + 1.4f, a[2]}, end[3] = {a[0], feet + 2.75f, a[2]}, hit[3];
++            if (!ray_cast(start, end, hit, NULL)) {
++                if (!lonk_air) {
++                    lonk_air_vel[0] = lonk_air_vel[1] = 0;
++                    lonk_air = 1;
++                }
++                vy = 8.2f + .5f*LONK_GRAVITY*lonk_dt;
++            }
++        }
 +        if (launch_dive) vy = LONK_DIVE_UP + 0.5f*LONK_GRAVITY*lonk_dt;
 +        if (lonk_jump > 0 && !lonk_air && (lonk_gait == GAIT_JUMP || (dodge && lonk_gait == dodge))) {   /* up he goes, the way he was going */
 +            vy = lonk_jump; feet += 0.06f; lonk_jump = 0; lonk_air = 1;
@@ -6717,9 +6765,13 @@ index c05d6c3..355b415 100644
 +    }
 +#endif
 +#if defined(TOTK_GAME_V143)
-+    if (!kind && (used = 0, sscanf(line, "survey lonk testcombo %n", &used)) == 0 && used && !line[used]) {
++    int jump_trial = (used = 0, sscanf(line, "survey lonk testcombo jump %n", &used)) == 0 && used && !line[used];
++    int blunt_trial = (used = 0, sscanf(line, "survey lonk testcombo blunt %n", &used)) == 0 && used && !line[used];
++    if (!kind && (jump_trial || blunt_trial || ((used = 0, sscanf(line, "survey lonk testcombo %n", &used)) == 0 && used && !line[used]))) {
 +        pthread_mutex_lock(&survey_lock);
 +        if (stalk_left && stalker_count) {
++            test_jump_cut = jump_trial;
++            test_blunt = blunt_trial;
 +            test_lock = test_combo = 240;
 +            test_guard_sword = 1;
 +            test_dodge = 0;

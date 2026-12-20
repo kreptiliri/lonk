@@ -444,15 +444,34 @@ def main():
             nodes[391]['Body']['Frame Controls'] != nodes[283]['Body']['Frame Controls'][::-1]):
         sys.exit('unexpected hot weapon pose')
     hot[0]['Node Index'] = 283
+    # Lift is unused on the companion. Its other branch already points
+    # to the running slope blend. The repeat meal's right hand has zero
+    # probability. Reuse those three leaves for alternating wind-ups.
+    meal = nodes[182]['Body']['Child Nodes']
+    if (children(nodes[165]) != [166, 174] or children(nodes[166]) != [167, 169] or
+            children(nodes[182]) != [183, 184] or meal[1]['Weight'] != 0):
+        sys.exit('unexpected lift or meal selector')
+    lift_cmd['Node Index'] = 174
+    meal[1]['Node Index'] = 183
     taken = reached(doc)
+    # Reuse unreachable selectors in place. Preserve their indices and
+    # GUIDs so the command table and existing references stay stable.
+    blunt = (165, 361, 362, 365)
+    for i in blunt:
+        if i in taken or nodes[i]['Node Type'] not in ('BoolSelector', 'PreviousTagSelector'):
+            sys.exit('no spare selector for blunt attacks')
+        nodes[i]['Node Type'] = 'SkeletalAnimation'
+        nodes[i]['Body'] = nodes[266]['Body'].copy()
     poses = ('Squat_Wait_FootL', 'Squat_Move_Walk', 'Squat_Move_Run', 'Squat_Step_F',
              'Nml_LockonBattle_Wait', 'Nml_LockonBattle_Run_F', 'Nml_LockonBattle_Run_B',
              'Nml_LockonBattle_Run_L', 'Nml_LockonBattle_Run_R', 'Nml_Lockon_Step_L_St',
              'Nml_Lockon_Step_R_St', 'Nml_Lockon_Jump_B_St', 'Nml_Lockon_Jump_B_Ed',
              'Nml_Lockon_Step_F_St', 'Sword_Attack_S1', 'Sword_Attack_S2', 'Sword_Attack_S3',
-             'Sword_Attack_SF', 'Sword_Attack_Dash', 'Sword_Attack_Jump_F_St', 'Sword_Attack_Jump_F_Ed')
+             'Sword_Attack_SF', 'Sword_Attack_Dash', 'Sword_Attack_Jump_F_St', 'Sword_Attack_Jump_F_Ed',
+             'Sword_Charge', 'Sword_Charge_L', 'Sword_Charge_S3',
+             'Sword_Blunt_Attack_S1', 'Sword_Blunt_Attack_S2', 'Sword_Blunt_Attack_S3', 'Sword_Blunt_Attack_SF')
     choices = []
-    for i, name in zip((241, 243, 374, 375, 210, 212, 215, 216, 377, 378, 384, 398, 400, 277, 266, 8, 16, 21, 24, 118, 391), poses):
+    for i, name in zip((241, 243, 374, 375, 210, 212, 215, 216, 377, 378, 384, 398, 400, 277, 266, 8, 16, 21, 24, 118, 391, 167, 169, 184, *blunt), poses):
         leaf = nodes[i]
         # Share the existing sparring swing with the first strike.
         if i == 266 and leaf['Body']['Animation'] != name:
