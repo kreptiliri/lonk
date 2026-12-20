@@ -26,7 +26,7 @@ index 9179e3c..95d94aa 100644
  #endif
  #ifndef GAME_NAME
 diff --git a/games/totk/runtime/world_survey.c b/games/totk/runtime/world_survey.c
-index c05d6c3..5d911a4 100644
+index c05d6c3..193c73f 100644
 --- a/games/totk/runtime/world_survey.c
 +++ b/games/totk/runtime/world_survey.c
 @@ -5,7 +5,10 @@
@@ -360,7 +360,7 @@ index c05d6c3..5d911a4 100644
      survey_enabled = 1;
      fprintf(stderr, "[survey] enabled: test profile, game frame-end commands, original forceSetMatrix\n");
  }
-@@ -282,66 +553,6869 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
+@@ -282,66 +553,6884 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
                  tag, status, (unsigned long long)frame, (unsigned long long)actor, xyz[0], xyz[1], xyz[2]);
      else fprintf(stderr, "[survey] tag=%s status=%s frame=%llu actor=0\n", tag, status, (unsigned long long)frame);
  }
@@ -2732,7 +2732,10 @@ index c05d6c3..5d911a4 100644
 +            struct { const char *name; uint64_t zero; } d_key = {"Burning", 0};
 +            int dives = lonk_dive && on == GAIT_FALL;
 +            static int was_dive;
-+            ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, dives || fire_now || on == GAIT_FLIP);
++            /* Guard poses already anchor the root. Nesting them under the
++               standing blender brings back a metre of travel per stride. */
++            int guarded = hold[on] == 16 || hold[on] == 17;
++            ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, dives || fire_now || on == GAIT_FLIP || guarded);
 +            if (dives && !was_dive && !emote_cmd) { anim_command(actor, "UseItem", body_slot); anim_command(actor, "PauseMenuWait", body_slot); }
 +            was_dive = dives;
 +        }
@@ -2755,7 +2758,12 @@ index c05d6c3..5d911a4 100644
 +        /* Same clip, different clocks: in two paired dives his head passed waist
 +           height at 0.62 s, the player's at 0.34 s. Only accelerate the dive. */
 +        if (shown == GAIT_FLIP) rate = 1.6f;
-+        if (shown >= GAIT_ADVANCE && shown <= GAIT_RIGHT) rate = fminf(1.65f, fmaxf(.45f, speed / 3.8f));
++        /* At rate 1 the forward stride covers about 3.8 m/s. His shorter
++           backward and sideways steps only cover about 2.2 m/s. */
++        if (shown >= GAIT_ADVANCE && shown <= GAIT_RIGHT) {
++            float stride_speed = shown == GAIT_ADVANCE ? 3.8f : shown == GAIT_RETREAT ? 2.3f : 2.2f;
++            rate = fminf(1.85f, fmaxf(.45f, speed / stride_speed));
++        }
 +        if (shown == GAIT_CREEP) rate = fminf(1.3f, fmaxf(0.5f, speed * 0.8f / 1.5f));
 +        if (shown == GAIT_SCURRY) rate = fminf(1.6f, fmaxf(0.7f, speed / 3.0f));
 +        if (shown == GAIT_FALL && lonk_dive) rate = 1.85f;
@@ -5430,7 +5438,14 @@ index c05d6c3..5d911a4 100644
 +            last_fit = fit;
 +            float limit = 4.8f * lonk_dt;
 +            float next = fmaxf(0, fminf(.55f, fit+delta));
-+            if (lonk_gait == GAIT_STEP) {
++            if (lonk_gait >= GAIT_LOCK && lonk_gait <= GAIT_RIGHT) {
++                /* Guard roots already lower the waist (shield about 6 cm,
++                   sword and shield 15 cm). Follow the stance, not each
++                   passing foot as the legs trade places. */
++                float lowered = lonk_twin && lonk_shield ? (lonk_armed ? .15f : .06f) : 0;
++                next = squat_drop + ease(.18f)*(fmaxf(0, fit-lowered)-squat_drop);
++                limit = 1.35f*lonk_dt;
++            } else if (lonk_gait == GAIT_STEP) {
 +                /* Both toes leave the floor and trade places. Inferring height
 +                   from the lower one gave him two false peaks on take-off.
 +                   Use the step's clock and a single rise, float and landing. */

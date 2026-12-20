@@ -454,6 +454,15 @@ def main():
         nodes[arm].pop('Sync Controls', None)
         nodes[arm]['Body'].pop('Frame Controls', None)
         nodes[arm]['Body']['Animation'] = name
+        # A second blender under the standing root lets stride travel
+        # through. Take both root bones from the stationary guard in this
+        # same blend, leaving the stepping legs on the movement clip.
+        mask = next(g for g in doc['Bone Groups'] if g['Name'] == group)
+        roots = [b for b in mask['Bones'] if b['Name'] in ('Root', 'Skl_Root')]
+        if len(roots) != 2:
+            sys.exit('missing guard root bones')
+        for bone in roots:
+            bone['Unknown'] = 1.0
         body = nodes[blend]['Body']
         for key in ('Unknown 1', 'Blend Rate', 'Unknown 3', 'Unknown 4'):
             body[key] = still['Body'][key]
