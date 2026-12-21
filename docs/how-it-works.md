@@ -616,3 +616,19 @@ SideStep covers both forward jumps and side hops. The first movement after the c
 Rebuild the mod alongside the runtime. Case 14 uses Temperature values 3004–3013 for the stance, four strides, two side hops, flip, landing and forward hop. The forward hop keeps its own lock-on animation through the descent.
 
 With the shield drawn, case 16 layers Shield_Guard_Wait on the left arm. With a sword too, case 17 uses Sword_Guard_Wait on both arms. The same stride selector drives the legs in both cases. Both guard masks take Root and Skl_Root from the stationary guard clip. The runtime bypasses the usual standing blend for these cases because nesting the two blends let his body move a second time and snap back at every loop. Backward and sideways strides are shorter, so their clocks run faster at the same ground speed. The flip and its landing keep their full-body poses. These poses don't intercept attacks.
+
+### One-handed and two-handed attacks
+
+The runtime mirrors your melee attack commands (`CutS1`..`CutS4`, `CutSF`, `CutDash`, `CutJumpSt`/`CutJumpEd`, `ChargeWait`, `ChargeAttack`, `ChargeLSwordSpin`) through Temperature cases `3014`–`3044` and `HoldAnimationType` cases `18`–`20`. Blunt weapons read your `WeaponBlunt` flag and route to their own swing clips.
+
+- **One-handed combos & finishers:** Wind-ups (`Sword_Charge*`) bridge short `ChargeWait` gaps between swings. Cuts reset cleanly via the Lift selector so rapid swings don't get smoothed away by a 10-frame fade. The finisher and jump-attack landing bypass the standing root so his full-body spin and crouch land cleanly, with a single upward impulse matching your `CutJumpSt` rise.
+- **One-handed charged spins:** Stationary spins use an `ArmR` root-only blend so his waist doesn't drift across the ground while turning; walking while charging layers the charge torso mask over four directional strides (cases 18–19).
+- **Two-handed attacks:** Heavy swings, spins, dash cuts and jump slams use case 20, taking only `Root` from standing so hips stay active without doubling spin rotation or lurching forward on slams.
+- **Visual effects:** White weapon trails (`WeaponBlur`/`EffectBlur`) and ground impact shockwaves aren't present on `PouchPlayer` and remain deferred.
+
+### Bows, arrows and fused materials
+
+Bow mirroring uses `HoldAnimationType` cases `27`–`33` layered over ground strides (and `Fall_Loop` + bow arms in mid-air), with dedicated `A_Pose_Bow_Wait` at rest so his feet stay planted when carrying an undrawn bow. Aim pitch comes from your wrist line via bounded lean, and walking aim restores step rise and sway from relative ankle heights.
+
+- **Real recoverable arrows:** `PouchPlayer` already owns a `Shooter` component with a `NormalArrow`, but binds it to the inventory scene with a pool of 1. The mod expands `CreateNumOnInitialization` and `MaxActors` from 1 to 6 in `ShooterParam`. On aim, the runtime nocks one of Lonk's own arrows, moves it to the world scene along his wrist line, and fires it natively when your shooter counter advances, copying velocity, power and flight parameters while suppressing shots through the player. Landed arrows persist in the world and can be picked up; when all six slots are full, the oldest landed arrow is returned natively via `0x1bfa7a8` (and unused nocked arrows return on draw cancel).
+- **Fused arrows:** When you fuse a material to your arrow, the runtime reads the attached actor off your arrow's `Shootable` component (`+0x228` -> `+0x440` -> `+0x130`) and spawns a separate attachment copy for Lonk through a private asynchronous watcher, attaching it via `0x1d1ee5c` without touching your inventory, refund or durability paths. Mid-draw swaps and cancels update or clear his attachment cleanly, and nearby terrain guards reduce accidental self-hits on explosive/elemental fuses.

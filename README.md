@@ -59,6 +59,8 @@ Runs on the [MacNativeGames](https://github.com/ly05010419/MacNativeGames) nativ
 And whatever the mood, he watches you:
 
 - while targeting, he faces your opponent, strafes, backs up and copies your side hops and backflips. If he can't see the target, he faces the same way you do.
+- he mirrors your one-handed sword and blunt-weapon combos (wind-ups, finisher turns, sprint cuts, jump attacks, and stationary or walking charged spins) and your two-handed swings, charged spins, jumps and slams.
+- he mirrors your bow: carries it at rest and on the move, aims while walking or in mid-air, nocks and fires real recoverable arrows, and copies fused materials onto his own arrows without spending yours.
 - he copies your crouch, slow walk, quick sneak and low hop. Under a low ceiling he follows your recent footsteps and checks for room to stand. Tight corners can still catch him.
 - he jumps when you jump or flip, higher on the run and higher still sprinting
 - you get hit: he startles
@@ -176,7 +178,9 @@ reload.
   he just walks over.
 - As your twin he only reaches for his weapons standing still; moving, they just switch between his back and his hands.
 - As your twin he holds a two-hander in one hand when he stands still (his tree has no two-handed idle; it looks tough, so
-  it stays). He raises his shield in front of him while targeting, even with your sword put away. He doesn't block hits yet.
+  it stays). He raises his shield in front of him while targeting, even with your sword put away. He doesn't block hits yet,
+  and white weapon swing trails and ground impact sparks are not wired yet.
+- Spear attacks aren't mirrored yet, and his armed spear run plays the upper-body clip whole-body (no leg stride).
 - As your twin he's in his underwear for about half a second after he spawns, until his clothes are on.
 - On slopes his feet sit like yours now (measured), but only uphill does he switch to the slope clips: downhill, and with
   his weapons out, he keeps his flat walk and run. On ground steeper than about 50 degrees he still just runs, where your
