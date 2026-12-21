@@ -123,7 +123,11 @@ final class Panel: NSObject, NSApplicationDelegate {
             menu("Looks", [("twin", ["survey lonk twin"]), ("naked", ["survey lonk naked"]), ("random outfit", ["survey lonk outfit random"])] +
                           outfits.map { o in (o, ["survey lonk outfit \(o)"]) }),
             menu("More", poses.map { p in ("loop: \(p)", ["survey lonk pose \(p)"]) } +
-                         [("no buddy", ["survey lonk nobuddy"]), ("buddy ok", ["survey lonk buddyok"]),
+                         [("friendly fire: auto in duel", ["survey lonk ff auto"]),
+                          ("friendly fire: on", ["survey lonk ff on"]),
+                          ("friendly fire: off", ["survey lonk ff off"]),
+                          ("friendly fire: status", ["survey lonk ff status"]),
+                          ("no buddy", ["survey lonk nobuddy"]), ("buddy ok", ["survey lonk buddyok"]),
                           ("no stalk", ["survey lonk nostalk"]), ("stalk ok", ["survey lonk stalkok"])]),
         ])
         status.font = .monospacedSystemFont(ofSize: 10, weight: .regular)

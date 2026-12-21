@@ -879,6 +879,20 @@ static void pouch_gait(int gait, float speed) {
                 anim_command(actor, "PauseMenuWait", body_slot);
             }
         }
+        /* The spar clip can park at phase 1 indefinitely while its command
+           clock keeps advancing. Give him a recovery beat, then restart
+           the actual clip so the next hit follows a visible backswing. */
+        static float spar_end;
+        float phase;
+        if (on == GAIT_SWING && lonk_gait == on && !emote_cmd &&
+            read_mem(body+0x1e0,&phase,4) && phase >= .999f && phase <= 1) {
+            spar_end += lonk_dt;
+            if (spar_end >= .3f) {
+                anim_command(actor,"Lift",body_slot);
+                anim_command(actor,"PauseMenuWait",body_slot);
+                spar_end = 0;
+            }
+        } else spar_end = 0;
         int fire_now = 0;   /* (WeaponFire this frame: round the root's blender, lonkmod41 reads "Burning" for that, below) */
         /* Jump also selects case 15 under UseItem. Until his first real climb the menu's ShieldEquip
            could select a wall hang during an ordinary fall. Set all three selectors even for a plain fall. */

@@ -59,6 +59,9 @@ struct rec_frame {
     uint16_t rock_skip;   /* (actor hits the rock tests passed through this frame: gear, his fused rocks...) */
     float gear_rot[2][3][9];   /* (each one's weapon, bow, shield: the actor's rotation, 3x3 as the game keeps it at ACTOR_ROT; NAN none) */   /* (rock_in is the rule below: 1 inside, 0 air, 0xff not looked; rock_top = how deep, cm, across
                                             the nearest face (the gap to it x its steepness); rock_count the old count, tops - undersides above) */
+    int32_t player_life, enemy_life;
+    uint32_t melee_contacts;
+    uint8_t melee_active, friendly_fire;
 };
 #define SCENE_R 3.0f
 static struct rec_frame rec_ring[REC_FRAMES];
@@ -863,6 +866,7 @@ static int obs_layout_text(char *t, size_t size) {
     OBS_F(in_user, "B", 16) OBS_F(in_synth, "B", 16) OBS_F(in_mouse, "B", 1) OBS_F(in_pad_on, "B", 1) OBS_F(in_look, "f", 2) OBS_F(in_buttons, "Q", 1)
     OBS_F(in_pad_buttons, "Q", 1) OBS_F(in_stick, "h", 4) OBS_F(in_pad, "h", 4) OBS_F(cam, "f", 9) OBS_F(cam_hit, "f", 2) OBS_F(cam_head, "f", 2)
     OBS_F(ygear, "f", 9) OBS_F(ygear_out, "b", 3) OBS_F(mdl_age, "B", 10) OBS_F(mdl_full, "B", 10) OBS_F(rock_in, "B", 2 * BODY_PARTS) OBS_F(rock_top, "h", 2 * BODY_PARTS) OBS_F(rock_count, "B", 2 * BODY_PARTS) OBS_F(rock_skip, "H", 1) OBS_F(gear_rot, "f", 54)
+    OBS_F(player_life, "i", 1) OBS_F(enemy_life, "i", 1) OBS_F(melee_contacts, "I", 1) OBS_F(melee_active, "B", 1) OBS_F(friendly_fire, "B", 1)
 #undef OBS_F
     n += snprintf(t + n, size - n, "names parts"); for (int k = 0; k < BODY_PARTS; k++) n += snprintf(t + n, size - n, "|%s", body_names[k]);
     n += snprintf(t + n, size - n, "\nnames gaits"); for (int k = 0; k < GAITS; k++) n += snprintf(t + n, size - n, "|%s", gait_names[k]);
@@ -1036,6 +1040,13 @@ static void rec_take(uintptr_t player, uint64_t frame) {
     atomic_store(&obs_near_player, player);
     if (!obs_is_off()) { obs_skel_take(r, frame); obs_side_take(r, player, him); obs_side_events(player, him, frame); obs_rock_parts(r); obs_scan_step(r); }
     anim_cmds(player, r->you_cmds, sizeof r->you_cmds);
+    r->player_life = melee_life(player);
+    char enemy_name[64];
+    r->enemy_life = lonk_enemy_left && melee_enemy && actor_name_at(melee_enemy, enemy_name) &&
+                    !strncmp(enemy_name, "Enemy_", 6) ? melee_life(melee_enemy) : -1;
+    r->melee_contacts = melee_contacts;
+    r->melee_active = melee_weapon != 0;
+    r->friendly_fire = melee_friendly();
     memcpy(r->said, lonk_said, sizeof r->said); lonk_said[0] = 0;
     r->you_climb = (int8_t)lonk_you_climb;
     r->gait = (int8_t)lonk_gait; r->kind = (int8_t)lonk_kind; r->climb = (int8_t)lonk_climb; r->clip = (int8_t)lonk_climb_clip;

@@ -1,3 +1,51 @@
+enum { RIVAL_COMBO, RIVAL_DASH, RIVAL_JUMP, RIVAL_SPIN, RIVAL_MOVES };
+static const char *rival_move(int move, int heavy, float t) {
+    if (move == RIVAL_SPIN) {
+        if (heavy) return t < 2.8f ? "ChargeLSwordSpin" : t < 3.9f ? "ChargeAttack" : "";
+        return t < .95f ? "ChargeWait" : t < 1.9f ? "ChargeAttack" : "";
+    }
+    t -= .36f;
+    if (t < 0) return heavy ? "ChargeLSwordSpin" : "ChargeWait";
+    if (move == RIVAL_DASH) return t < .8f ? "CutDash" : "";
+    if (move == RIVAL_JUMP)
+        return t < (heavy ? .42f : .30f) ? "CutJumpSt" : t < .62f ? "CutJumpEd" :
+               t < 1.25f ? "CutJumpLand" : "";
+    if (heavy) return t < .8f ? "CutS1" : t < 1.95f ? "CutSF" : "";
+    return t < .28f ? "CutS1" : t < .40f ? "ChargeWait" : t < .70f ? "CutS2" :
+           t < .82f ? "ChargeWait" : t < 1.14f ? "CutS3" : t < 1.28f ? "ChargeWait" :
+           t < 2.02f ? "CutSF" : "";
+}
+
+/* Distance along the committed heading, independent of target movement.
+   The first two steps match recorded CutS1/S2 travel. */
+static float rival_travel(int move, int heavy, float t) {
+    t -= .36f;
+    float first = fminf(1, fmaxf(0,t/.16f));
+    if (move == RIVAL_DASH) return 1.05f*fminf(1,fmaxf(0,t/.28f));
+    if (move != RIVAL_COMBO) return 0;
+    if (heavy) return .24f*first;
+    return .19f*first + .10f*fminf(1,fmaxf(0,(t-.40f)/.16f));
+}
+
+struct rival_health { int hp, max, retreat; float elapsed; };
+static void rival_damage(struct rival_health *h, int damage) {
+    if (!h->max || h->retreat) return;
+    h->hp = damage >= h->hp ? 0 : h->hp-damage;
+    if (h->hp <= h->max/10) { h->retreat = 1; h->elapsed = 0; }
+}
+
+static void rival_heal(struct rival_health *h, float distance, int grounded, float dt) {
+    if (!h->retreat) return;
+    h->elapsed += dt;
+    if (h->retreat == 1 && grounded && (distance >= 7 || h->elapsed >= 2.5f)) {
+        h->retreat = 2;
+        h->elapsed = 0;
+    } else if (h->retreat == 2 && h->elapsed >= 1.6f) {
+        h->hp = h->max;
+        h->retreat = 0;
+    }
+}
+
 static void lonk_step(uint64_t frame, uintptr_t player) {
     {
         static uint64_t last_ns;
@@ -138,7 +186,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     if ((lonk_kind == LONK_STALK || lonk_kind == LONK_BEHIND) && stalk_dash) speed = LONK_SPRINT;
     static struct {
         float clock, recovery, duration, recoil[2], pressure, read_charge, counter, guard_age;
-        int reverse, reaction, hits, tagged, committed;
+        int reverse, reaction, hits, tagged, committed, move, evade, dead;
+        struct rival_health health;
+        float cooldown, draw, reload, opening, heading[2], travel;
+        int disengage, heavy;
+        uintptr_t owner, twin;
     } duel;
     switch (lonk_kind) {
     case LONK_BLOCK: {   /* gets 2.5 m in front of you, facing you, and stays in your way */
@@ -247,24 +299,40 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
            Keep knockback on the normal terrain and wall movement path. */
         float ux = off > .01f ? (a[0]-p[0])/off : fx;
         float uz = off > .01f ? (a[2]-p[2])/off : fz;
-        if (entering) {
+#if defined(TOTK_GAME_V143)
+        int life = melee_life(player);
+        uintptr_t twin = 0;
+        for (unsigned i = 0; i < stalker_count; i++)
+            if (!strcmp(stalkers[i].name,"PouchPlayer")) twin = stalkers[i].actor;
+        if (entering || duel.owner != player || duel.twin != twin || (duel.dead && life > 0)) {
+            entering = 1;
             memset(&duel, 0, sizeof duel);
+            duel.owner = player;
+            duel.twin = twin;
             lonk_emote_left = 0;
         }
+        duel.dead = life == 0 || (duel.dead && life < 0);
+        if (!duel.health.max && life > 0) duel.health.hp = duel.health.max = life;
+        duel_bow = 0;
+        duel.opening = fmaxf(0,duel.opening-lonk_dt);
+        duel.cooldown = fmaxf(0,duel.cooldown-lonk_dt);
+        duel.reload = fmaxf(0,duel.reload-lonk_dt);
+        if (duel.dead) { duel.draw = 0; duel.committed = 0; speed = 0; break; }
+#endif
         duel.recovery = fmaxf(0, duel.recovery-lonk_dt);
         duel.pressure = fmaxf(0, duel.pressure-lonk_dt);
-        /* Let a combo finish. Keep his shield in range between blows
-           instead of circling out of the follow-up. */
-        if (!duel.recovery && !duel.pressure && (duel.committed || (!duel.counter && duel.read_charge < .12f)))
+        /* Stay outside sword reach until the approach. A dodge or a
+           retreat after a burst creates space before the next approach. */
+        if (!duel.recovery && !duel.health.retreat &&
+            (duel.committed || (!duel.pressure && !duel.counter && duel.read_charge < .12f)))
             duel.clock += lonk_dt;
-        if (duel.clock >= 3.55f) { duel.clock = 0; duel.reverse ^= 1; }
+        if (!duel.committed) duel.clock = fminf(duel.clock,2.6f);
         float beat = duel.clock;
-        float side = beat < .58f || (beat > .82f && beat < 1.25f) || beat > 3.04f ? 1.f : 0;
-        if (duel.reverse != (beat > .82f)) side = -side;
-        if (off > 3.4f || off < 1.25f || duel.pressure || duel.read_charge > .12f) side = 0;
-        float radius = duel.pressure ? 1.55f : beat < 1.35f ? 2.f : beat < 2.67f ? 1.32f : 2.48f;
-        /* A tangent that constantly turns adds a little outward travel. */
-        if (side) radius -= .05f;
+        float side = beat > .65f && beat < 2.12f && off > 1.7f && off < 4.5f ?
+                     (duel.reverse ? -1.1f : 1.1f) : 0;
+        float radius = beat < .65f ? 3.65f : beat < 2.12f ? 3.05f :
+                       duel.move == RIVAL_DASH ? 2.7f : 1.68f;
+        if (duel.pressure || duel.read_charge > .12f) { side = 0; radius = 2.35f; }
         if (duel.recovery) {
             /* Recoil relative to the contact point, never chase a
                retreating opponent while staggered. */
@@ -274,10 +342,39 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             stop = .06f;
             break;
         }
+#if defined(TOTK_GAME_V143)
+        if (duel.health.retreat) {
+            int before = duel.health.retreat;
+            rival_heal(&duel.health,off,!lonk_air && !lonk_swim && !lonk_climb,lonk_dt);
+            if (before != duel.health.retreat)
+                lonk_say("[survey] duel: apple %s hp=%d frame=%llu\n",duel.health.retreat ? "eat" : "done",
+                         duel.health.hp,(unsigned long long)frame);
+            if (duel.health.retreat) {
+                float run = duel.health.retreat == 1 ? 5 : 0;
+                target[0] = a[0]+ux*run; target[2] = a[2]+uz*run;
+                speed = LONK_SPRINT; stop = .05f;
+                break;
+            }
+            duel.clock = 2.15f;
+            duel.reload = 3;
+        }
+        uintptr_t equipment = pouch_eu(player);
+        if (!melee_friendly() || !equipment || off < 4 || off > 35 || duel.pressure || !eu_link_actor(equipment,3))
+            duel.draw = 0;
+        else if (!duel.committed && !duel.reload && (off > 6 || duel.draw)) {
+            duel.draw += lonk_dt;
+            if (duel.draw >= 1.55f) { duel.draw = 0; duel.reload = 4; }
+            else {
+                duel_bow = duel.draw < 1.16f ? GAIT_BOW_AIM : GAIT_BOW_SHOOT;
+                target[0] = a[0]; target[2] = a[2]; stop = .1f;
+                break;
+            }
+        }
+#endif
         target[0] = p[0]+ux*radius-uz*side;
         target[2] = p[2]+uz*radius+ux*side;
         /* LockOnMove sustained full strides, measured over 12 frames. */
-        speed = off > 4 ? LONK_RUN : side ? 5.5f : radius > off ? 4.7f : 5.2f;
+        speed = off > 4 ? LONK_RUN : side ? 3.3f : radius > off ? 4.7f : 5.2f;
         stop = .09f;
         break;
     }
@@ -285,7 +382,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         target[0] = a[0]; target[2] = a[2];
         break;
     case LONK_SPAR: {   /* you're fighting something he's seen: he runs up to it (1.6 m short, from where he is) and swings at it
-                           (no damage yet), till it's out of his sight for 3 s or you haven't swung for 5 s */
+                           till it's out of his sight for 3 s or you haven't swung for 5 s */
         lonk_you_swung += lonk_ticks;
         float ex = lonk_enemy[0] - a[0], ez = lonk_enemy[2] - a[2], el = fmaxf(hypotf(ex, ez), 0.01f);
         target[0] = lonk_enemy[0] - ex / el * 1.6f; target[2] = lonk_enemy[2] - ez / el * 1.6f;
@@ -558,6 +655,14 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     int crouch = !strncmp(all, "Crouch", 6) || roll || test_sneak;
     test_step = tick_down(test_step);
     test_sneak = tick_down(test_sneak);
+    /* A dodge launches in the same tick it is selected. If a block or
+       flinch won that tick, discard its unspent impulse before testing
+       footing. Keep real jump emotes and aimed ledge jumps intact. */
+    if (lonk_kind == LONK_DUEL && !lonk_air && lonk_jump > 0 && !lonk_jump_aimed &&
+        !(lonk_emote_left && lonk_emote == GAIT_JUMP)) {
+        lonk_say("[survey] duel: interrupted takeoff %.2f frame=%llu\n",lonk_jump,(unsigned long long)frame);
+        lonk_jump = 0;
+    }
     int grounded_low = !lonk_air && !lonk_swim && !lonk_climb && !lonk_falling && !lonk_jump && isfinite(a[1]);
     int passage = follows_low && grounded_low && ground_mode == GROUND_TERRAIN && sneak_path(p, a, crouch, target);
     lonk_sneak = grounded_low && ((follows_low && crouch) || passage || test_sneak || test_step);
@@ -584,6 +689,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     int flip = !strncmp(all, "BackFlip|", 9) || !strcmp(all, "BackFlip");
     int step = flip ? 2 : side_step;
     int dueling = lonk_kind == LONK_DUEL;
+    if (!dueling) duel_bow = 0;
     if (dueling) step = 0;
     int follows_lock = dueling || (follows_low && hypotf(p[0]-a[0],p[2]-a[2]) < 6) || test_lock;
     if (!lonk_air || lonk_dive || lonk_swim || lonk_climb) dodge = 0;
@@ -598,11 +704,34 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         /* Read a held wind-up, then parry the release. Quick combo
            links never arm the counter. Commit once to each return. */
         duel.counter = duel.read_charge >= .55f ? .32f : fmaxf(0,duel.counter-lonk_dt);
-        if (duel.recovery || duel.pressure || duel.clock < 1.77f || duel.clock >= 2.65f)
-            duel.committed = 0;
-        else if (duel.clock < 2.09f && off < 2.2f && !duel.counter && !duel.read_charge)
+        if (!duel.recovery && !duel.pressure && !duel.health.retreat && !duel.dead &&
+            !dodge && !recover && grounded_low && !duel_bow && !duel.committed && duel.clock >= 2.6f &&
+            off > .1f && off < (duel.move == RIVAL_DASH ? 3.05f : 2.05f) &&
+            !duel.counter && !duel.read_charge && lonk_armed) {
             duel.committed = 1;
-        if (duel.committed) attack = duel.clock < 2.09f ? "ChargeWait" : "CutS1";
+            duel.heavy = !strcmp(lonk_arm_kind,"Lsword");
+            duel.travel = 0;
+            duel.heading[0] = (p[0]-a[0])/off;
+            duel.heading[1] = (p[2]-a[2])/off;
+        }
+        if (duel.committed) {
+            float t = duel.clock-2.6f;
+            attack = rival_move(duel.move,duel.heavy,t);
+            /* Cancel only between combo links. Never drag an active
+               blade after a retreating opponent. */
+            int whiff = duel.move == RIVAL_COMBO && t > .6f &&
+                        (off > 2.65f || (p[0]-a[0])*duel.heading[0]+(p[2]-a[2])*duel.heading[1] < .35f*off) &&
+                        (duel.heavy ? t >= 1.16f : !strcmp(attack,"ChargeWait"));
+            if (!*attack || whiff || !lonk_armed || duel.heavy != !strcmp(lonk_arm_kind,"Lsword")) {
+                attack = "";
+                duel.disengage = off < 3.1f;
+                duel.committed = 0;
+                duel.opening = duel.move == RIVAL_SPIN ? .8f : .45f;
+                duel.move = (duel.move+1)%RIVAL_MOVES;
+                duel.clock = 0;
+                duel.reverse ^= 1;
+            }
+        }
     }
     if (test_combo) {
         unsigned elapsed = 240 - test_combo;
@@ -664,7 +793,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     int bow = follows_lock && lonk_twin && lonk_bow && !lonk_sneak && !lonk_swim && !lonk_climb &&
               !lonk_dive && !lonk_you_moved && !cut && !dodge;
     int air_bow = bow && lonk_air && !strncmp(all, "Jump|", 5);
-    int shot = bow ? bow_pose(all, air_bow) : 0;
+    int shot = bow ? (dueling ? duel_bow : bow_pose(all, air_bow)) : 0;
     /* Between aerial shots the upper slot briefly clears. Keep following
        the player's slowed travel until the bow goes away or we land. */
     static int floating;
@@ -682,17 +811,38 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     /* Keep the stride over short drops, just as ordinary walking does.
        A dodge still needs solid footing at take-off. */
     int locking = lock_left > 0 && (dodge || (!lonk_air && !lonk_jump && lonk_falling <= 12 && isfinite(a[1])));
+    if (dueling && (duel.health.retreat || duel.opening)) {
+        locking = 0;
+        if (duel.health.retreat == 1) face_player = 0;
+    }
     if (locking) {
         idle_frames = 0;
         if (lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP || lonk_emote == GAIT_EAT) lonk_emote_left = 0;
     }
-    if (locking && grounded_low && !lonk_emote_left && (test_dodge || (step && step != last_step))) {
+    int incoming_cut = !strncmp(all,"Cut",3) || !strncmp(all,"ChargeAttack",12);
+    int reset_hop = duel.disengage && !duel.opening && duel.clock < 1.35f;
+    int evade = dueling && !duel.cooldown && !duel.recovery && !duel.health.retreat &&
+                !duel.committed && !duel.dead && !duel_bow && !recover && grounded_low &&
+                ((duel.pressure && off < 2.8f) || (incoming_cut && off < 3.2f) ||
+                 (reset_hop && off < 4.2f));
+    if (locking && grounded_low && !lonk_emote_left && (evade || test_dodge || (step && step != last_step))) {
         int dir = test_dodge == 3 ? 0 : test_dodge ? test_dodge : flip ? 2 : fabsf(across) > fabsf(along) ? (across > 0 ? 1 : -1) : 0;
-        if (test_dodge || flip || (was_side && moved_p > .005f)) {
+        if (evade) {
+            int back = off < 1.6f || (reset_hop && duel.reverse) || duel.pressure;
+            dir = back ? 2 : (++duel.evade % 2 ? 1 : -1);
+            duel.disengage = 0;
+            duel.cooldown = 1.65f;
+            if (incoming_cut && !duel.pressure) duel.clock = 2.05f;
+        }
+        if (evade || test_dodge || flip || (was_side && moved_p > .005f)) {
             last_step = step;
             recover = 0;
             float ux = dir == 2 ? -fx : dir ? -fz*dir : fx;
             float uz = dir == 2 ? -fz : dir ? fx*dir : fz;
+            if (evade && off > .01f) {
+                ux = dir == 2 ? (a[0]-p[0])/off : (a[2]-p[2])*dir/off;
+                uz = dir == 2 ? (a[2]-p[2])/off : (p[0]-a[0])*dir/off;
+            }
             if (!low_roof(a, 2.85f) && !ray_blocked(a, ux, uz, .65f)) {
                 dodge = dir == 2 ? GAIT_FLIP : dir < 0 ? GAIT_HOP_L : dir > 0 ? GAIT_HOP_R : GAIT_HOP_F;
                 float pace = dir == 2 ? 4.6f : 5.55f;
@@ -746,7 +896,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (!strcmp(cmd, "Jump") || (!follows_lock && (!strcmp(cmd, "BackFlip") || !strcmp(cmd, "SideStep")))) react = GAIT_JUMP;
         else if (!strncmp(cmd, "Damage", 6) || !strcmp(cmd, "Freeze") || !strcmp(cmd, "Eaten")) react = GAIT_SURPRISE;
         else if ((!strncmp(cmd, "CutS", 4) || !strcmp(cmd, "CutDash") || !strncmp(cmd, "ChargeAttack", 12) || !strcmp(cmd, "ChargeLSwordSpin")) &&
-                 ll < 3 && facing_him && lonk_kind != LONK_MAD) {   /* swinging at him: he's mad (running off for good got lost on
+                 ll < 3 && facing_him && lonk_kind != LONK_MAD && !(lonk_kind == LONK_SPAR && lonk_enemy_left)) {   /* swinging at him: he's mad (running off for good got lost on
                                                                     cliffs and in water; now he only steps back) */
             lonk_say("[survey] lonk: you swung at him (%s)\n", cmd);
             lonk_enter(LONK_MAD, 600); lonk_emote_start(GAIT_SURPRISE);
@@ -791,11 +941,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     static float face[2] = {0, 1};
 #if defined(TOTK_GAME_V143)
     if (!dueling || entering) test_impact = 0;
-    if (dueling && grounded_low) {
+    if (dueling && grounded_low && !duel.dead && !duel.health.retreat) {
         float center[3], *shield = NULL;
         int guarding = (lonk_gait >= GAIT_LOCK && lonk_gait <= GAIT_RIGHT) ||
                        (lonk_gait >= GAIT_BLOCK && lonk_gait <= GAIT_PARRY);
-        if (guarding && lonk_shield && (p[0]-a[0])*face[0]+(p[2]-a[2])*face[1] > .3f*off) {
+        if (guarding && !duel.opening && lonk_shield && (p[0]-a[0])*face[0]+(p[2]-a[2])*face[1] > .3f*off) {
             for (unsigned i = 0; i < stalker_count; i++) {
                 if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
                 uintptr_t eu = pouch_eu(stalkers[i].actor), gear = eu ? eu_link_actor(eu,4) : 0;
@@ -803,15 +953,20 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                     (center[0]-a[0])*face[0]+(center[2]-a[2])*face[1] > .1f) shield = center;
             }
         }
-        /* His return stroke only scores a touch. A timed guard can
+        /* Track visual touches independently of native contacts. A timed guard can
            interrupt him. Never call Player damage or durability code. */
         /* The course supplies only a virtual defender, never Player input. */
         int mock = test_impact && test_impact < 76 && lonk_gait == GAIT_CUT1;
         const char *defense = mock ? "GuardJust" : all;
         int guarding_now = !strncmp(defense,"GuardJust",9) || strstr(defense,"|GuardJust");
         duel.guard_age = guarding_now ? duel.guard_age+lonk_dt : 0;
-        if (lonk_gait != GAIT_CUT1) duel.tagged = 0;
-        if (lonk_gait == GAIT_CUT1 && !duel.tagged) {
+        float strike_clock;
+        int striking = mock || (lonk_body && read_mem(lonk_body+0x1ec,&strike_clock,4) &&
+                                melee_window(lonk_gait,strike_clock));
+        if (!striking) duel.tagged = 0;
+        int native_guard = melee_weapon && melee_gait == lonk_gait && melee_contacts &&
+                           melee.friendly && guarding_now && duel.guard_age <= .24f;
+        if (striking && (duel.tagged != lonk_gait || native_guard)) {
             uintptr_t eu = pouch_eu(player), gear = eu ? eu_link_actor(eu,4) : 0;
             float guard[3], *cover = NULL;
             int just = guarding_now && duel.guard_age <= .24f;
@@ -823,14 +978,16 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             }
             for (unsigned i = 0; i < stalker_count; i++) {
                 if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
-                int touch = duel_blade(stalkers[i].actor,p,cover,1.05f,frame,1);
+                int touch = duel_blade(stalkers[i].actor,p,cover,!strcmp(lonk_arm_kind,"Lsword") ? 1.55f : 1.05f,frame,1);
+                if (native_guard) touch = 1;
                 if (!touch) break;
-                duel.tagged = 1;
+                duel.tagged = lonk_gait;
                 if (touch == 1 && just) {
                     duel.reaction = GAIT_BREAK;
                     duel.duration = duel.recovery = .85f;
                     duel.recoil[0] = a[0]-.85f*face[0];
                     duel.recoil[1] = a[2]-.85f*face[1];
+                    duel.committed = 0;
                     duel.clock = 1.5f;
                     cut = 0;
                 }
@@ -845,6 +1002,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (test_impact) {
             unsigned before = test_impact;
             test_impact = tick_down(before);
+            /* End the virtual contact course with a retreat and a single
+               apple. Never source damage from or apply it to Player. */
+            if (!test_impact && !melee_friendly()) {
+                rival_damage(&duel.health,duel.health.hp);
+                duel.committed = 0;
+                cut = 0;
+            }
             const unsigned marks[] = {300, 270, 240, 126, 78};
             for (int i = 0; !hit && i < 5; i++) {
                 if (before <= marks[i] || test_impact > marks[i]) continue;
@@ -861,6 +1025,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             if (!duel.pressure) duel.hits = 0;
             int parry = hit == 1 && lonk_armed && !arrow && duel.counter > 0 && !duel.hits;
             int broken = hit == 1 && !parry && ++duel.hits >= 3;
+            if (!simulated && (hit == 2 || broken)) {
+                int damage = arrow ? 2 : broken || !strncmp(all,"CutSF",5) ||
+                             !strncmp(all,"Charge",6) || !strncmp(all,"CutJump",7) ? 6 : 4;
+                rival_damage(&duel.health,damage);
+                lonk_say("[survey] duel: hp=%d/%d frame=%llu\n",duel.health.hp,duel.health.max,(unsigned long long)frame);
+            }
+            duel.draw = duel_bow = 0;
             duel.pressure = hit == 1 && !broken && !parry ? 1.35f : 0;
             duel.reaction = hit == 2 ? GAIT_HURT : broken ? GAIT_BREAK : parry ? GAIT_PARRY :
                             lonk_armed ? GAIT_BLOCK : GAIT_SHIELD_HIT;
@@ -954,6 +1125,20 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         static uint64_t said;
         if (frame - said > 300) { lonk_say("[survey] lonk: swims to you (you're %.1f m up, out of the water)\n", p[1] - a[1]); said = frame; }
     }
+#if defined(TOTK_GAME_V143)
+    if (dueling && duel.committed && !lonk_air) {
+        float travel = rival_travel(duel.move,duel.heavy,duel.clock-2.6f);
+        float stride = fminf(fmaxf(0,travel-duel.travel),fmaxf(0,off-1.18f));
+        duel.travel = travel;
+        brake_set = 0;
+        lonk_v = 0;
+        if (stride && way_blocked(a,duel.heading[0],duel.heading[1])) stride = 0;
+        target[0] = a[0]+stride*duel.heading[0];
+        target[2] = a[2]+stride*duel.heading[1];
+        stop = 0;
+        speed = lonk_v = stride/fmaxf(.001f,lonk_dt);
+    }
+#endif
     float dx = target[0] - a[0], dz = target[2] - a[2], dist = hypotf(dx, dz), want_v = 0, room = 0;
 #if defined(TOTK_GAME_V143)
     static int was_diving;
@@ -985,7 +1170,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                          mid-air over any drop, and he came straight down) */
 #if defined(TOTK_GAME_V143)
         /* Circling a close target curves a side hop with your facing. */
-        if (side_step && (dodge == GAIT_HOP_L || dodge == GAIT_HOP_R)) {
+        if (!dueling && side_step && (dodge == GAIT_HOP_L || dodge == GAIT_HOP_R)) {
             float side_v = dodge == GAIT_HOP_R ? 5.55f : -5.55f;
             lonk_air_vel[0] = -fz*side_v; lonk_air_vel[1] = fx*side_v;
         }
@@ -1001,7 +1186,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         }
         lonk_v = v;   /* (he lands with it) */
         dist = 0;
-    } else if (dist > 0.01f) {
+    } else if (dist > 0.01f || (lonk_kind == LONK_DUEL && duel.committed && dist > .0001f)) {
         /* he only has a run, and slower than Link's own run it plays as slow motion (at 4 m/s it played at 0.8), so he
            moves at a run or not at all, except beside you, where he keeps your pace; but he gets up to speed and brakes
            the way Link does, braking in time to stop at the stop distance (v*v = 2 * brake * the room left) */
@@ -1320,6 +1505,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         aim_x = (p[0]-a[0])/off;
         aim_z = (p[2]-a[2])/off;
     }
+    if (dueling && duel.committed) { aim_x = duel.heading[0]; aim_z = duel.heading[1]; }
     int charge_walk = cut == GAIT_CHARGE_FWD || cut == GAIT_CHARGE_L_FWD;
     if ((locking || charge_walk) && !dodge) {
         if (lonk_gait >= GAIT_HOP_L && moved < 2) { mv[0] = mx/lonk_dt; mv[1] = mz/lonk_dt; }
@@ -1371,7 +1557,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     was_jump_cut = jump_cut;
     if (cut && !dodge && !lonk_emote_left && !lonk_climb && !lonk_swim &&
         (airborne_cut || (!lonk_air && !lonk_jump && !falls))) special = cut;
-    if (dueling && grounded_low && duel.recovery) special = duel.reaction;
+    if (dueling && grounded_low && duel.recovery) {
+        if (dodge) { dodge = 0; lonk_jump = 0; }
+        special = duel.reaction;
+    }
+    if (dueling && grounded_low && duel.health.retreat == 2) special = GAIT_EAT;
     if (bow && special < 0 && !lonk_emote_left && !dodge && !lonk_climb && !lonk_swim) {
         if (air_bow && shot) special = shot;
         else if (shot && !air_bow && !strncmp(all, "SideStepLand|", 13)) {
@@ -1390,7 +1580,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         bow_legs = lonk_pose == GAIT_BOW_CARRY ? GAIT_IDLE : lonk_pose_left > 150 ? GAIT_ADVANCE : GAIT_LEFT;
     }
     pouch_gait(special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? (lonk_you_glide ? GAIT_GLIDE : GAIT_FALL) : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
-               lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_v < 0.5f ? GAIT_SWING :
+               lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_armed && lonk_v < 0.5f ? GAIT_SWING :
                move_gait,
                pushed_left ? fmaxf(lonk_v, lonk_speed) : lonk_v);   /* (his legs go at the speed he's at, getting up to it too) */
 #endif
@@ -1398,7 +1588,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                                      (moved <= 0.001f && !lonk_air && !lonk_climb && !lonk_swim));
     if (match_facing) { dx = fx; dz = fz; }   /* standing beside you: same way you face */
 #if defined(TOTK_GAME_V143)
-    if (locking || dodge || cut >= GAIT_CHARGE) { face_player = 0; dx = aim_x; dz = aim_z; }
+    if ((dueling && duel.committed) || locking || dodge || cut >= GAIT_CHARGE) { face_player = 0; dx = aim_x; dz = aim_z; }
 #endif
     if (lonk_kind != LONK_SPAR) lonk_sparring = 0;
     if (lonk_sparring) { face_player = 0; dx = lonk_enemy[0] - a[0]; dz = lonk_enemy[2] - a[2]; }   /* (facing what he swings at) */
@@ -1416,7 +1606,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #if defined(TOTK_GAME_V143)
     /* At full speed the heavy blade turns over twice a second.
        Normal follow smoothing loses most of a quarter turn. */
-    if ((heavy || shot || bow_time) && !test_lock) { hx = fx; hz = fz; }
+    if (!dueling && (heavy || shot || bow_time) && !test_lock) { hx = fx; hz = fz; }
 #endif
     face[0] = hx; face[1] = hz;
 #if defined(TOTK_GAME_V143)

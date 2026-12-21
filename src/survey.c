@@ -378,6 +378,25 @@ int runtime_survey_command(const char *line) {
         pthread_mutex_lock(&survey_lock); sheathe_request = 1; atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
         return 1;
     }
+#if defined(TOTK_GAME_V143)
+    if (!kind && (!strcmp(line, "survey lonk ff") ||
+        ((used = 0, sscanf(line, "survey lonk ff %15s %n", word, &used)) == 1 && used && !line[used]))) {
+        pthread_mutex_lock(&survey_lock);
+        if (!strcmp(line, "survey lonk ff") || !strcmp(word, "status")) { /* report below */ }
+        else if (!strcmp(word, "auto")) melee_ff = 0;
+        else if (!strcmp(word, "on")) melee_ff = 1;
+        else if (!strcmp(word, "off")) melee_ff = -1;
+        else {
+            pthread_mutex_unlock(&survey_lock);
+            fprintf(stderr, "[survey] rejected: lonk ff on|off|auto|status\n");
+            return 1;
+        }
+        lonk_say("[survey] lonk: friendly fire %s (%s)\n", melee_friendly() ? "on" : "off",
+                 melee_ff ? "manual" : "auto in duel");
+        pthread_mutex_unlock(&survey_lock);
+        return 1;
+    }
+#endif
     if (!kind && (used = 0, sscanf(line, "survey lonk trace %n", &used)) == 0 && used && !line[used]) {
         lonk_trace = !lonk_trace;
         lonk_say("[survey] lonk: trace %s\n", lonk_trace ? "on" : "off");
@@ -642,6 +661,7 @@ void runtime_survey_tick(uint64_t frame) {
     }
     if (dress_left && actor && !--dress_left) dress_run();
     if (sheathe_request && actor) { sheathe_request = 0; lonk_sheathe(); }
+    melee_update(actor, frame);
     duel_target(actor, frame);
     duel_camera(actor, duel_link.actor, frame);
     if (actor && stalker_count && !lonk_paused) arrow_update(actor,frame);

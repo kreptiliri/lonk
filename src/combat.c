@@ -315,7 +315,8 @@ static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
         arrow_state(slot) != 1 || !arrow_show(player, arrow)) return;
     survey_force((void *)arrow, m, 1);
     char selected[64], current[64];
-    arrow_selection(player, selected);
+    if (lonk_kind == LONK_DUEL) selected[0] = 0;
+    else arrow_selection(player, selected);
     uintptr_t part = arrow_material(arrow_component(arrow));
     if (part && actor_name_at(part, current) && strcmp(current, selected)) {
         /* Retire only his arrow. The native unfuse command refunds the
@@ -416,10 +417,95 @@ static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
             (unsigned long long)frame, seq, index, shown, wrist, speed, power);
 }
 
+static int rival_aim(float v[3], const float start[3], const float target[3], int allowed) {
+    if (!allowed) return 0;
+    float d = arrow_distance(start,target);
+    if (!(d >= 3 && d <= 37)) return 0;
+    for (int k = 0; k < 3; k++) v[k] = (target[k]-start[k])*4.5f/d;
+    return 1;
+}
+
+/* Own only the single plain arrow released by this duel. Restore its
+   Bullet layer before returning the slot to the shared companion pool. */
+static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
+    /* v143 SensorHit name table: Weapon is 0, Bullet is 18. */
+    enum { BULLET = 18 };
+    static KEEP struct {
+        uintptr_t shooter, slot, arrow, sensor;
+        unsigned original;
+        uint32_t id;
+    } flight;
+    if (!flight.slot && !release) return;
+    uintptr_t him = 0, shooter = 0, source = 0;
+    unsigned n = 0, count = 0;
+    for (unsigned i = 0; i < stalker_count; i++)
+        if (!strcmp(stalkers[i].name,"PouchPlayer")) him = stalkers[i].actor;
+    uintptr_t pool = him && him != player ? arrow_pool(him,&shooter,&count) : 0;
+    uintptr_t other = player ? arrow_pool(player,&source,&n) : 0;
+    if (!pool || count > 6 || pool == other || shooter == source) return;
+    static const uint32_t body_sig[] = {0xd10183ff,0xa9017bfd,0xa90267fa,0xa9035ff8,0xa90457f6};
+    static const uint32_t layer_sig[] = {0xd10103ff,0xa9017bfd,0xa90257f6,0xa9034ff4,0x910043fd};
+    uintptr_t (*body)(uintptr_t,unsigned) = game_fn(0x28d400,body_sig,5);
+    void (*layer)(uintptr_t,unsigned,unsigned) = game_fn(0x1bf372c,layer_sig,5);
+    if (!body || !layer) return;
+    int allowed = lonk_kind == LONK_DUEL && melee_friendly() && stalk_left && lonk_twin &&
+                  lonk_pose < 0 && !test_combo && !test_impact && !lonk_fake_enemy && other;
+    if (flight.slot) {
+        uintptr_t slot = flight.slot;
+        uint32_t id;
+        if (shooter == flight.shooter && slot >= pool && slot < pool+count*0xf8 &&
+            eu_link_actor(slot,0) == flight.arrow && read_mem(flight.arrow+0x10,&id,4) && id == flight.id &&
+            read_ptr(flight.sensor+0x18) == flight.arrow) {
+            if (allowed && arrow_state(slot) == 2) {
+                layer(flight.sensor,BULLET,14);
+                return;
+            }
+            layer(flight.sensor,BULLET,flight.original);
+            if (arrow_state(slot) == 2) arrow_return(shooter,slot);
+        }
+        memset(&flight,0,sizeof flight);
+    }
+    if (!release || !allowed || !lonk_bow || duel_bow != GAIT_BOW_SHOOT) return;
+    for (unsigned i = 0; i < count; i++) {
+        uintptr_t slot = pool+i*0xf8;
+        if (arrow_state(slot) != 1) continue;
+        uintptr_t arrow = eu_link_actor(slot,0);
+        char name[64];
+        uint32_t id;
+        float start[3], target[3], v[3];
+        if (!arrow || !actor_name_at(arrow,name) || strcmp(name,"NormalArrow") ||
+            !read_mem(arrow+0x10,&id,4) || arrow_material(arrow_component(arrow)) ||
+            !read_mem(arrow+ACTOR_POS,start,12) || !valid_xyz(start) ||
+            !read_mem(player+ACTOR_POS,target,12) || !valid_xyz(target) ||
+            arrow_distance(start,lonk_anchor) > 2.5f) return;
+        target[1] += 1;
+        if (!rival_aim(v,start,target,allowed)) return;
+        uintptr_t table = read_ptr(arrow+0x228), sh = table ? read_ptr(table+0x428) : 0;
+        if (!sh || read_ptr(sh) != survey_main+0x367c398 || read_ptr(sh+0x18) != arrow || !read_ptr(sh+0x68)) return;
+        uintptr_t rb = body(sh,BULLET), filter = rb ? read_ptr(rb+0x148) : 0;
+        if (!filter) return;
+        unsigned original = read_ptr(filter+8)&63;
+        const float stats[] = {40,-.1f,3,-.2f,1,-9.8f};
+        if (arrow_request(shooter,count,i,start,v,stats,1) != (int)i) return;
+        flight.shooter = shooter; flight.slot = slot; flight.arrow = arrow;
+        flight.sensor = sh; flight.original = original; flight.id = id;
+        layer(sh,BULLET,14);
+        fprintf(stderr,"[survey] duel: arrow frame=%llu layer=%u\n",(unsigned long long)frame,original);
+        return;
+    }
+}
+
 static void arrow_update(uintptr_t player, uint64_t frame) {
     bool drawing = lonk_gait == GAIT_BOW_AIM || lonk_gait == GAIT_BOW_AIR_AIM;
     /* Consume the release before cancelling any unused nock. */
-    arrow_step(player, frame, drawing);
+    static int aimed;
+    int duel = lonk_kind == LONK_DUEL;
+    int release = aimed && duel && lonk_gait == GAIT_BOW_SHOOT;
+    if (release) lonk_say("[survey] duel: release frame=%llu\n",(unsigned long long)frame);
+    rival_arrow(player,frame,release);
+    aimed = duel && drawing && duel_bow == GAIT_BOW_AIM && melee_friendly();
+    if (!duel) arrow_step(player, frame, drawing);
+    else drawing = aimed;
     arrow_nock(player, frame, lonk_twin && drawing);
 }
 
@@ -577,6 +663,24 @@ static void twin_watch(uintptr_t player) {
         fprintf(stderr, "[survey] twins: you put on %s, so does he\n", now);
         changed = 1;
     }
+    /* A native hit can consume the twin's copy without changing the
+       player's equipment name. Repair just that slot, with a grace
+       period for asynchronous equipment swaps and a bounded retry rate. */
+    static int missing_weapon;
+    if (changed || lonk_paused || (lonk_kind != LONK_DUEL && lonk_kind != LONK_SPAR) ||
+        !eu_link_actor(pe,0)) missing_weapon = 0;
+    else for (unsigned i = 0; i < stalker_count; i++) {
+        if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
+        uintptr_t eu = pouch_eu(stalkers[i].actor);
+        if (!eu || eu == pe || eu_link_actor(eu,0)) missing_weapon = 0;
+        else if (++missing_weapon >= 2) {
+            equip(eu,0,&empty,-1,0,0);
+            if (!dress_watch) dress_watch = 300;
+            missing_weapon = -2;
+            lonk_say("[survey] twins: replacing lost weapon copy\n");
+        }
+        break;
+    }
     /* fusing keeps the weapon's name, so what's fused on yours is watched too (all three re-copied: the equip copies the fuse) */
     /* (names sorted and once each; "Weapon_" ones left out: mid-swap your new weapon showed up as a part for a second, and he
        re-copied everything over and over; and a change counts once it's held for two checks) */
@@ -720,6 +824,7 @@ static int lonk_flee_from_set;
 #if defined(TOTK_GAME_V143)
 /* Any enemy around him? 16 chest-high rays out to 18 m (turned half a step every other look, so they cover the gaps),
    with characters included (bit 1 of the low word), and the nearest hit actor named Enemy_* within 6 m of his height. */
+static uintptr_t melee_enemy;   /* last sighting, read-only for the recorder */
 static int lonk_look_enemy(const float a[3], uint64_t frame, float out[3], char name[64]) {
     uint64_t keep = ray_layers;
     float best = 1e9f;
@@ -733,7 +838,7 @@ static int lonk_look_enemy(const float a[3], uint64_t frame, float out[3], char 
         if (!who || !read_mem(read_ptr(who + GAME_ACTOR_NAME), text, sizeof text - 1) || strncmp(text, "Enemy_", 6) ||
             !read_mem(who + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos) || fabsf(pos[1] - a[1]) > 6) continue;
         float d = hypotf(pos[0] - a[0], pos[2] - a[2]);
-        if (d < best) { best = d; memcpy(out, pos, sizeof pos); snprintf(name, 64, "%s", text); }
+        if (d < best) { melee_enemy = who; best = d; memcpy(out, pos, sizeof pos); snprintf(name, 64, "%s", text); }
     }
     ray_layers = keep;
     return best < 1e8f;
@@ -959,11 +1064,163 @@ static int sneak_path(const float p[3], const float a[3], int crouch, float targ
 #endif
 
 #if defined(TOTK_GAME_V143)
+static KEEP int melee_ff;
+static int melee_friendly(void) { return melee_ff > 0 || (!melee_ff && lonk_kind == LONK_DUEL); }
+static KEEP uintptr_t melee_weapon;
+static KEEP int melee_gait;
+static KEEP struct {
+    uintptr_t sensor, body;
+    unsigned layer, disabled;
+    int mood, friendly;
+    uint64_t start;
+    float clock;
+} melee;
+static unsigned melee_contacts;
+
 static int melee_life(uintptr_t actor) {
     uintptr_t table = actor ? read_ptr(actor + 0x228) : 0;
     uintptr_t life = table ? read_ptr(table + 0x2f8) : 0;
     uintptr_t gauge = life ? read_ptr(life + 0x1830) : 0;
     int value;
     return gauge && read_mem(gauge + 8, &value, sizeof value) ? value : -1;
+}
+
+/* Half-open ranges in 30 Hz animation frames. Landing belongs to the
+   preceding jump, so it must not mint a second attack ID. */
+static int melee_window(int g, float t) {
+    switch (g) {
+    case GAIT_SWING: return t >= 2 && t < 13;
+    case GAIT_CUT1: return t >= 1 && t < 10;
+    case GAIT_CUT2: return t >= 2 && t < 11;
+    case GAIT_CUT3: return t >= 2 && t < 12;
+    case GAIT_FINISH: return t >= 4 && t < 16;
+    case GAIT_DASH_CUT: return t >= 3 && t < 14;
+    case GAIT_JUMP_CUT: return t >= 9 && t < 20;
+    case GAIT_SPIN: case GAIT_SPIN_L: return t >= 2 && t < 17;
+    case GAIT_HEAVY_SPIN: return t >= 1 && t < 16;
+    case GAIT_HEAVY_SLAM: return t >= 8 && t < 22;
+    case GAIT_HEAVY_CUT: return t >= 4 && t < 17;
+    case GAIT_HEAVY_FINISH: return t >= 6 && t < 21;
+    case GAIT_HEAVY_DASH: return t >= 4 && t < 16;
+    case GAIT_HEAVY_JUMP: return t >= 15 && t < 25;
+    default: return 0;
+    }
+}
+
+/* The menu twin has a separate weapon. Its Atk body normally stays masked
+   even after SensorHit starts. Queue the native filter change and mirror
+   the weapon transform until first contact or the end of the strike. */
+static void melee_update(uintptr_t player, uint64_t frame) {
+    static const uint32_t stop_sig[] = {0xa9bc7bfd,0xf9000bf7,0xa90257f6,0xa9034ff4,0x910003fd};
+    static const uint32_t body_sig[] = {0xd10183ff,0xa9017bfd,0xa90267fa,0xa9035ff8,0xa90457f6};
+    static const uint32_t layer_sig[] = {0xd10103ff,0xa9017bfd,0xa90257f6,0xa9034ff4,0x910043fd};
+    static const uint32_t mask_sig[] = {0xa9bb7bfd,0xf9000bf9,0xa9025ff8,0xa90357f6,0xa9044ff4};
+    static const uint32_t move_sig[] = {0xa9bc7bfd,0xf9000bfc,0x910003fd,0xa90257f6,0xa9034ff4};
+    static const uint32_t on_sig[] = {0xd101c3ff,0xa9017bfd,0xf90013fb,0xa90367fa,0xa9045ff8};
+    static const uint32_t enable_sig[] = {0xa9bd7bfd,0xf9000bf5,0xa9024ff4,0x910003fd,0x9101e013};
+    int g = lonk_gait, ff = melee_friendly();
+    int swing = (g == GAIT_SWING && lonk_sparring) || (g >= GAIT_CUT1 && g <= GAIT_CUT_LAND) ||
+                g == GAIT_SPIN || g == GAIT_SPIN_L || (g >= GAIT_HEAVY_SPIN && g <= GAIT_HEAVY_LAND);
+    float clock = -1;
+    melee_contacts = 0;
+    /* Keep a consumed swing latched through pause and equipment changes.
+       Only a new animation or a loop wrap can issue another attack ID. */
+    /* A small correction step can put idle/run between two samples of
+       the same spar pass. Stop the sensor but retain the consumed ID. */
+    int correcting = lonk_kind == LONK_SPAR && melee_gait == GAIT_SWING && g <= GAIT_DASH;
+    if ((!swing || g != melee_gait) && !correcting) melee_gait = 0;
+    int window = swing && player && stalk_left && !lonk_paused && lonk_twin && lonk_armed &&
+                 !test_impact && !test_combo && !lonk_fake_enemy && lonk_pose < 0 && lonk_body &&
+                 read_mem(lonk_body + 0x1ec, &clock, sizeof clock) && isfinite(clock);
+    /* Spar loops can restart without resetting the body clock. Use the
+       normalized strike phase there (21 animation frames per pass). */
+    if (window && g == GAIT_SWING) {
+        float phase;
+        window = read_mem(lonk_body + 0x1e0, &phase, sizeof phase) && phase >= 0 && phase <= 1;
+        if (window) clock = phase * 21;
+    }
+    if (window) {
+        if (clock < melee.clock - .5f) melee_gait = 0;
+        melee.clock = clock;
+        window = melee_window(g, clock);
+    }
+    if (!melee_weapon && (!window || melee_gait)) return;
+
+    uintptr_t (*body)(uintptr_t,unsigned) = game_fn(0x28d400,body_sig,5);
+    void (*stop)(uintptr_t,unsigned) = game_fn(0x2833dc,stop_sig,5);
+    void (*layer)(uintptr_t,unsigned,unsigned) = game_fn(0x1bf372c,layer_sig,5);
+    void (*disable)(uintptr_t,unsigned) = game_fn(0x3cd100,mask_sig,5);
+    void (*move)(uintptr_t,const float *) = game_fn(0x25a450,move_sig,5);
+    void (*enable)(uintptr_t,unsigned) = game_fn(0x283560,enable_sig,5);
+    void (*prep)(uintptr_t,void*,int) = game_fn(0x1b68da4,stop_sig,5);
+    void (*on)(uintptr_t,void*) = game_fn(0x1bf327c,on_sig,5);
+    if (!body || !stop || !layer || !disable) return;
+    uintptr_t owner = 0;
+    for (unsigned i = 0; i < stalker_count; i++)
+        if (!strcmp(stalkers[i].name,"PouchPlayer")) owner = stalkers[i].actor;
+    uintptr_t eu = owner ? pouch_eu(owner) : 0, pe = player ? pouch_eu(player) : 0;
+    uintptr_t current = eu && pe && eu != pe ? eu_link_actor(eu,0) : 0;
+    uintptr_t w = melee_weapon ? melee_weapon : current;
+    uintptr_t c = w ? read_ptr(w + 0x228) : 0;
+    uintptr_t sh = c ? read_ptr(c + 0x428) : 0, wc = c ? read_ptr(c + 0x508) : 0;
+    if (!sh || !wc || (pe && w == eu_link_actor(pe,0)) ||
+        read_ptr(sh + 0x18) != w || read_ptr(wc + 0x18) != w ||
+        read_ptr(wc) != survey_main + 0x367f250 || read_ptr(sh) != survey_main + 0x367c398 ||
+        !read_ptr(sh + 0x68) || (melee_weapon && sh != melee.sensor)) {
+        melee_weapon = 0;
+        return;
+    }
+    uintptr_t rb = body(sh,0);
+    if (!rb || (melee_weapon && rb != melee.body)) { melee_weapon = 0; return; }
+    float r[9], p[3];
+    int valid = window && w == current && move && enable && prep && on &&
+                read_mem(w + ACTOR_ROT,r,sizeof r) && read_mem(w + ACTOR_POS,p,sizeof p) && valid_xyz(p);
+    if (melee_weapon) {
+        uintptr_t coll = read_ptr(rb + 0x150);
+        if (coll) melee_contacts = (unsigned)read_ptr(coll + 8);
+        /* The contact list includes objects other than PlayerTgt. In a
+           duel keep the same native attack ID through the sweep, so an
+           early overlap cannot cancel the later shield or body hit. */
+        int consumed = melee_contacts && !(melee.mood == LONK_DUEL && melee.friendly);
+        if (!valid || consumed || melee_gait != g || melee.mood != lonk_kind ||
+            melee.friendly != ff || frame - melee.start >= 30) {
+            stop(sh,0);
+            if (melee.friendly) layer(sh,0,melee.layer);
+            disable(rb,melee.disabled);
+            melee_weapon = 0;
+            return;
+        }
+    }
+    if (!valid) return;
+    float m[12] = {r[0],r[1],r[2],p[0],r[3],r[4],r[5],p[1],r[6],r[7],r[8],p[2]};
+    move(rb,m);
+    if (melee_weapon) {
+        /* PouchPlayer can put Atk back to sleep after one physics step. */
+        enable(rb,1);
+        return;
+    }
+    uintptr_t filter = read_ptr(rb + 0x148);
+    unsigned original = filter ? read_ptr(filter + 8) & 63 : 0;
+    /* Fail closed if this is not the standard player weapon Atk layer. */
+    if (original != 9) return;
+    melee.layer = original;
+    melee.disabled = (read_ptr(rb + 0x68) >> 11) & 1;
+    melee.sensor = sh;
+    melee.body = rb;
+    melee.mood = lonk_kind;
+    melee.friendly = ff;
+    melee.start = frame;
+    /* Weapon attack defaults. Let the native builder supply power and ID.
+       Leave the one-frame auto-off flag at zero. */
+    uint32_t arg[82] __attribute__((aligned(16))) = {2,32};
+    arg[9] = 0x3f800000; arg[11] = 1; arg[13] = UINT32_MAX; arg[15] = 0x7fc00000;
+    for (int i = 18; i < 76; i++) arg[i] = 0xbf800000;
+    prep(wc,arg,0);
+    arg[6] |= 1;
+    on(sh,arg);
+    if (ff) layer(sh,0,14);   /* includes PlayerTgt */
+    disable(rb,0);
+    melee_weapon = w;
+    melee_gait = g;
 }
 #endif

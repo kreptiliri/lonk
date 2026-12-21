@@ -55,7 +55,7 @@ Runs on the [MacNativeGames](https://github.com/ly05010419/MacNativeGames) nativ
 | hide | runs off to a spot you can't see; find him and he bolts, give up and so does he |
 | race | (new, while you're running) "race you!": a finish 45 m ahead on a clear run, he races you to it at about your pace; first there he hops for joy, beaten he sulks. Set from the panel, he waits beside you till you set off |
 | fight | (when he sees an enemy) sprints at it, plants a bomb barrel next to it, panics and runs; lighting it is your job |
-| duel | 1v1 sparring mood (from the panel or `survey lonk duel`): guards, strafes, accepts ZL lock-on, blocks melee combos and stops incoming arrows, guard-breaks after rapid hits, parries telegraphed charges and throws harmless return swings |
+| duel | 1v1 sparring mood (from the panel or `survey lonk duel`). Hold ZL to lock onto Lonk in this mood only. He guards, strafes, blocks melee combos and stops incoming arrows, guard-breaks after rapid hits, parries telegraphed charges and mixes combos, dash cuts, jumping attacks and spins with evasive steps. At 10% life or less he runs off, eats an apple and comes back. His hidden life starts at your current life |
 
 And whatever the mood, he watches you:
 
@@ -67,7 +67,7 @@ And whatever the mood, he watches you:
 - you get hit: he startles
 - you swing your sword at him: he walks off a couple of metres, turns round and gets back at you (drops something
   gross at your feet, sometimes a bomb barrel; has a snack; or makes a face or does a victory dance), then comes back
-- you fight something he's seen: he runs up to it and swings his sword too (no damage yet)
+- you fight something he's seen: he runs up and can damage it with his own weapon
 - you whistle: he comes running; whistle again right after and he stays put till your next whistle
 - you take out your camera: he photobombs it (runs into the shot and dances; in a selfie, he's behind your shoulder)
 - you open a chest or cook something great: he celebrates; you cook something bad: he's grossed out
@@ -130,6 +130,7 @@ from his first frame.
 | `survey lonk start [mood]` | spawn him and start his brain, or spawn him straight into one mood (brain off) |
 | `survey lonk twin` / `survey lonk naked` | dress him like you (and follow your changes, fused weapons included) / back to his underwear |
 | `survey lonk outfit <set\|random>` | a whole armor set: `hylian`, `wild`, `zora`, `desert`, `snowquill`, `flamebreaker`, `stealth`, `climbing`, `radiant`, `soldier`, `rubber`, `barbarian`, `royal`, `glide`, `froggy`, `miner`, `ember`, `charged`, `frostbite`, `mystic`, `zonaite`, `awakening`, `depths`, `yiga` |
+| `survey lonk ff auto\|on\|off\|status` | Auto enables friendly fire in duel. On and off override melee in all moods. Only duel lets him aim plain arrows at you, and only with friendly fire enabled. Use off for safe practice. Also available under More in the panel. |
 | `survey lonk <mood> <frames>` | force a mood: `stalk`, `buddy`, `duel`, `block`, `behind`, `wander`, `gift`, `flee`, `fight`, `hide`, `race` |
 | `survey lonk hit [gift\|eat\|silly]` | as if you'd swung at him (any reaction, or that one) |
 | `survey lonk emote <name>` | `look`, `lookup`, `eat`, `meal` (the same as `eat` now), `yuck`, `jump`, `sulk`, `surprise` |
@@ -180,9 +181,9 @@ reload.
 - As your twin he only reaches for his weapons standing still; moving, they just switch between his back and his hands.
 - As your twin he holds a two-hander in one hand when he stands still (his tree has no two-handed idle; it looks tough, so
   it stays). He raises his shield in front of him while targeting, even with your sword put away. Outside `duel` his
-  guard is pose-only; in `duel` he blocks your swings and stops incoming arrows, but his return swings are harmless
-  (no player damage or real parry clang yet); you can ZL lock onto him in `duel`, and white weapon swing trails and ground
-  impact sparks are not wired yet.
+  guard is pose-only. In `duel` he blocks your swings, stops incoming arrows and accepts ZL lock-on. **His melee hits
+  and duel arrows can kill you** with friendly fire enabled (native Flurry Rush doesn't trigger on his swings yet).
+  White weapon swing trails and ground impact sparks are not wired yet.
 - Spear attacks aren't mirrored yet, and his armed spear run plays the upper-body clip whole-body (no leg stride).
 - As your twin he's in his underwear for about half a second after he spawns, until his clothes are on.
 - On slopes his feet sit like yours now (measured), but only uphill does he switch to the slope clips: downhill, and with
@@ -203,7 +204,7 @@ Both the app and plugin compile `world_survey.c` as one translation unit. Its in
 | [body.c](src/body.c) | Bones, foot IK, pose diagnostics and input probes |
 | [animation.c](src/animation.c) | Dive paths, inspection commands, animation slots and moods |
 | [gear.c](src/gear.c) | Placement, dressing, weapon links and draw state |
-| [combat.c](src/combat.c) | Arrows, fuse, duel contacts and movement helpers |
+| [combat.c](src/combat.c) | Arrows, fuse, native melee, duel contacts and movement helpers |
 | [step.c](src/step.c) | The complete per-frame `lonk_step` function |
 | [recorder.c](src/recorder.c) | Frame capture, marks and alarms |
 | [survey.c](src/survey.c) | Commands, tick dispatch and plugin reload |

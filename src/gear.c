@@ -489,6 +489,8 @@ static KEEP float lonk_draw_at = 0.12f, lonk_put_at = 0.15f;   /* how far into t
    tree has its WeaponDrawn event at frame 0, but there the clip starts further in: at its frame 0, I saw the sword
    jump into his hand before he reached for it), put away 15% in (Link's WeaponHold event is at frame 4 of 14: a bit late, to my eye); moving, they just switch (the clips
    are his whole body: his legs would stop). */
+static int duel_bow;
+static int melee_friendly(void);
 static void twin_draw(uintptr_t player) {
     static const uint32_t w_draw[] = {0xd102c3ff, 0xa9067bfd, 0xa90767fa, 0xa9085ff8, 0xa90957f6, 0xa90a4ff4};
     static const uint32_t w_drawn[] = {0xd101c3ff, 0xa9017bfd, 0xf90013fb, 0xa90367fa, 0xa9045ff8, 0xa90557f6};
@@ -507,11 +509,23 @@ static void twin_draw(uintptr_t player) {
         shield = 1;
         if (test_guard_sword && (!strcmp(lonk_arm_kind, "Sword") || (test_combo && !strcmp(lonk_arm_kind, "Lsword")))) yours = 1;
     }
-    if (lonk_kind == LONK_DUEL) {
-        shield = 1;
-        yours = !strcmp(lonk_arm_kind, "Sword") && eu_link_actor(pe, 0);
-    }
     lonk_bow = drawn(pe, 3) && !yours && !shield;
+    if (lonk_kind == LONK_DUEL) {
+        int heavy = !strcmp(lonk_arm_kind, "Lsword");
+        lonk_bow = duel_bow && melee_friendly() && eu_link_actor(pe,3);
+        shield = !heavy && !lonk_bow;
+        yours = !lonk_bow && (heavy || !strcmp(lonk_arm_kind, "Sword")) && eu_link_actor(pe, 0);
+    }
+    if (yours && (lonk_kind == LONK_DUEL || lonk_kind == LONK_SPAR)) {
+        int available = 0;
+        for (unsigned i = 0; i < stalker_count; i++) {
+            if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
+            uintptr_t eu = pouch_eu(stalkers[i].actor);
+            available = eu && eu != pe && eu_link_actor(eu,0);
+            break;
+        }
+        if (!available) yours = 0;
+    }
     lonk_armed = yours;
     lonk_arm_blunt = yours && ((test_combo && test_blunt) || bb_bool(player, "WeaponBlunt") == 1);
     if (yours) { int v = bb_bool(player, "IsAttachedWeapon"); if (v != -9) lonk_arm_fused = v == 1; }
