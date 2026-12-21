@@ -1,0 +1,959 @@
+#if defined(TOTK_GAME_V143)
+/* The companion has a NormalArrow pool of his own. Use the
+   shooter directly. The equipment user's post-shot callbacks also
+   change pouch state and weapon durability. */
+enum { ARROW_KEY = 0x669e0164 };
+static uintptr_t arrow_pool(uintptr_t owner, uintptr_t *shooter, unsigned *count) {
+    uintptr_t components = read_ptr(owner + 0x228);
+    *shooter = components ? read_ptr(components + 0x448) : 0;
+    if (!*shooter || read_ptr(*shooter + 0x18) != owner) return 0;
+    uintptr_t table = read_ptr(*shooter + 0x20);
+    uint32_t n = 0;
+    if (!table || !read_mem(*shooter + 0x2c, &n, 4) || !n || n > 128) return 0;
+    for (unsigned i = 0; i < n; i++) {
+        uintptr_t entry = table + ((ARROW_KEY % n + i) % n) * 0x38;
+        uint32_t key;
+        if (!read_mem(entry, &key, 4) || !key) break;
+        if (key == ARROW_KEY && read_mem(entry + 8, count, 4) && *count && *count <= 64)
+            return read_ptr(entry + 0x10);
+    }
+    return 0;
+}
+
+static int arrow_request(uintptr_t shooter, unsigned count, int index, const float start[3], const float velocity[3], const float stats[6], int power) {
+    static const uint32_t w_init[] = {0xaa0003e8, 0xaa0003e9, 0xb900081f, 0xaa0003ee, 0xb000eeea};
+    static const uint32_t w_prep[] = {0xa9bd7bfd, 0xf9000bf5, 0xa9024ff4, 0x910003fd, 0x52832e08};
+    static const uint32_t w_fire[] = {0xd10143ff, 0xa9017bfd, 0xf90013f7, 0xa90357f6, 0xa9044ff4};
+    void (*init)(void *) = game_fn(0x1b809ec, w_init, 5);
+    int (*prepare)(uintptr_t, void *) = game_fn(0x1bf8df4, w_prep, 5);
+    bool (*fire)(uintptr_t, void *, const float *, bool, const float *) = game_fn(0x1bf8f74, w_fire, 5);
+    uintptr_t vt = survey_main + 0x3672538;
+    if (!init || !prepare || !fire || read_ptr(vt + 0x28) != survey_main + 0x1b8066c) return -2;
+    /* Prepare uses the same inline blackboard as the launch request,
+       offset by 16 bytes. The slot and actor belong exclusively to him. */
+    union { uint64_t align; unsigned char b[0x1980]; } arg = {0};
+    unsigned char *b = arg.b;
+    uint32_t key = ARROW_KEY;
+    if (index < 0) {
+        init(b + 16);
+        uint32_t any = UINT32_MAX;
+        memcpy(b, &key, 4);
+        uintptr_t empty = read_ptr(survey_main + 0x395db78);
+        memcpy(b + 8, &empty, 8);
+        memset(b + 16, 0, 8);
+        memcpy(b + 20, &any, 4);
+        memcpy(b + 0x1930, start, 12);
+        float one = 1, nan = NAN;
+        for (int i = 0; i < 3; i++) memcpy(b + 0x193c + i * 16, &one, 4);
+        memcpy(b + 0x1960, &nan, 4);
+        b[0x1964] = 18;
+        b[0x1968] = 1;
+        memcpy(b + 0x196c, &one, 4);
+        b[0x1970] = 1;
+        return prepare(shooter, b);
+    }
+    if ((unsigned)index >= count) return -1;
+    init(b);
+    memcpy(b, &vt, 8);
+    memcpy(b + 0x1928, &key, 4);
+    memcpy(b + 0x1950, velocity, 12);
+    memcpy(b + 0x1930, &power, 4);
+    /* Fire the exact nocked slot with normal recoverable-arrow flags. */
+    memcpy(b + 0x192c, &index, 4);
+    b[0x1938] = 2;
+    b[0x1939] = 11;
+    static const char *const names[] = {"Range", "Acceleration", "TerminalSpeed", "FallAcceleration", "FallSpeed", "GravitationalAcceleration"};
+    b[0x18] = 6;
+    for (int i = 0; i < 6; i++) {
+        unsigned char *p = b + 0x20 + 0xc8 * i;
+        p[0] = 3;
+        snprintf((char *)p + 0x14, 128, "ShootableArrow_%s", names[i]);
+        memcpy(p + 0x98, &stats[i], 4);
+    }
+    return fire(shooter, b, velocity, false, start) ? index : -1;
+}
+
+static int arrow_show(uintptr_t player, uintptr_t arrow) {
+    static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
+    static const uint32_t w_bind[] = {0xaa0003e8, 0xf9403000, 0xf100001f, 0xfa411004, 0x54000081};
+    static const uint32_t w_mask[] = {0x79449008, 0xb9401009, 0x6b08013f, 0x1a883128, 0x34000168};
+    uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_model, 5);
+    void (*bind)(uintptr_t, uintptr_t) = (void (*)(uintptr_t, uintptr_t))game_fn(0x585d58, w_bind, 5);
+    void (*set_mask)(uintptr_t, uint32_t) = (void (*)(uintptr_t, uint32_t))game_fn(0x50138c, w_mask, 5);
+    if (!get_model || !bind || !set_mask) return 0;
+    uintptr_t model = get_model(arrow), body = get_model(player);
+    if (!model || !body) return 0;
+    uintptr_t world = read_ptr(body + 0x60), scene = read_ptr(model + 0x60);
+    if (!world || !scene) return 0;
+    if (scene != world && scene == fuse_menu_scene) {
+        bind(model, world);
+        set_mask(model, 0xffffffffu);
+    }
+    return read_ptr(model + 0x60) == world;
+}
+
+static float arrow_distance(const float a[3], const float b[3]) {
+    return hypotf(hypotf(a[0]-b[0], a[2]-b[2]), a[1]-b[1]);
+}
+
+/* Keep the whole forward ray clear of the player's body, including
+   near-vertical shots. Never redirect a blocked shot. */
+static bool arrow_clear(const float start[3], const float v[3], const float player[3]) {
+    float x = player[0]-start[0], z = player[2]-start[2];
+    float d = v[0]*v[0] + v[2]*v[2];
+    float t = d > 0 ? fmaxf(0, (x*v[0]+z*v[2])/d) : 0;
+    return hypotf(x-t*v[0], z-t*v[2]) > .75f;
+}
+
+/* Slot states are asynchronous. While a change is pending, the requested
+   state (not the old one) determines whether we can move or retire it. */
+static int arrow_state(uintptr_t slot) {
+    unsigned char state[3];
+    if (!read_mem(slot + 0xde, state, sizeof state)) return -1;
+    return state[2] ? state[1] : state[0];
+}
+
+static bool arrow_return(uintptr_t shooter, uintptr_t slot) {
+    static const uint32_t sig[] = {0xd100c3ff, 0xa9017bfd, 0xa9024ff4, 0x910043fd, 0x39437828};
+    bool (*retire)(uintptr_t, uintptr_t, bool) = game_fn(0x1bfa7a8, sig, 5);
+    return retire && retire(shooter, slot, false);
+}
+
+static int arrow_ready(uintptr_t shooter, uintptr_t pool, unsigned count, const float start[3]) {
+    int free_slot = 0;
+    uint32_t oldest = UINT32_MAX;
+    uintptr_t recycle = 0;
+    for (unsigned i = 0; i < count; i++) {
+        uintptr_t slot = pool + i * 0xf8;
+        int state = arrow_state(slot);
+        if (state == 1) return (int)i;
+        if (state == 0) free_slot = 1;
+        uint32_t seq;
+        if (state == 3 && read_mem(slot + 0xd4, &seq, 4) && seq < oldest) {
+            oldest = seq;
+            recycle = slot;
+        }
+    }
+    /* Leave landed arrows available until a new draw needs the space.
+       Never recycle an arrow in flight or one being picked up. */
+    if (!free_slot) {
+        if (recycle) arrow_return(shooter, recycle);
+        return -1;
+    }
+    int index = arrow_request(shooter, count, -1, start, NULL, NULL, 0);
+    return (unsigned)index < count ? index : -1;
+}
+
+/* The bow's material normally goes through inventory selection. Create
+   a separate attachment with a private watcher instead. */
+static struct {
+    uintptr_t watcher, arrow;
+    uint64_t requested;
+    char name[64];
+} arrow_fuse;
+
+static uintptr_t arrow_component(uintptr_t actor) {
+    uintptr_t components = read_ptr(actor + 0x228);
+    uintptr_t c = components ? read_ptr(components + 0x440) : 0;
+    return c && read_ptr(c + 0x18) == actor ? c : 0;
+}
+
+static uintptr_t arrow_material(uintptr_t c) {
+    uintptr_t link = c ? read_ptr(c + 0x130) : 0;
+    return link ? eu_link_actor(link - 0x20, 0) : 0;
+}
+
+/* Only mirror the live material link on the player's prepared normal
+   arrow. Never pass the source actor, handle or inventory to creation. */
+static void arrow_selection(uintptr_t player, char name[64]) {
+    name[0] = 0;
+    uintptr_t eu = pouch_eu(player), shooter;
+    unsigned count;
+    uint32_t key, index;
+    if (!eu || !read_mem(eu + 0x3ef8, &key, 4) || key != ARROW_KEY ||
+        !read_mem(eu + 0x3efc, &index, 4)) return;
+    uintptr_t pool = arrow_pool(player, &shooter, &count);
+    if (!pool || index >= count) return;
+    uintptr_t slot = pool + index * 0xf8;
+    if (arrow_state(slot) != 1) return;
+    uintptr_t actor = eu_link_actor(slot, 0);
+    uintptr_t part = actor ? arrow_material(arrow_component(actor)) : 0;
+    char item[64];
+    uintptr_t components = part ? read_ptr(part + 0x228) : 0;
+    if (!components || !read_ptr(components + 0x120) || !actor_name_at(part, item) ||
+        !strncmp(item, "Enemy_", 6) || !strncmp(item, "Player", 6) || !strcmp(item, "PouchPlayer")) return;
+    snprintf(name, 64, "%s", item);
+}
+
+static bool arrow_blast_clear(const char *item, const float start[3], const float v[3], float speed, const float you[3]) {
+    /* Secondary effects may reach the player even if the shaft misses.
+       Skip nearby terrain impacts for common area-effect attachments. */
+    if (strcmp(item, "BombFruit") && strcmp(item, "FireFruit") && strcmp(item, "ElectricalFruit") &&
+        strcmp(item, "IceFruit") && strncmp(item, "Item_Chuchu", 11) && strncmp(item, "Item_Ore_", 9)) return true;
+    float end[3], hit[3];
+    for (int i = 0; i < 3; i++) end[i] = start[i] + v[i] * (12.f / speed);
+    return !ray_cast(start, end, hit, NULL) || arrow_distance(hit, you) > 8.f;
+}
+
+static void arrow_copy_material(uintptr_t player, uintptr_t arrow, const char *name, uint64_t frame) {
+    static const uint32_t w_init[] = {0xaa0003e8, 0xaa0003e9, 0xb900081f, 0xaa0003ee, 0xb000eeea};
+    static const uint32_t w_bool[] = {0xa9bc7bfd, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0x910003fd};
+    static const uint32_t w_create[] = {0xa9ba7bfd, 0xa9016ffc, 0x910003fd, 0xa90267fa, 0xa9035ff8};
+    static const uint32_t w_take[] = {0xa9bd7bfd, 0xa90157f6, 0xa9024ff4, 0x910003fd, 0xaa0003f5};
+    static const uint32_t w_cancel[] = {0xf9400008, 0xb5000068, 0x52800020, 0xd65f03c0, 0xd10143ff};
+    static const uint32_t w_attach[] = {0xd10143ff, 0xa9017bfd, 0xf90013f7, 0xa90357f6, 0xa9044ff4};
+    static const uint32_t w_clear[] = {0xa9bb7bfd, 0xf9000bf9, 0xa9025ff8, 0xa90357f6, 0xa9044ff4};
+    static const uint32_t w_set[] = {0xaa0103e8, 0x52800029, 0x1ac22121, 0xaa0803e2, 0x141c6b2b};
+    void (*init)(void *) = game_fn(0x1b809ec, w_init, 5);
+    void (*set_bool)(void *, const char **, const uint8_t *) = game_fn(0xc32658, w_bool, 5);
+    spawn_create_fn create = game_fn(0x599670, w_create, 5);
+    bool (*take)(uintptr_t *, void *, int, uintptr_t) = game_fn(0x19682f8, w_take, 5);
+    void (*cancel)(uintptr_t *, bool) = game_fn(0x97df04, w_cancel, 5);
+    void (*attach)(uintptr_t, void *, bool) = game_fn(0x1d1ee5c, w_attach, 5);
+    void (*clear)(void *) = game_fn(0x1aff9c, w_clear, 5);
+    void (*set_transform)(uintptr_t, void *, int) = game_fn(0x2ba758, w_set, 5);
+    if (!init || !set_bool || !create || !take || !cancel || !attach || !clear || !set_transform) return;
+    uintptr_t *watch = &arrow_fuse.watcher;
+    if (*watch && (arrow != arrow_fuse.arrow || strcmp(arrow_fuse.name, name) || frame - arrow_fuse.requested > 120)) {
+        cancel(watch, true);
+        *watch = 0;
+        arrow_fuse.arrow = 0;
+    }
+    if (!arrow || !*name) { arrow_fuse.arrow = 0; return; }
+    uintptr_t c = arrow_component(arrow);
+    uintptr_t drawn = c ? read_ptr(c + 0x40) : 0;
+    if (!drawn || read_ptr(c + 0x30) != drawn || read_ptr(drawn + 0x18) != arrow ||
+        read_ptr(drawn + 0x50) != c) return;
+    if (!*watch) {
+        if (arrow_fuse.arrow == arrow && !strcmp(arrow_fuse.name, name) && frame - arrow_fuse.requested < 30) return;
+        uintptr_t manager = read_ptr(read_ptr(survey_main + 0x395e008));
+        struct spawn_create_arg arg = {0};
+        if (!manager || !read_mem(arrow + ACTOR_POS, arg.position, 12) || !valid_xyz(arg.position)) return;
+        arg.rotation[0] = arg.rotation[4] = arg.rotation[8] = 1;
+        arg.scale[0] = arg.scale[1] = arg.scale[2] = 1;
+        arg.name = "";
+        arg.flags48[0] = arg.flags48[6] = arg.flags48[7] = 1;
+        arg.transform_flags = 1;
+        uint64_t request[0x1980 / 8] = {0};
+        init(request);
+        arg.blackboard_info = request + 1;
+        const char *key = "Attachment_IsCreatedAsAttachment";
+        uint8_t yes = 1, no = 0;
+        set_bool(arg.blackboard_info, &key, &yes);
+        key = "Attachment_CanPuchToPouch";
+        set_bool(arg.blackboard_info, &key, &no);
+        arrow_fuse.arrow = arrow;
+        arrow_fuse.requested = frame;
+        snprintf(arrow_fuse.name, sizeof arrow_fuse.name, "%s", name);
+        const char *item = arrow_fuse.name;
+        create((void *)manager, &item, &arg, watch, 0, NULL, NULL, NULL, 0, NULL, NULL);
+        return;
+    }
+    uint16_t phase;
+    if (!read_mem(*watch, &phase, 2) || phase != 3) return;
+    /* Temporary ActorLink, released after the arrow has its own reference. */
+    struct { uintptr_t vt, handle; uint32_t id, flags; } link = {survey_main + 0x361dbf8, 0, UINT32_MAX, 1};
+    if (!take(watch, &link, 0, 0)) return;
+    uintptr_t material = eu_link_actor((uintptr_t)&link - 0x20, 0);
+    char actual[64];
+    if (material && actor_name_at(material, actual) && !strcmp(actual, name)) {
+        uint64_t transform[10] = {0};
+        set_transform(material, transform, 0);
+        attach(drawn, &link, false);
+        int linked = arrow_material(c) == material;
+        int visible = linked && arrow_show(player, material);
+        fprintf(stderr, "[survey] arrow: fuse=%s linked=%d world=%d frame=%llu\n",
+                actual, linked, visible, (unsigned long long)frame);
+    }
+    clear(&link);
+}
+
+static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
+    static uintptr_t held_by;
+    if (arrow_fuse.arrow && (!drawing || (arrow_fuse.watcher && frame - arrow_fuse.requested > 120)))
+        arrow_copy_material(player, 0, "", frame);
+    if (!drawing && !held_by) return;
+    uintptr_t him = 0, shooter;
+    for (unsigned i = 0; i < stalker_count; i++)
+        if (!strcmp(stalkers[i].name, "PouchPlayer")) him = stalkers[i].actor;
+    if (!him || him == player) { held_by = 0; return; }
+    unsigned count;
+    uintptr_t pool = arrow_pool(him, &shooter, &count);
+    if (!pool || count > 6) return;
+    if (!drawing) {
+        if (held_by == shooter) {
+            for (unsigned i = 0; i < count; i++) {
+                uintptr_t slot = pool + i * 0xf8;
+                if (arrow_state(slot) == 1) arrow_return(shooter, slot);
+            }
+        }
+        held_by = 0;
+        return;
+    }
+    float pos[3], cell[3], l[3], r[3];
+    int from;
+    if (!read_mem(him + ACTOR_POS, pos, 12) || !valid_xyz(pos)) return;
+    for (int i = 0; i < 3; i++) cell[i] = 10 * floorf(pos[i] / 10);
+    if (!body_bone(1, 1, cell, frame, l, &from) || !body_bone(1, 4, cell, frame, r, &from) ||
+        arrow_distance(l, pos) > 2.5f || arrow_distance(r, pos) > 2.5f) return;
+    float span = arrow_distance(l, r);
+    if (!(span > .3f && span < 1.2f)) return;
+    float x = (l[0]-r[0])/span, y = (l[1]-r[1])/span, z = (l[2]-r[2])/span;
+    float h = hypotf(x,z);
+    if (!(h > .05f)) return;
+    /* The shaft points along local Z. Set its centre between the string
+       hand and the bow, keeping the tail by the string during the draw. */
+    float start[3] = {r[0]+.46f*x, r[1]+.46f*y, r[2]+.46f*z};
+    float m[12] = {z/h, -x*y/h, x, start[0], 0, h, y, start[1], -x/h, -z*y/h, z, start[2]};
+    int index = arrow_ready(shooter, pool, count, start);
+    if (index < 0) return;
+    held_by = shooter;
+    uintptr_t slot = pool + index * 0xf8;
+    uintptr_t arrow = eu_link_actor(slot, 0);
+    char name[64];
+    if (!arrow || !actor_name_at(arrow, name) || strcmp(name, "NormalArrow") ||
+        arrow_state(slot) != 1 || !arrow_show(player, arrow)) return;
+    survey_force((void *)arrow, m, 1);
+    char selected[64], current[64];
+    arrow_selection(player, selected);
+    uintptr_t part = arrow_material(arrow_component(arrow));
+    if (part && actor_name_at(part, current) && strcmp(current, selected)) {
+        /* Retire only his arrow. The native unfuse command refunds the
+           player's inventory, which this copy never drew from. */
+        arrow_return(shooter, slot);
+        arrow_copy_material(player, 0, "", frame);
+        return;
+    }
+    if (!part && (arrow_fuse.arrow || *selected)) arrow_copy_material(player, arrow, selected, frame);
+}
+
+static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
+    static uintptr_t last_owner, last_shooter;
+    static uint64_t last_frame;
+    static uint32_t last_seq;
+    static float last_pos[3], last_player[3];
+    int releasing = lonk_gait == GAIT_BOW_SHOOT || lonk_gait == GAIT_BOW_AIR_SHOOT;
+    if (!lonk_twin || lonk_pose >= 0 || (!drawing && !releasing)) return;
+
+    uintptr_t him = 0, source;
+    for (unsigned i = 0; i < stalker_count; i++)
+        if (!strcmp(stalkers[i].name, "PouchPlayer")) him = stalkers[i].actor;
+    if (!him || him == player) return;
+    unsigned n;
+    uintptr_t pool = arrow_pool(player, &source, &n);
+    uint32_t seq;
+    float pos[3], you[3];
+    if (!pool || !read_mem(source + 0x6c, &seq, 4) ||
+        !read_mem(him + ACTOR_POS, pos, 12) || !valid_xyz(pos) ||
+        !read_mem(player + ACTOR_POS, you, 12) || !valid_xyz(you)) return;
+
+    /* Snapshot on draw. Consume each change even if the shot is blocked,
+       so a later frame, menu exit or warp can't replay it. */
+    bool fresh = last_owner == him && last_shooter == source && frame == last_frame + 1 &&
+                 seq && seq != last_seq && arrow_distance(pos, last_pos) < 2 &&
+                 arrow_distance(you, last_player) < 2;
+    last_frame = frame;
+    last_owner = him;
+    last_shooter = source;
+    last_seq = seq;
+    memcpy(last_pos, pos, 12);
+    memcpy(last_player, you, 12);
+    if (!fresh || arrow_distance(pos, you) > 8) return;
+
+    uintptr_t slot = 0;
+    for (unsigned i = 0; i < n; i++) {
+        uintptr_t s = pool + i * 0xf8;
+        uint32_t id;
+        if (read_mem(s + 0xd4, &id, 4) && id == seq) { slot = s; break; }
+    }
+    float v[3], origin[3], stats[6];
+    int power, entries;
+    if (!slot || !read_mem(slot + 0x7c, v, 12) || !read_mem(slot + 0xa0, origin, 12) ||
+        !valid_xyz(origin) || arrow_distance(origin, you) > 3 ||
+        !read_mem(slot + 0xbc, &power, 4) || power <= 0 || power > 1000 ||
+        !read_mem(slot + 0x10, &entries, 4) || entries < 6) return;
+    float speed = hypotf(hypotf(v[0],v[2]),v[1]);
+    if (!(speed > .1f && speed < 30)) return;
+    uintptr_t values = read_ptr(slot + 8);
+    if (!values) return;
+    for (int i = 0; i < 6; i++)
+        if (!read_mem(values + i * 0xc8 + 0x98, &stats[i], 4) || !isfinite(stats[i])) return;
+
+    float start[3], cell[3];
+    int from;
+    for (int i = 0; i < 3; i++) cell[i] = 10 * floorf(pos[i]/10);
+    /* The left wrist holds his bow. When culled, use the same local
+       launch offset as the player's, translated to his position. */
+    bool wrist = body_bone(1, 1, cell, frame, start, &from) && arrow_distance(start, pos) <= 2.5f;
+    if (!wrist)
+        for (int i = 0; i < 3; i++) start[i] = pos[i] + (origin[i] - you[i]);
+    if (!arrow_clear(start, v, you)) {
+        fprintf(stderr, "[survey] arrow: seq=%u blocked by player\n", seq);
+        return;
+    }
+
+    uintptr_t shooter;
+    unsigned count;
+    uintptr_t own = arrow_pool(him, &shooter, &count);
+    if (!own || count > 6 || shooter == source || own == pool) return;
+    /* Use the native allocator's slot so a follow-up leaves earlier arrows in flight. */
+    int index = arrow_ready(shooter, own, count, start);
+    if (index >= 0) {
+        uintptr_t nocked = eu_link_actor(own + index * 0xf8, 0);
+        uintptr_t material = nocked ? arrow_material(arrow_component(nocked)) : 0;
+        char item[64];
+        if (material && (!actor_name_at(material, item) || !arrow_blast_clear(item, start, v, speed, you))) {
+            fprintf(stderr, "[survey] arrow: skipped close impact seq=%u\n", seq);
+            return;
+        }
+        index = arrow_request(shooter, count, index, start, v, stats, power);
+    }
+    uintptr_t arrow = index >= 0 ? eu_link_actor(own + index * 0xf8, 0) : 0;
+    char name[64];
+    int shown = arrow && arrow != eu_link_actor(slot, 0) && actor_name_at(arrow, name) &&
+                !strcmp(name, "NormalArrow") && arrow_show(player, arrow);
+    fprintf(stderr, "[survey] arrow: frame=%llu seq=%u slot=%d world=%d wrist=%d speed=%.2f power=%d\n",
+            (unsigned long long)frame, seq, index, shown, wrist, speed, power);
+}
+
+static void arrow_update(uintptr_t player, uint64_t frame) {
+    bool drawing = lonk_gait == GAIT_BOW_AIM || lonk_gait == GAIT_BOW_AIR_AIM;
+    /* Consume the release before cancelling any unused nock. */
+    arrow_step(player, frame, drawing);
+    arrow_nock(player, frame, lonk_twin && drawing);
+}
+
+/* PouchPlayer lacks Player_Tgt. Order contacts along the segment,
+   then retire only a confirmed in-flight projectile via its shooter. */
+static float duel_entry(const float from[3], const float to[3], const float center[3], float radius) {
+    float v2 = 0, dot = 0, gap = -radius*radius;
+    for (int k = 0; k < 3; k++) {
+        float v = to[k]-from[k], d = from[k]-center[k];
+        v2 += v*v; dot += v*d; gap += d*d;
+    }
+    if (gap <= 0) return 0;
+    float disc = dot*dot-v2*gap;
+    if (dot >= 0 || disc < 0 || v2 < 1e-8f) return 2;
+    return (-dot-sqrtf(disc))/v2;
+}
+
+static int duel_contact(const float from[3], const float to[3], const float a[3], const float *shield, float width) {
+    float body = 2;
+    for (int k = 0; k < 4; k++) {
+        float center[] = {a[0], a[1]+.32f+.38f*k, a[2]};
+        body = fminf(body, duel_entry(from,to,center,width+(k == 3 ? .23f : .32f)));
+    }
+    float block = shield ? duel_entry(from,to,shield,.48f+width) : 2;
+    return block <= 1 && block <= body ? 1 : body <= 1 ? 2 : 0;
+}
+
+static int duel_blade(uintptr_t owner, const float target[3], const float *shield, float reach,
+                      uint64_t frame, int returning) {
+    static struct { uintptr_t weapon; uint64_t frame; float hand[3], tip[3]; } last[2];
+    uintptr_t eu = pouch_eu(owner), weapon = eu ? eu_link_actor(eu,0) : 0;
+    float h[3], rot[9], tip[3];
+    if (!weapon || !read_mem(weapon+ACTOR_POS,h,sizeof h) || !valid_xyz(h) ||
+        !read_mem(weapon+ACTOR_ROT,rot,sizeof rot)) return 0;
+    for (int k = 0; k < 3; k++) tip[k] = h[k]+reach*rot[3*k+2];
+    if (!valid_xyz(tip)) return 0;
+    /* Sweep fast arcs between consecutive samples of the same blade.
+       Reject a gear change or a jump in the hand position. */
+    int hit = 0;
+    if (last[returning].weapon == weapon && last[returning].frame+1 == frame &&
+        arrow_distance(last[returning].hand,h) < 1.2f) {
+        float *prev = last[returning].tip, *hand = last[returning].hand;
+        int steps = (int)fminf(12, ceilf(arrow_distance(prev,tip)/.16f));
+        for (int i = 1; !hit && i < steps; i++) {
+            float x[3], y[3], t = (float)i/steps;
+            for (int k = 0; k < 3; k++) {
+                x[k] = hand[k]+(h[k]-hand[k])*t;
+                y[k] = prev[k]+(tip[k]-prev[k])*t;
+            }
+            hit = duel_contact(x,y,target,shield,.09f);
+        }
+    }
+    last[returning].weapon = weapon;
+    last[returning].frame = frame;
+    memcpy(last[returning].hand,h,sizeof h);
+    memcpy(last[returning].tip,tip,sizeof tip);
+    return hit ? hit : duel_contact(h,tip,target,shield,.09f);
+}
+
+static int duel_incoming(uintptr_t player, uint64_t frame, const char *cmd, const float a[3],
+                         const float *shield, int *arrow, int reset) {
+    static struct { uintptr_t actor; uint32_t id; uint64_t frame; float pos[3]; int spent; } flight[64];
+    static char swing[32];
+    static int spent;
+    if (reset) { memset(flight, 0, sizeof flight); swing[0] = 0; spent = 0; }
+    size_t len = strcspn(cmd, "|");
+    if (len != strlen(swing) || strncmp(cmd,swing,len)) {
+        int dropping = !strcmp(swing,"CutJumpEd");
+        snprintf(swing,sizeof swing,"%.*s",(int)len,cmd);
+        if (!dropping || strcmp(swing,"CutJumpLand")) spent = 0;
+    }
+    *arrow = 0;
+    int combo = !strcmp(swing,"CutS1") || !strcmp(swing,"CutS2") ||
+                !strcmp(swing,"CutS3") || !strcmp(swing,"CutSF");
+    if (!spent && (combo || !strcmp(swing,"CutDash") || !strcmp(swing,"CutJumpEd") ||
+        !strcmp(swing,"CutJumpLand") || !strcmp(swing,"ChargeAttack") || !strcmp(swing,"ChargeLSwordSpin"))) {
+        float reach = !strcmp(lonk_arm_kind,"Lsword") ? 1.55f : !strcmp(lonk_arm_kind,"Spear") ? 2 : 1.05f;
+        int hit = duel_blade(player,a,shield,reach,frame,0);
+        if (hit) { spent = 1; return hit; }
+    }
+    static uintptr_t previous;
+    static uint32_t sequence;
+    static uint64_t sampled;
+    uintptr_t shooter;
+    unsigned count;
+    uintptr_t pool = arrow_pool(player,&shooter,&count);
+    uint32_t current = 0;
+    if (!pool || !read_mem(shooter+0x6c,&current,4)) return 0;
+    int released = !reset && previous == shooter && sampled+1 == frame && current && current != sequence;
+    previous = shooter; sequence = current; sampled = frame;
+    int result = 0;
+    for (unsigned i = 0; i < count; i++) {
+        uintptr_t slot = pool+i*0xf8, actor = eu_link_actor(slot,0);
+        uint32_t id;
+        float pos[3];
+        if (!actor || !read_mem(slot+0xd4,&id,4) || !id ||
+            !read_mem(actor+ACTOR_POS,pos,sizeof pos) || !valid_xyz(pos)) continue;
+        int same = flight[i].actor == actor && flight[i].id == id;
+        /* A close shot can cross his shield on its first frame. */
+        float origin[3];
+        const float *start = same && flight[i].frame+1 == frame ? flight[i].pos : NULL;
+        if (released && id == current && read_mem(slot+0xa0,origin,12) && valid_xyz(origin))
+            start = origin;
+        float travel = start ? arrow_distance(pos,start) : 0;
+        if (!same) flight[i].spent = 0;
+        int hit = !flight[i].spent && travel > .05f && travel < 12 &&
+                  arrow_state(slot) == 2 ? duel_contact(start,pos,a,shield,.03f) : 0;
+        flight[i].actor = actor; flight[i].id = id; flight[i].frame = frame;
+        memcpy(flight[i].pos,pos,sizeof pos);
+        if (hit) {
+            /* Reject a stale link, nock, pickup or pending transition.
+               Do not detach the fuse or run the inventory cancellation path. */
+            char name[64];
+            uint32_t check;
+            unsigned char state[3];
+            if (eu_link_actor(slot,0) != actor || !actor_name_at(actor,name) || strcmp(name,"NormalArrow") ||
+                !read_mem(slot+0xd4,&check,4) || check != id ||
+                !read_mem(slot+0xde,state,3) || state[0] != 2 || state[2]) continue;
+            int fused = arrow_material(arrow_component(actor)) != 0;
+            int retired = arrow_return(shooter,slot);
+            fprintf(stderr,"[survey] duel: shot=%u fused=%d retired=%d frame=%llu\n",
+                    id, fused, retired, (unsigned long long)frame);
+            flight[i].spent = 1;
+            *arrow = 1;
+            if (!result || hit == 2) result = hit;
+        }
+    }
+    return result;
+}
+
+static void twin_watch(uintptr_t player) {
+    static const uint32_t w_equip[] = {0xd10383ff, 0xa9087bfd, 0xa9096ffc, 0xa90a67fa, 0xa90b5ff8, 0xa90c57f6};
+    void (*equip)(uintptr_t, uint32_t, const char **, int32_t, bool, bool) =
+        (void (*)(uintptr_t, uint32_t, const char **, int32_t, bool, bool))game_fn(0x1b6cd78, w_equip, 6);
+    static const unsigned links[6] = {0, 3, 4, 8, 9, 10}, slots[6] = {0, 7, 8, 9, 10, 11};
+    static char seen[6][64];
+    static const char *empty = "";
+    uintptr_t pe = pouch_eu(player);
+    if (!equip || !pe) return;
+    int changed = 0;
+    for (unsigned k = 0; k < 6; k++) {
+        unsigned slot = slots[k];
+        char now[64];
+        eu_link_name(pe, links[k], now);
+        if (!now[0] || !strcmp(now, seen[k])) continue;
+        int first = !seen[k][0];
+        snprintf(seen[k], sizeof seen[0], "%s", now);
+        if (first) continue;   /* just started watching: dress_run already copied it */
+        if (k >= 3 && lonk_outfit) continue;   /* (in an outfit of his own: only your weapons) */
+        for (unsigned i = 0; i < stalker_count; i++) {
+            if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+            uintptr_t eu = pouch_eu(stalkers[i].actor);
+            if (eu) { if (k < 3) fuse_orphans_note(eu); equip(eu, slot, &empty, -1, 0, 0); dress_watch = dress_watch ? dress_watch : 300; }
+        }
+        fprintf(stderr, "[survey] twins: you put on %s, so does he\n", now);
+        changed = 1;
+    }
+    /* fusing keeps the weapon's name, so what's fused on yours is watched too (all three re-copied: the equip copies the fuse) */
+    /* (names sorted and once each; "Weapon_" ones left out: mid-swap your new weapon showed up as a part for a second, and he
+       re-copied everything over and over; and a change counts once it's held for two checks) */
+    static char seen_names[256], was_names[256];
+    static int fused_watching, names_held;
+    char fused[256] = "", names[4][64];
+    uintptr_t parts[4];
+    unsigned np = fuse_parts(pe, parts, 3), nn = 0;
+    for (unsigned i = 0; i < np; i++) {
+        char name[64];
+        if (!actor_name_at(parts[i], name) || !strncmp(name, "Weapon_", 7)) continue;
+        unsigned at = 0, dup = 0;
+        for (unsigned j = 0; j < nn; j++) { dup |= !strcmp(names[j], name); at += strcmp(names[j], name) < 0; }
+        if (dup) continue;
+        for (unsigned j = nn; j > at; j--) memcpy(names[j], names[j - 1], sizeof names[0]);
+        snprintf(names[at], sizeof names[0], "%s", name); nn++;
+    }
+    for (unsigned i = 0; i < nn; i++) { size_t l = strlen(fused); snprintf(fused + l, sizeof fused - l, "%s%s", l ? "," : "", names[i]); }
+    /* fusing in the field makes the part long after the weapon (not numbered next to it): your Link's own "fused" flags,
+       which are about what's in your hands: only read with it out (put away, it read 0 and he re-copied everything) */
+    static const uint32_t w_drawn[] = {0xd101c3ff, 0xa9017bfd, 0xf90013fb, 0xa90367fa, 0xa9045ff8, 0xa90557f6};
+    bool (*drawn)(uintptr_t, uint32_t) = (bool (*)(uintptr_t, uint32_t))game_fn(0x3e322c, w_drawn, 6);
+    static int flag_w = -9, flag_s = -9, seen_w = -9, seen_s = -9, was_w = -9, was_s = -9;   /* (-9: not seen out yet) */
+    if (drawn && drawn(pe, 0)) { int v = bb_bool(player, "IsAttachedWeapon"); if (v != -9) flag_w = v; }
+    if (drawn && drawn(pe, 4)) { int v = bb_bool(player, "IsAttachedShield"); if (v != -9) flag_s = v; }
+    /* A change counts once it has held: the part names for three checks (around a draw or the menu the list misses a part
+       for a second, and he re-copied his fused shield over the old one: a second horn floated on him, tested), a flag for
+       two; a flag's first look is where it starts, not a change (that was a re-copy too); nothing while the game's paused */
+    if (lonk_paused) return;
+    names_held = !strcmp(fused, was_names) ? names_held + 1 : 0;
+    int flags_held = flag_w == was_w && flag_s == was_s;
+    snprintf(was_names, sizeof was_names, "%s", fused); was_w = flag_w; was_s = flag_s;
+    static unsigned settle;   /* (you just put something on and he copied it, fuse and all: let it settle) */
+    if (changed) settle = 3;
+    if (seen_w == -9) seen_w = flag_w;
+    if (seen_s == -9) seen_s = flag_s;
+    if (!fused_watching || settle) {
+        snprintf(seen_names, sizeof seen_names, "%s", fused); seen_w = flag_w; seen_s = flag_s;
+        if (settle) settle--;
+        fused_watching = 1;
+        return;
+    }
+    /* (the names: one of yours he doesn't have; his having more is fine: your list misses a part now and then, and a part
+       fused in the field isn't numbered next to your weapon, so it's on his list after a copy and never on yours) */
+    int missing = 0;
+    for (unsigned i = 0; i < stalker_count; i++) {
+        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        uintptr_t his[4];
+        unsigned nh = fuse_parts(pouch_eu(stalkers[i].actor), his, 3);
+        for (unsigned j = 0; j < nn; j++) {
+            int has = 0;
+            char name[64];
+            for (unsigned h = 0; h < nh; h++) has |= actor_name_at(his[h], name) && !strcmp(name, names[j]);
+            missing |= !has;
+        }
+    }
+    int names_moved = names_held >= 2 && missing && strcmp(fused, seen_names), flags_moved = flags_held && (flag_w != seen_w || flag_s != seen_s);
+    if (names_moved || flags_moved || lonk_recopy) {
+        lonk_recopy = 0;
+        for (unsigned i = 0; i < stalker_count; i++) {
+            if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+            uintptr_t eu = pouch_eu(stalkers[i].actor);
+            if (eu) { fuse_orphans_note(eu); for (unsigned w = 0; w < 3; w++) equip(eu, (uint32_t[]){0, 7, 8}[w], &empty, -1, 0, 0); dress_watch = dress_watch ? dress_watch : 300; }
+        }
+        fprintf(stderr, "[survey] twins: you fused something (%s w%d s%d), so does he\n", fused[0] ? fused : "nothing", flag_w, flag_s);
+        snprintf(seen_names, sizeof seen_names, "%s", fused); seen_w = flag_w; seen_s = flag_s;
+    }
+}
+#endif
+/* One frame of Lonk: the behaviour moves the anchor (yaw only; local Z = facing, as spawn_request reads it), then every live
+   body piece is put there. A piece whose name no longer reads back is dropped. */
+#if defined(TOTK_GAME_V143)
+/* idle, walk, run or dash from his speed (no walk, at first: keeping your walking pace, his run looked like running
+   while holding back, I said). The bands overlap by 0.3 m/s each side. Between moving gaits a new one holds for 12 frames (your sprint dips, and he'd flicker); to start
+   or stop, 2: that used to be 12 too, on a speed smoothed over 20 more, so he ran on the spot for half a second after
+   every stop (and slid off in his idle pose at every start). Braking to a stop (stopping), he goes to the idle right away,
+   the way Link's brake starts as soon as you let go: its 10-frame fade then ends about when he does. Called every frame,
+   emotes or not, so a gait from before an emote doesn't come back after it (it did: 12 frames of running on the spot). */
+static int lonk_move_gait(float v, int stopping, int quick) {   /* quick: v only jumps between gaits (beside you), no hold */
+    static const float edge[3] = {0.4f, 4.0f, 7.3f};   /* idle | walk | run | dash (Link's walk fades into his run from 2.9 to 5.6 m/s) */
+    static int g = GAIT_IDLE;
+    static unsigned held;
+    int want = g;
+    while (want < GAIT_DASH && v > edge[want] + 0.3f) want++;
+    while (want > GAIT_IDLE && v < edge[want - 1] - 0.3f) want--;
+    if (stopping) want = GAIT_IDLE;
+    held = want == g ? 0 : held + 1;
+    if (held >= (want == GAIT_IDLE || g == GAIT_IDLE || quick ? 2u : 12u)) { g = want; held = 0; }
+    return g;
+}
+#endif
+static unsigned lonk_stat_detour, lonk_stat_boxed, lonk_stat_stuck, lonk_stat_lost, lonk_blocked;
+static unsigned lonk_no_gain;   /* frames he's been following you without getting any closer */
+static int ray_blocked(const float at[3], float dx, float dz, float reach);
+static float lonk_jump_to[2];   /* where a ledge jump lands: a metre past the wall, straight over it */
+static int lonk_jump_aimed;
+static unsigned lonk_jump_tries;
+/* right at the foot of the ledge: the wall is within 1.2 m of him, your way (a jump from further back lands short).
+   Picks the landing spot: straight across the wall (its normal), a metre past its face, wherever you're standing (aimed
+   at you, he landed short of you or got pushed back off by keeping his distance from you). */
+/* the way up to you is stairs or a slope he can walk: a floor every quarter metre, never more than a step above the last,
+   and climbing as he goes (a ray started inside a ledge finds the floor at its foot: that doesn't climb). Behind you on
+   stairs he's 0.6 m lower and jumped up to you, again and again (tested) */
+static int lonk_walk_up(const float a[3], const float p[3]) {
+    float dx = p[0] - a[0], dz = p[2] - a[2], d = hypotf(dx, dz);
+    if (d < 0.3f || !isfinite(a[1])) return 0;
+    dx /= d; dz /= d;
+    float reach = fminf(d, 2.5f), y = a[1], h;
+    for (float s = 0.25f; s <= reach + 0.01f; s += 0.25f) {
+        if (!ray_height(a[0] + dx * s, a[2] + dz * s, y + 0.5f, y - 0.5f, &h) || h - y > 0.45f) return 0;
+        y = h;
+    }
+    return y - a[1] > (p[1] - a[1]) * reach / d - 0.3f;
+}
+static int lonk_at_edge(const float a[3], const float p[3]) {
+    float dx = p[0] - a[0], dz = p[2] - a[2], d = hypotf(dx, dz);
+    if (d < 0.1f || !ray_blocked(a, dx / d, dz / d, 1.2f)) return 0;
+    float st[3] = {a[0], a[1] + 0.6f, a[2]}, en[3] = {a[0] + dx / d * 1.5f, a[1] + 0.6f, a[2] + dz / d * 1.5f}, hit[3], n[3];
+    float jx = dx / d, jz = dz / d, hx = a[0] + jx * 0.5f, hz = a[2] + jz * 0.5f;
+    if (ray_cast(st, en, hit, n)) {
+        float nl = hypotf(n[0], n[2]);
+        if (nl > 0.3f) { jx = -n[0] / nl; jz = -n[2] / nl; }
+        hx = hit[0]; hz = hit[2];
+    }
+    lonk_jump_to[0] = hx + jx * 1.0f; lonk_jump_to[1] = hz + jz * 1.0f;
+    return 1;
+}
+static float lonk_jump;   /* a jump waiting for its clip to start (its upward speed, m/s); then his feet leave the ground */
+/* in the air (my rule): he keeps the way and speed he took off with and forgets about you till he lands (lonk_air, above) */
+static KEEP unsigned lonk_falling;   /* frames he's been coming down (a jump past its top, or off a ledge) */
+static char lonk_src_now[12];   /* (where his floor came from, this frame: for the recorder) */
+static unsigned lonk_buried;   /* (the last frame's buried count, of 6: see rec_take) */
+static unsigned lonk_parts_inside;   /* (his body parts inside something on the last frame the alarms checked: see "inside something") */
+static float lonk_last_solid[3] = {NAN, NAN, NAN};   /* (where he last stood on a walkable floor: back there if he walks into the ground) */
+static KEEP float lonk_air_vel[2];   /* m/s, sideways */
+static float lonk_buddy_side = 1;   /* which side of you he walks on in buddy mode (1 right, -1 left) */
+static unsigned lonk_buddy_round;   /* swapped for a wall: going round you to the other side, don't swap him back */
+static float lonk_enemy[3], lonk_flee_from[3];   /* the enemy he last saw; what the next flee runs from (else you) */
+static unsigned lonk_enemy_left, lonk_fight_cooldown;
+static int lonk_flee_from_set;
+#if defined(TOTK_GAME_V143)
+/* Any enemy around him? 16 chest-high rays out to 18 m (turned half a step every other look, so they cover the gaps),
+   with characters included (bit 1 of the low word), and the nearest hit actor named Enemy_* within 6 m of his height. */
+static int lonk_look_enemy(const float a[3], uint64_t frame, float out[3], char name[64]) {
+    uint64_t keep = ray_layers;
+    float best = 1e9f;
+    ray_layers = 0xfffcffff00000003ull;
+    for (int k = 0; k < 16; k++) {
+        float r = (k + (frame / 15 % 2) * 0.5f) * 6.2832f / 16, dx = cosf(r), dz = sinf(r), hit[3], pos[3];
+        float st[3] = {a[0] + dx * 0.5f, a[1] + 1.0f, a[2] + dz * 0.5f}, en[3] = {a[0] + dx * 18, a[1] + 1.0f, a[2] + dz * 18};
+        if (!ray_cast(st, en, hit, NULL)) continue;
+        uintptr_t who = ray_hit_actor();
+        char text[64] = {0};
+        if (!who || !read_mem(read_ptr(who + GAME_ACTOR_NAME), text, sizeof text - 1) || strncmp(text, "Enemy_", 6) ||
+            !read_mem(who + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos) || fabsf(pos[1] - a[1]) > 6) continue;
+        float d = hypotf(pos[0] - a[0], pos[2] - a[2]);
+        if (d < best) { best = d; memcpy(out, pos, sizeof pos); snprintf(name, 64, "%s", text); }
+    }
+    ray_layers = keep;
+    return best < 1e8f;
+}
+#endif
+/* how long each emote lasts (frames); a jump lasts till he lands (this is just in case he never does) */
+static int lonk_emote_start(int gait) {   /* (1: it started) */
+    /* (in 60ths of a second; the clip's own end usually comes first now: these are in case it never does, except the
+       party, which holds its last pose till this runs out, and the jump, which ends when he lands) */
+    static const unsigned frames[GAITS] = {[GAIT_LOOK] = 480, [GAIT_SURPRISE] = 480, [GAIT_EAT] = 480, [GAIT_MEAL] = 480, [GAIT_YUCK] = 480,
+                                           [GAIT_JUMP] = 120, [GAIT_SULK] = 600, [GAIT_LOOKUP] = 480, [GAIT_PARTY] = 150, [GAIT_EQUIP] = 90};
+    if (lonk_air && gait != GAIT_JUMP) return 0;   /* in the air he's busy (a mood change used to start one mid-jump) */
+    if ((lonk_swim || lonk_climb) && gait != GAIT_JUMP) return 0;   /* (and swimming, climbing: a snack treading water stood him still, and he stopped following, seen) */
+    if (lonk_armed && gait != GAIT_JUMP && gait != GAIT_EQUIP) return 0;   /* weapons out, no emotes: Link doesn't, and the menu's clips put his sword and shield through him (the user) */
+    lonk_emote = gait; lonk_emote_left = frames[gait] ? frames[gait] : 120; lonk_emote_late = 0;
+    lonk_say("[survey] lonk: emote %s\n", gait_names[gait]);
+    return 1;
+}
+/* A wander goes somewhere he can actually get to: the best of 8 random directions (your way, if he's over 15 m off), 4
+   to 10 m, stopping short of walls and ledges. */
+static void lonk_pick_wander(const float a[3], const float p[3]) {
+    float d = frand(4, 10), way[2] = {1, 0}, offs[8], home = atan2f(p[2] - a[2], p[0] - a[0]);
+    int far = hypotf(p[0] - a[0], p[2] - a[2]) > 15;   /* far from you, he wanders back your way */
+    for (int i = 0; i < 8; i++) offs[i] = far ? home + frand(-1, 1) : frand(0, 6.2832f);
+#if defined(TOTK_GAME_V143)
+    if (ground_mode == GROUND_TERRAIN && isfinite(a[1])) {
+        float f = best_way(a, 0, offs, 8, d, way);
+        d = fminf(d, fmaxf(f - 0.6f, 0.5f));
+    } else
+#endif
+    { way[0] = cosf(offs[0]); way[1] = sinf(offs[0]); }
+    lonk_wander[0] = a[0] + way[0] * d; lonk_wander[2] = a[2] + way[1] * d;
+}
+/* Away from you, the clearest way near "straight away" (up to 120 degrees off); stuck, the way he was going counts
+   as blocked and the sides come first. */
+static void lonk_pick_flee(const float a[3], const float p[3], int stuck) {
+    float ax = a[0] - p[0], az = a[2] - p[2], l = hypotf(ax, az);
+    if (l < 0.01f) { ax = 1; az = 0; l = 1; }
+    float base = stuck ? atan2f(lonk_flee[1], lonk_flee[0]) : atan2f(az, ax), way[2] = {ax / l, az / l};
+    static const float near[] = {0, 0.52f, -0.52f, 1.05f, -1.05f, 1.57f, -1.57f, 2.09f, -2.09f};
+    static const float sides[] = {1.57f, -1.57f, 1.05f, -1.05f, 2.09f, -2.09f, 2.62f, -2.62f, 3.14f};
+#if defined(TOTK_GAME_V143)
+    if (ground_mode == GROUND_TERRAIN && isfinite(a[1])) best_way(a, base, stuck ? sides : near, 9, 8, way);
+#endif
+    lonk_flee[0] = way[0]; lonk_flee[1] = way[1];
+}
+/* Hide and seek: somewhere 6 to 14 m away he can run to in a straight line, but you can't see (a ray from your eyes to
+   his chest there hits something first). Returns 0 if there's nowhere. */
+static int lonk_pick_hide(const float a[3], const float p[3], float out[2]) {
+#if defined(TOTK_GAME_V143)
+    float base = frand(0, 6.2832f);
+    unsigned no_path = 0, no_floor = 0, seen = 0;
+    for (int k = 0; k < 24; k++) {
+        float r = base + k * 6.2832f / 24, dx = cosf(r), dz = sinf(r), d = frand(6, 14);
+        float free = path_free(a, dx, dz, d);
+        if (free < 6) { no_path++; continue; }
+        d = fminf(d, free - 0.5f);
+        float spot[3] = {a[0] + dx * d, a[1], a[2] + dz * d}, h;
+        if (!ray_height(spot[0], spot[2], a[1] + 2, a[1] - 3, &h) || fabsf(h - a[1]) > 0.8f) { no_floor++; continue; }   /* (below a ledge: he won't step off, and ran up and down its edge) */
+        float eye[3] = {p[0], p[1] + 1.6f, p[2]}, chest[3] = {spot[0], h + 1.0f, spot[2]}, hit[3];
+        if (!ray_cast(eye, chest, hit, NULL) || hypotf(hit[0] - chest[0], hit[2] - chest[2]) < 0.8f) { seen++; continue; }   /* in plain sight */
+        out[0] = spot[0]; out[1] = spot[2];
+        return 1;
+    }
+    lonk_say("[survey] lonk: nowhere to hide (%u blocked, %u no floor, %u in sight)\n", no_path, no_floor, seen);
+#endif
+    (void)a; (void)p; (void)out;
+    return 0;
+}
+/* Forgets bodies the game has taken apart (a death, a fast travel), before anything else touches them this frame: it runs
+   while the game is paused for a load too (lonk_step doesn't), since his gear and weapon code call into his body every frame,
+   and that crashed the game once the body's memory was reused. */
+static void stalkers_check(void) {
+    static const uint32_t w_body[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
+    uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_body, 5);
+    static KEEP uintptr_t had_model;   /* his body once it's had a model */
+    for (unsigned i = 0; i < stalker_count;) {
+        uintptr_t actor = stalkers[i].actor, name = read_ptr(actor + GAME_ACTOR_NAME);
+        char text[64] = {0};
+        float pos[3];
+        /* a death or a fast travel: the game takes his body apart (model and gear go first, the name much later). Writing
+           into it meanwhile (his animation slot goes with it) crashed the game on the second fast travel: so a body that's
+           lost its model is gone */
+        int pouch = !strcmp(stalkers[i].name, "PouchPlayer"), modeled = pouch && get_model && get_model(actor);
+        if (modeled) had_model = actor;
+        if (!name || !read_mem(name, text, sizeof text - 1) || strcmp(text, stalkers[i].name) ||
+            !read_mem(actor + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos) || (pouch && !modeled && had_model == actor)) {
+            if (had_model == actor) had_model = 0;
+            lonk_say("[survey] lonk: dropped %s (%#llx)\n", stalkers[i].name, (unsigned long long)actor);
+            /* he comes back with a mood running, brain or not (with the brain off he used to stay gone after a death or a
+               loading zone), and nothing of the old body carries over: its animation slot (freed with it), a jump, an emote */
+            if (!strcmp(stalkers[i].name, "PouchPlayer")) {
+                lonk_respawn_left = 120;
+                lonk_body = 0; lonk_air = lonk_dive = 0; plunge_time = 0; lonk_falling = 0; lonk_jump = 0; lonk_jump_aimed = 0; lonk_emote_left = 0; lonk_v = 0;
+            }
+            stalkers[i] = stalkers[--stalker_count];
+            continue;
+        }
+        ++i;
+    }
+}
+/* Recorded Land and Brake commands reach their lowest stance about 60 and
+   200 ms after contact. Compress quickly, then rise more slowly. Keep the
+   ground position and navigation independent from the rendered weight shift. */
+static float contact_curve(float age, float peak, float end) {
+    if (age >= end) return 0;
+    float u = age <= peak ? age/peak : (end-age)/(end-peak);
+    return u*u*(3 - 2*u);
+}
+static void contact_step(float impact, float speed_before, int stopping, int grounded,
+                         float fx, float fz, uint64_t frame, const float a[3]) {
+    static float land_age, land_power, brake_age, brake_power, approach;
+    static int lead;
+    drawn_contact = contact;
+    contact = (struct contact_pose){0};
+    if (!grounded || lonk_air || lonk_swim || lonk_climb || lonk_dive || foot_ik_off ||
+        lonk_pose >= 0 || (lonk_body_emote && lonk_emote != GAIT_JUMP)) {
+        land_power = brake_power = approach = 0;
+        return;
+    }
+    if (impact >= 4.5f) {
+        land_age = 0;
+        land_power = fminf(1, 0.52f + (impact - 4.5f)*0.045f);
+        brake_power = approach = 0;
+        lonk_say("[survey] lonk: lands at %.1f m/s\n", impact);
+    }
+    /* Remember the approach while slowing down; don't skid on stride noise
+       beside a moving player or on a pause after a small sidestep. */
+    if (!stopping) approach = lonk_v;
+    if (stopping && approach >= 4.5f && lonk_v < speed_before && !land_power && !brake_power) {
+        brake_age = 0;
+        brake_power = fminf(1, approach / 8.0f);
+        float l[3], r[3], cell[3]; int from;
+        for (int j=0; j<3; j++) cell[j] = 10*floorf(a[j]/10);
+        if (body_bone(1,6,cell,frame,l,&from) && body_bone(1,7,cell,frame,r,&from))
+            lead = (l[0]-r[0])*fx + (l[2]-r[2])*fz < 0;
+        lonk_say("[survey] lonk: brakes from %.1f m/s, %s foot forward\n", approach, lead ? "right" : "left");
+        approach = 0;
+    }
+    if (lonk_v < 0.3f) approach = 0;
+    land_age += lonk_dt; brake_age += lonk_dt;
+    float land = land_power * contact_curve(land_age, 0.085f, 0.27f + 0.17f*land_power);
+    float stop = brake_power * contact_curve(brake_age, 0.16f, 0.46f);
+    if (land <= 0) land_power = 0;
+    if (stop <= 0) brake_power = 0;
+    if (!stopping && lonk_v > 1) brake_power *= 1-ease(0.35f);
+    if (land + stop <= 0) return;
+    float moving = fminf(1, lonk_v / 4);
+    float drop = land*(0.32f-0.13f*moving) + stop*0.145f;
+    float lean = land*(0.24f-0.16f*moving) + stop*0.12f;
+    float brace = stop + 0.38f*land*(1-moving);
+    contact = (struct contact_pose){drop, lean, 0.85f*sinf(lean) + stop*0.055f,
+                                     brace, fx, fz, fminf(1, 3*land + 3*stop), lead};
+}
+#if defined(TOTK_GAME_V143)
+/* The flip needs the rotating root, which also adds its own rise on top
+   of the physical jump. Remove only that extra height by clip phase. */
+static float flip_offset(float phase) {
+    static const float at[] = {0,.03f,.12f,.15f,.24f,.30f,.38f,.50f,.64f,.80f};
+    static const float dy[] = {-.10f,.04f,.21f,.10f,-.46f,-.68f,-.77f,-.61f,-.15f,.02f};
+    for (int i = 1; i < 10; i++) {
+        if (phase > at[i]) continue;
+        float t = fmaxf(0, (phase-at[i-1])/(at[i]-at[i-1]));
+        return dy[i-1] + t*(dy[i]-dy[i-1]);
+    }
+    return 0;
+}
+static float step_drop(float phase) {
+    /* Relative to the standing waist (0.98 m). The command can blend
+       back into a moving crouch at .48 or finish at rest around .80. */
+    static const float at[] = {0, .06f, .15f, .22f, .32f, .47f, .72f};
+    static const float drop[] = {.31f, .30f, .135f, .135f, .345f, .31f, .22f};
+    for (int i = 1; i < 7; i++) {
+        if (phase > at[i]) continue;
+        float u = fmaxf(0, (phase-at[i-1])/(at[i]-at[i-1]));
+        return drop[i-1] + (drop[i]-drop[i-1])*u*u*(3-2*u);
+    }
+    return drop[6];
+}
+/* A low lintel, measured from the feet. Sample the path you took rather
+   than guessing which side of a narrow entrance has room. */
+static int low_roof(const float at[3], float height) {
+    float lo[3] = {at[0], at[1]+0.45f, at[2]}, hi[3] = {at[0], at[1]+height, at[2]}, hit[3], n[3];
+    return ray_cast(lo, hi, hit, n) && n[1] < -0.25f;
+}
+static int sneak_path(const float p[3], const float a[3], int crouch, float target[3]) {
+    static unsigned next, left, check, clear, recent;
+    static int tunnel;
+    if (lonk_you_moved || !trail_count || !isfinite(a[1])) {
+        tunnel = left = check = clear = recent = 0;
+        return 0;
+    }
+    recent = crouch ? 30 : tick_down(recent);
+    check = tick_down(check);
+    if (!check && (recent || tunnel || left)) {
+        check = 4;
+        int under = recent && low_roof(p, 1.85f);
+        if (under && !tunnel) {
+            /* Start just outside the entrance, at the closest recent footstep. */
+            float best = 36;
+            for (unsigned k = 0; k < trail_count && k < 24; k++) {
+                unsigned i = (trail_head + TRAIL_MAX - 1 - k) % TRAIL_MAX;
+                float d = hypotf(trail[i][0]-a[0], trail[i][2]-a[2]);
+                if (fabsf(trail[i][1]-a[1]) < 1.5f && d < best) { best = d; next = i; tunnel = 1; }
+            }
+        }
+        if (under || low_roof(a, 1.85f)) { left = 300; clear = 0; }
+        else if (++clear >= 4 && (!tunnel || hypotf(a[0]-p[0], a[2]-p[2]) < 2.2f)) left = 0;
+    }
+    left = tick_down(left);
+    if (!left) tunnel = 0;
+    if (!tunnel) return left != 0;
+    for (unsigned k = 0; k < trail_count && next != trail_head; k++) {
+        float *q = trail[next];
+        float d = hypotf(q[0]-a[0], q[2]-a[2]);
+        if (d > 6 || fabsf(q[1]-a[1]) > 2) { tunnel = 0; return 0; }
+        if (d > 0.45f) { target[0] = q[0]; target[2] = q[2]; return 1; }
+        next = (next+1) % TRAIL_MAX;
+    }
+    target[0] = p[0]; target[2] = p[2];
+    return 1;
+}
+#endif

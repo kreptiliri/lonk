@@ -224,7 +224,7 @@ def parse_time(spec, s, base=None):
 
 
 PART_BONES = ["Finger_C_3_L", "Wrist_L", "Elbow_L", "Finger_C_3_R", "Wrist_R", "Elbow_R", "Toe_L", "Toe_R",
-              "Ankle_L", "Ankle_R", "Knee_L", "Knee_R", "Waist", "Head", "Spine_2"]   # (the 15 parts' bones, as in world_survey.c)
+              "Ankle_L", "Ankle_R", "Knee_L", "Knee_R", "Waist", "Head", "Spine_2"]   # (the 15 parts' bones, as in src/body.c)
 PART_ALIAS = {"hand L": "Finger_C_3_L", "hand R": "Finger_C_3_R", "chest": "Spine_2", "waist": "Waist", "head": "Head"}
 
 

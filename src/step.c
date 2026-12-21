@@ -1,0 +1,2100 @@
+static void lonk_step(uint64_t frame, uintptr_t player) {
+    {
+        static uint64_t last_ns;
+        static float last_clock = -1;
+        static uintptr_t last_body;
+        uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        float wall = last_ns && now_ns > last_ns ? (float)((now_ns - last_ns) / 1e9) : 1 / 60.0f, dt = wall, clock = -1;
+        last_ns = now_ns;
+        if (lonk_body) read_mem(lonk_body + 0x1ec, &clock, sizeof clock);
+        if (lonk_body && lonk_body == last_body && last_clock >= 0 && clock > last_clock) {   /* (a new clip starts its clock over) */
+            float anim = (clock - last_clock) / 30;
+            bow_clock_scale = anim > 0 && anim < wall * .4f ? fminf(24.f, wall / anim) : 1.f;
+            if (anim > lonk_dt * 0.5f && anim < lonk_dt * 2) dt = anim;
+        }
+        /* The game is paused (the menu: his clip froze mid-stride while he ran on 6 m, and his arrival emote started in
+           there) when neither his clip clock nor yours moved: he waits too. (Both: his alone stops on a pose a clip holds
+           at its end, yours never does.) */
+        uintptr_t you_as = anim_state(player), you_table = you_as ? read_ptr(you_as + 0x20) : 0, you_slot = you_table ? read_ptr(you_table) : 0;
+        static float last_you = -1;
+        float you = -1;
+        if (you_slot) read_mem(you_slot + 0x1ec, &you, sizeof you);
+        int paused = lonk_body && lonk_body == last_body && clock >= 0 && clock == last_clock && you >= 0 && you == last_you;
+        last_clock = clock; last_body = lonk_body; last_you = you;
+        static int was_paused;
+        lonk_paused = paused;
+        if (paused != was_paused) lonk_say("[survey] lonk: %s\n", paused ? "the game's paused, so is he" : "the game goes on, so does he");
+        was_paused = paused;
+        if (paused) return;
+        lonk_dt = fminf(fmaxf(dt, 1 / 120.0f), 1 / 15.0f);   /* (a hitch doesn't fling him) */
+        lonk_dt_wall = wall;
+        static float carry;
+        carry += lonk_dt * 60;
+        lonk_ticks = (unsigned)carry; carry -= (float)lonk_ticks;
+    }
+    float p[3], rot[9];
+    if (!read_mem(player + ACTOR_POS, p, sizeof p) || !read_mem(player + ACTOR_ROT, rot, sizeof rot)) return;
+    float fx = rot[2], fz = rot[8], flen = sqrtf(fx * fx + fz * fz);
+    if (!isfinite(flen) || flen < 0.1f) { fx = 0; fz = 1; } else { fx /= flen; fz /= flen; }
+    /* the player's speed (m/s, smoothed), for walking beside him */
+    static float last_p[3], player_speed;
+    float bow_dy = p[1] - last_p[1];
+    int bow_time = 0;
+    float moved_p = hypotf(p[0] - last_p[0], p[2] - last_p[2]);
+    /* you jumped 15 m in a frame: a respawn after dying (an autosave can be far off) or a load. He'd sprinted over from
+       where you died (tested: pop next to me) */
+    if (moved_p > 15) lonk_you_moved = 30;
+    player_speed += ((moved_p > 2 ? 0 : moved_p / lonk_dt) - player_speed) * ease(0.2f);
+    if (lonk_fake_run) { lonk_fake_run = tick_down(lonk_fake_run); player_speed = fmaxf(player_speed, 8.0f); }   /* (a test: you count as running) */
+    /* for copying your run or sprint beside you: your speed over about half a second, and a wide gap between the two,
+       or every dip in your sprint flipped his clip (and each flip restarts it) */
+    static float player_pace;
+    static int player_sprinting;
+    player_pace += (player_speed - player_pace) * ease(0.04f);
+    /* how fast you climb, over half a second (a jump's up and down cancel out): up stairs your run was 4.3 m/s along the
+       ground and your sprint 6.5, under the sprint line, so he ran on beside your sprint (tested). Counted climbing, both
+       come out as on the flat (run 5.7, sprint ~8.6) */
+    static float player_climb;
+    player_climb += ((moved_p > 2 ? 0 : (p[1] - last_p[1]) / lonk_dt) - player_climb) * ease(0.04f);
+    float sprint_speed = player_speed * (1 + 0.65f * fminf(fmaxf(player_climb / fmaxf(player_speed, 1), 0), 0.8f));
+    lonk_pace += (player_speed - lonk_pace) * ease(0.01f);
+    lonk_still = player_speed < 0.3f ? lonk_still + lonk_ticks : 0;
+#if defined(TOTK_GAME_V143)
+    if (frame % 60 == 0) {
+        uintptr_t global = read_ptr(survey_main + 0x395ea40), state = global ? read_ptr(global) : 0;
+        uint64_t flags = 0;
+        lonk_climate = state && read_mem(state + 0x658, &flags, sizeof flags) && (flags >> 39 & 3);
+    }
+#endif
+    /* your sprint counts from a tenth of a second of sprint speed, not from your half-second pace (that left him a second
+       in his run clip at nearly double speed, tested); a dip in your sprint still needs your pace down too */
+    static unsigned fast_for;
+    /* (your sprint here was 7.0 to 7.4, under the old 7.6 line: beside you he ran his run clip at sprint speed, seen. Your
+       run is 5.7, 6.1 with a speed dish) */
+    fast_for = sprint_speed > 6.7f ? fast_for + lonk_ticks : 0;
+    if (player_pace > 6.7f || fast_for >= 6) player_sprinting = 1;
+    else if (player_pace < 6.2f && sprint_speed < 6.4f) player_sprinting = 0;
+#if defined(TOTK_GAME_V143)
+    float across = fx*(p[2]-last_p[2]) - fz*(p[0]-last_p[0]);
+    float along = fx*(p[0]-last_p[0]) + fz*(p[2]-last_p[2]);
+#endif
+    memcpy(last_p, p, sizeof last_p);
+    /* footsteps: a new one every 25 cm the player moves */
+    unsigned last = (trail_head + TRAIL_MAX - 1) % TRAIL_MAX;
+    if (!trail_count || hypotf(p[0] - trail[last][0], p[2] - trail[last][2]) > 0.25f) {
+        memcpy(trail[trail_head], p, sizeof p); trail_head = (trail_head + 1) % TRAIL_MAX;
+        if (trail_count < TRAIL_MAX) trail_count++;
+    }
+    stalkers_check();
+    for (unsigned i = 0; i < stalker_count;) {
+        float pos[3];
+        if (!read_mem(stalkers[i].actor + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos)) { ++i; continue; }
+        if (!lonk_anchored) { memcpy(lonk_anchor, pos, sizeof pos); lonk_anchored = 1; }
+        ++i;
+    }
+    if (!stalker_count || !lonk_anchored) return;
+    /* PouchPlayer puts itself at 0,0,0: an anchor taken from there (or left far behind) starts 4 m in front of the player */
+    if (hypotf(lonk_anchor[0] - p[0], lonk_anchor[2] - p[2]) > 100) {
+        lonk_anchor[0] = p[0] + fx * 4; lonk_anchor[1] = p[1]; lonk_anchor[2] = p[2] + fz * 4;
+    }
+    if (lonk_brain && !lonk_phase_left) lonk_roll();
+    /* (gift as your mood: 20 s with you between gifts, not a new one every 9 s piling up at your feet) */
+    else if (!lonk_brain && !lonk_phase_left && lonk_home == LONK_GIFT && lonk_kind == LONK_FLEE) lonk_enter(LONK_STALK, 1200);
+    else if (!lonk_brain && !lonk_phase_left && lonk_home >= 0 && lonk_kind != lonk_home && stalk_left > 1) lonk_enter(lonk_home, stalk_left - 1);
+    lonk_phase_left = tick_down(lonk_phase_left);
+#if defined(TOTK_GAME_V143)
+    /* he keeps an eye out: an enemy seen in the last 3 s, and (with his brain on, once every 25 s) he picks a fight, or
+       one time in three hides behind you */
+    lonk_fight_cooldown = tick_down(lonk_fight_cooldown);
+    lonk_enemy_left = tick_down(lonk_enemy_left);
+    if (lonk_fake_enemy) { lonk_fake_enemy = tick_down(lonk_fake_enemy); memcpy(lonk_enemy, lonk_fake_at, sizeof lonk_enemy); lonk_enemy_left = 180; }
+    if (frame % 15 == 0 && ground_mode == GROUND_TERRAIN && isfinite(lonk_anchor[1])) {
+        char seen[64];
+        float e[3];
+        if (lonk_look_enemy(lonk_anchor, frame, e, seen)) {
+            if (!lonk_enemy_left) lonk_say("[survey] lonk: spotted %s, %.1f m away\n", seen, hypotf(e[0] - lonk_anchor[0], e[2] - lonk_anchor[2]));
+            memcpy(lonk_enemy, e, sizeof e); lonk_enemy_left = 180;
+        }
+    }
+    if (lonk_brain && lonk_enemy_left && !lonk_fight_cooldown && lonk_kind != LONK_FIGHT && lonk_kind != LONK_GIFT &&
+        lonk_kind != LONK_PARTY && lonk_kind != LONK_FLEE && lonk_kind != LONK_SPAR && lonk_kind != LONK_STAY) {
+        if (arc4random_uniform(3) == 0) {   /* or not: sometimes he hides behind you instead */
+            lonk_say("[survey] lonk: hides behind you\n");
+            lonk_enter(LONK_BEHIND, 300); lonk_emote_start(GAIT_SURPRISE); lonk_fight_cooldown = 900;
+        } else {
+            lonk_say("[survey] lonk: picks a fight\n");
+            lonk_enter(LONK_FIGHT, 600);
+        }
+    }
+#endif
+    float *a = lonk_anchor, target[3] = {p[0], p[1], p[2]}, speed = stalk_speed, stop = stalk_stop;
+    int face_player = 1, buddy_face = 0, entering = !lonk_entered;
+    lonk_entered = 1;
+    /* stalking you or behind you, he sprints when you do, or when he's fallen behind (more than 8 m off, till he's within 4).
+       Behind only had his run: you sprinted off at 8 m/s and he jogged after you at 5.7 (tested) */
+    static int stalk_dash;
+    float off = hypotf(p[0] - a[0], p[2] - a[2]);
+    stalk_dash = player_sprinting || off > 8 || (stalk_dash && off > 4);
+    if ((lonk_kind == LONK_STALK || lonk_kind == LONK_BEHIND) && stalk_dash) speed = LONK_SPRINT;
+    static struct {
+        float clock, recovery, duration, recoil[2], pressure, read_charge, counter, guard_age;
+        int reverse, reaction, hits, tagged, committed;
+    } duel;
+    switch (lonk_kind) {
+    case LONK_BLOCK: {   /* gets 2.5 m in front of you, facing you, and stays in your way */
+        static unsigned look_left;   /* 4 times a second: how much floor is there in front of you? */
+        static float room = 2.5f;
+        static int in_front;   /* 1.5 m ahead of you counts as in front, under 0.3 as not any more */
+        if (entering) { look_left = 0; room = 2.5f; in_front = 0; }
+#if defined(TOTK_GAME_V143)
+        /* at a cliff edge his spot was out over the drop: he sprinted back and forth along the edge (tested). So his spot
+           is inside the floor in front of you, and with no room there he stays where he is and watches you */
+        look_left = tick_down(look_left);
+        if (!look_left && isfinite(p[1])) {
+            look_left = 15;
+            float from[3] = {p[0] + fx * 0.5f, p[1], p[2] + fz * 0.5f};
+            room = 0.5f + path_free(from, fx, fz, 2.3f);
+        }
+#endif
+        float want = fminf(2.5f, room - 0.4f);
+        float rx = a[0] - p[0], rz = a[2] - p[2], ahead = rx * fx + rz * fz, lat = rx * -fz + rz * fx;
+        speed = LONK_SPRINT; stop = 0.2f;
+        in_front = in_front ? ahead > 0.3f : ahead > 1.5f;
+        if (want < 1.4f) { target[0] = a[0]; target[2] = a[2]; }
+        else if (!in_front) {
+            /* not in front of you yet: round you, 2.5 m out on his side, then in front. Straight at his spot, behind you
+               going away from him, he ran into you and sprinted along glued to your back (tested). Overtaking he goes
+               faster than you, even your sprint */
+            float side = lat >= 0 ? 1 : -1, by = fmaxf(ahead, 0) + 1.5f;
+            target[0] = p[0] - fz * 2.5f * side + fx * by; target[2] = p[2] + fx * 2.5f * side + fz * by;
+            speed = fmaxf(LONK_SPRINT, player_speed + 2.5f); stop = 0;
+        } else {
+            /* and the boost till he's on his spot: 1 m ahead of your sprint, he dropped to a sprint and headed in at a
+               slant, so he stayed level with you, flicking between the two (tested) */
+            target[0] = p[0] + fx * want; target[2] = p[2] + fz * want;
+            if (hypotf(target[0] - a[0], target[2] - a[2]) > 0.8f && player_speed > 1) speed = fmaxf(LONK_SPRINT, player_speed + 2.5f);
+        }
+        break;
+    }
+    case LONK_RACE: {   /* "race you!": a finish 45 m ahead of you, he sprints past you to it; first there, he hops for joy, beaten, he sulks */
+        static float finish[2];
+        static int done, ready;
+        static unsigned wait_left;
+        /* set from the panel you're standing at your mouse, not running ("no race" every time, seen): he waits beside you,
+           up to 10 s, and the race starts when you set off */
+        if (entering) {
+            ready = player_speed < 3; wait_left = 600;
+            if (ready) lonk_say("[survey] lonk: race you! run when you're ready\n");
+            if (!lonk_brain && lonk_home == LONK_RACE) lonk_home = LONK_STALK;   /* (set as a mood: one race, then he follows you; it started over after every finish) */
+        }
+        if (ready) {
+            wait_left = tick_down(wait_left);
+            if (player_speed < 3) {
+                target[0] = p[0] - fz * 1.6f; target[2] = p[2] + fx * 1.6f; stop = 0.2f;
+                if (!wait_left) { lonk_say("[survey] lonk: no race (you never ran)\n"); lonk_enter(LONK_STALK, 300); }
+                break;
+            }
+            ready = 0; entering = 1;
+        }
+        if (entering) {
+            done = 0;
+            float d = 0;
+#if defined(TOTK_GAME_V143)
+            if (isfinite(p[1])) d = path_free(p, fx, fz, 45);   /* a clear run (no wall, no drop on the way) */
+#endif
+            if (player_speed < 3 || d < 20) {
+                lonk_say("[survey] lonk: no race (%s)\n", player_speed < 3 ? "you're not running" : "no clear run ahead of you");
+                lonk_enter(LONK_STALK, 300); target[0] = a[0]; target[2] = a[2]; break;
+            }
+            d -= 1;
+            finish[0] = p[0] + fx * d; finish[1] = p[2] + fz * d;
+            lonk_say("[survey] lonk: race you! (to %.0f m ahead)\n", d);
+        }
+        float him = hypotf(finish[0] - a[0], finish[1] - a[2]), you = hypotf(finish[0] - p[0], finish[1] - p[2]);
+        target[0] = finish[0]; target[2] = finish[1]; stop = 0.3f; face_player = 0;
+        speed = fmaxf(LONK_RUN, player_speed + 0.6f);   /* about your pace: at block's overtaking boost (+2.5) he won every time (seen) */
+        if (!done && him < 0.8f) {
+            done = 1;
+            lonk_say("[survey] lonk: wins the race\n");
+            lonk_enter(LONK_STALK, 300); lonk_emote_start(GAIT_JUMP);
+        } else if (!done && you < 1.5f && him > 2) {   /* you got there first */
+            done = 1;
+            lonk_say("[survey] lonk: you won the race\n");
+            lonk_enter(LONK_STALK, 300); lonk_emote_start(GAIT_SULK);
+        } else if (lonk_phase_left <= 1 || (!done && lonk_ticks && you > 40)) lonk_enter(LONK_STALK, 300);   /* (you ran off elsewhere) */
+        break;
+    }
+    case LONK_PHOTO: {   /* your camera's out: into the shot (3.5 m in front of you, a little to one side; a selfie: just behind your
+                            shoulder), facing you, and he stays in it till 2 s after you put it away */
+        static float spot[2];
+        static unsigned after;
+        if (entering) {
+            float side = arc4random_uniform(2) ? 0.8f : -0.8f, rx = -fz, rz = fx;
+            if (lonk_you_camera == 2) { spot[0] = p[0] - fx * 1.0f + rx * side; spot[1] = p[2] - fz * 1.0f + rz * side; }
+            else { spot[0] = p[0] + fx * 3.5f + rx * side; spot[1] = p[2] + fz * 3.5f + rz * side; }
+            lonk_photo_there = 0; after = 0;
+            if (!lonk_brain && lonk_home == LONK_PHOTO) lonk_home = LONK_STALK;   /* (set as a mood: one photobomb, then he follows you) */
+        }
+        target[0] = spot[0]; target[2] = spot[1]; speed = LONK_SPRINT; stop = 0.2f;
+        face_player = hypotf(spot[0] - a[0], spot[1] - a[2]) < 1;
+        if (!lonk_photo_there && hypotf(spot[0] - a[0], spot[1] - a[2]) < 0.4f) { lonk_photo_there = 1; lonk_say("[survey] lonk: in your shot\n"); }
+        after = lonk_you_camera ? 0 : after + lonk_ticks;
+        if (after > 120 && lonk_phase_left > 1) lonk_phase_left = 1;   /* (ends next frame) */
+        break;
+    }
+    case LONK_DUEL: {
+        /* Orbit within reach. Close for a telegraphed cut, then step out.
+           Keep knockback on the normal terrain and wall movement path. */
+        float ux = off > .01f ? (a[0]-p[0])/off : fx;
+        float uz = off > .01f ? (a[2]-p[2])/off : fz;
+        if (entering) {
+            memset(&duel, 0, sizeof duel);
+            lonk_emote_left = 0;
+        }
+        duel.recovery = fmaxf(0, duel.recovery-lonk_dt);
+        duel.pressure = fmaxf(0, duel.pressure-lonk_dt);
+        /* Let a combo finish. Keep his shield in range between blows
+           instead of circling out of the follow-up. */
+        if (!duel.recovery && !duel.pressure && (duel.committed || (!duel.counter && duel.read_charge < .12f)))
+            duel.clock += lonk_dt;
+        if (duel.clock >= 3.55f) { duel.clock = 0; duel.reverse ^= 1; }
+        float beat = duel.clock;
+        float side = beat < .58f || (beat > .82f && beat < 1.25f) || beat > 3.04f ? 1.f : 0;
+        if (duel.reverse != (beat > .82f)) side = -side;
+        if (off > 3.4f || off < 1.25f || duel.pressure || duel.read_charge > .12f) side = 0;
+        float radius = duel.pressure ? 1.55f : beat < 1.35f ? 2.f : beat < 2.67f ? 1.32f : 2.48f;
+        /* A tangent that constantly turns adds a little outward travel. */
+        if (side) radius -= .05f;
+        if (duel.recovery) {
+            /* Recoil relative to the contact point, never chase a
+               retreating opponent while staggered. */
+            target[0] = duel.recoil[0];
+            target[2] = duel.recoil[1];
+            speed = 4;
+            stop = .06f;
+            break;
+        }
+        target[0] = p[0]+ux*radius-uz*side;
+        target[2] = p[2]+uz*radius+ux*side;
+        /* LockOnMove sustained full strides, measured over 12 frames. */
+        speed = off > 4 ? LONK_RUN : side ? 5.5f : radius > off ? 4.7f : 5.2f;
+        stop = .09f;
+        break;
+    }
+    case LONK_STAY:   /* you whistled twice: he stays where he is, watching you, till you whistle again */
+        target[0] = a[0]; target[2] = a[2];
+        break;
+    case LONK_SPAR: {   /* you're fighting something he's seen: he runs up to it (1.6 m short, from where he is) and swings at it
+                           (no damage yet), till it's out of his sight for 3 s or you haven't swung for 5 s */
+        lonk_you_swung += lonk_ticks;
+        float ex = lonk_enemy[0] - a[0], ez = lonk_enemy[2] - a[2], el = fmaxf(hypotf(ex, ez), 0.01f);
+        target[0] = lonk_enemy[0] - ex / el * 1.6f; target[2] = lonk_enemy[2] - ez / el * 1.6f;
+        speed = LONK_SPRINT; stop = 0.2f; face_player = 0;
+        lonk_sparring = el < 2.4f;
+        if ((!lonk_enemy_left || lonk_you_swung > 300) && lonk_phase_left > 1) { lonk_phase_left = 1; lonk_sparring = 0; lonk_say("[survey] lonk: done fighting\n"); }
+        break;
+    }
+    case LONK_BEHIND:
+        if (entering && ((a[0] - p[0]) * fx + (a[2] - p[2]) * fz < 0 || hypotf(a[0] - p[0], a[2] - p[2]) < 3)) {   /* he was always there */
+            /* (only while he's out of your sight already, behind you or right next to you: in front of you, the pop
+               looked like a teleport, so then he just runs round to you) */
+            float at[2] = {p[0] - fx * 1.5f, p[2] - fz * 1.5f};
+#if defined(TOTK_GAME_V143)
+            if (ground_mode == GROUND_TERRAIN) spot_near(p, fx, fz, at);
+#endif
+            a[0] = at[0]; a[2] = at[1];
+        }
+        speed = stalk_dash ? LONK_SPRINT : LONK_RUN; stop = 1.2f; break;
+    case LONK_WANDER: {
+        /* after a wander and its emote, a couple of seconds' rest and he's off somewhere else (with the brain off, a
+           wander used to be one trip, then standing there for the rest of the hour); a "goto" stays put */
+        static int to_goto;
+        static unsigned rest;
+        if (entering && lonk_goto_set) {   /* right of the player is (-fz, fx) */
+            lonk_wander[0] = p[0] - fz * lonk_goto[0] + fx * lonk_goto[1]; lonk_wander[2] = p[2] + fx * lonk_goto[0] + fz * lonk_goto[1];
+            lonk_goto_set = 0; to_goto = 1;
+            lonk_emoted = 1;   /* the test course must not randomly eat or look up at a waypoint */
+        } else if (entering) { lonk_pick_wander(a, p); to_goto = 0; }
+        static float pace;   /* a stroll, one trip in three a jog (always running there looked like an errand) */
+        if (entering && !to_goto) pace = arc4random_uniform(3) ? LONK_WALK : LONK_RUN;
+        if (entering) rest = 0;
+        int there = hypotf(lonk_wander[0] - a[0], lonk_wander[2] - a[2]) <= 0.35f;
+        if (!to_goto && there && lonk_emoted && !lonk_emote_left && (rest += lonk_ticks) > 120 + arc4random_uniform(120)) {
+            lonk_pick_wander(a, p); lonk_emoted = 0; rest = 0; pace = arc4random_uniform(3) ? LONK_WALK : LONK_RUN;
+        }
+        target[0] = lonk_wander[0]; target[2] = lonk_wander[2]; speed = to_goto ? lonk_goto_speed : pace ? pace : LONK_WALK; stop = 0.3f; face_player = 0; break;
+    }
+    case LONK_GIFT:
+        speed = LONK_RUN; stop = 2;
+        if (!lonk_gifted && hypotf(p[0] - a[0], p[2] - a[2]) < 2.4f && !spawn_left) {
+            float off[3] = {1.2f, frand(-1, 1), 1.0f};
+            spawn_body = 0;
+            /* mostly an apple; sometimes a fish, a monster part or a bomb barrel. Freezing, a spicy pepper; too hot, a
+               hydromelon (the player's cold and hot flags, bits 39 and 40 of [[main+0x395ea40]]+0x658, as the menu reads them;
+               +0x6ec is the temperature where you are, in degrees) */
+            static const char *const gifts[] = {"Item_Fruit_A", "Item_Fruit_A", "Item_Fruit_A", "Item_FishGet_A", "Item_Enemy_01", "BarrelBomb", "BarrelBomb"};
+            const char *gift = gifts[arc4random_uniform(sizeof gifts / sizeof *gifts)];
+#if defined(TOTK_GAME_V143)
+            uintptr_t global = read_ptr(survey_main + 0x395ea40), state = global ? read_ptr(global) : 0;   /* a GOT slot: twice */
+            uint64_t flags = 0;
+            if (state && read_mem(state + 0x658, &flags, sizeof flags) && arc4random_uniform(4)) {
+                if (flags >> 39 & 1) gift = "Item_Fruit_I";
+                else if (flags >> 40 & 1) gift = "Item_Fruit_F";
+            }
+#endif
+            spawn_request("gift", gift, off, frame, player);
+            lonk_enter(LONK_FLEE, 240); lonk_emote_start(GAIT_JUMP);   /* a happy hop, then he runs */
+            lonk_gifted = 1;
+        }
+        break;
+    case LONK_BUDDY: {   /* walks beside you, a step to one side, at your pace, looking where you look */
+        static unsigned look_left;   /* 4 times a second: is there room for him on his side of you? */
+        static int squeezed;         /* no room either side (a corridor): he walks behind you */
+        static float buddy_room = 9;   /* (how much room his side has, the last look) */
+        static unsigned buddy_swap_hold;
+        float side = lonk_buddy_side;
+        if (entering) { side = lonk_buddy_side = arc4random_uniform(2) ? 1 : -1; look_left = 0; squeezed = 0; lonk_buddy_round = 0; }
+        /* you turn round: he stays on the side he's on and turns with you, instead of crossing over to his old side */
+        lonk_buddy_round = tick_down(lonk_buddy_round);
+        float lat = (a[0] - p[0]) * -fz + (a[2] - p[2]) * fx;   /* his offset to your right (side 1) */
+        if (!lonk_buddy_round && !squeezed && fabsf(lat) > 0.8f && (lat > 0) != (side > 0)) {
+            side = lonk_buddy_side = lat > 0 ? 1 : -1;
+            look_left = 0;   /* room there? look now */
+        }
+#if defined(TOTK_GAME_V143)
+        /* he only swapped sides once he'd been stuck a whole second, and sliding along the wall didn't count: he kept
+           trying to get round it (tested). So look from you (half a metre out, not from inside your body) for his spot */
+        look_left = tick_down(look_left);
+        if (!look_left && isfinite(p[1])) {
+            look_left = 15;
+            float sx = -fz * side, sz = fx * side;
+            float from_here[3] = {p[0] + sx * 0.5f, p[1], p[2] + sz * 0.5f}, from_there[3] = {p[0] - sx * 0.5f, p[1], p[2] - sz * 0.5f};
+            float here, there;
+            if (you_swimming(p)) {   /* swimming: only a wall takes his room (no floor under the water there isn't a ledge: he swam behind you every time, the user) */
+                here = ray_blocked(from_here, sx, sz, 1.4f) ? 0.5f : 1.4f;
+                there = ray_blocked(from_there, -sx, -sz, 1.4f) ? 0.5f : 1.4f;
+            } else { here = path_free(from_here, sx, sz, 1.4f); there = path_free(from_there, -sx, -sz, 1.4f); }
+            buddy_room = here;
+            /* (once he's swapped, he stays 2 s: on a narrow steep top neither side had room, and he swapped every quarter
+               second, running round you in circles for 7 s: the recorder, 2026-11-06) */
+            buddy_swap_hold = tick_down(buddy_swap_hold);
+            if (here < 1.0f && there > here + 0.4f && !buddy_swap_hold) {
+                side = lonk_buddy_side = -side; lonk_buddy_round = 150; buddy_swap_hold = 120; buddy_room = there;
+                lonk_say("[survey] lonk: buddy: no room on that side (%.1f m), the other side\n", here);
+            }
+            int was = squeezed;
+            squeezed = here < 1.0f && there < 1.0f;
+            if (squeezed != was) lonk_say("[survey] lonk: buddy: %s\n", squeezed ? "no room either side, behind you" : "room beside you again");
+        }
+#endif
+        /* a step ahead of you only once you're moving: standing, after you turned round he was 0.6 m off his spot and
+           stepped to it, facing the step and then you again, quick snaps (tested) */
+        float lead = 0.3f * fminf(player_speed / 2, 1);
+        if (squeezed) { target[0] = p[0] - fx * 1.6f; target[2] = p[2] - fz * 1.6f; }
+        else { target[0] = p[0] - fz * 1.6f * side + fx * lead; target[2] = p[2] + fx * 1.6f * side + fz * lead; }
+        /* far off (coming to your whistle), he heads straight for you: his spot beside you swings round as you turn, and
+           he swung with it, copying your turns instead of sprinting to you (seen) */
+        float bx = a[0] - p[0], bz = a[2] - p[2], bl = hypotf(bx, bz);
+        if (bl > 6) { target[0] = p[0] + bx / bl * 1.6f; target[2] = p[2] + bz / bl * 1.6f; }
+        /* you standing, him already near you and no room at his spot: he stays where he is (he ran for spots that
+           weren't there, round and round you, seen) */
+        if (player_speed < 0.5f && bl < 2.5f && fabsf(a[1] - p[1]) < 1.0f && buddy_room < 1.0f) { target[0] = a[0]; target[2] = a[2]; }   /* (at your height: from the top 7.5 m over you he stayed up there, seen) */
+        /* you turning on the spot: he stays put and turns with you. He used to set off for his side in the first frames of
+           your turn, and halfway round you he no longer counted as being on your other side, so he walked all the way (tested) */
+        static float last_yaw;
+        static unsigned turn_hold;
+        float yaw = atan2f(fx, fz), turn_rate = fabsf(remainderf(yaw - last_yaw, 6.2832f)) / fmaxf(lonk_dt, 0.001f);
+        last_yaw = yaw;
+        turn_hold = tick_down(turn_hold);
+        if (player_speed < 0.5f && turn_rate > 1.5f && !entering) turn_hold = 12;
+        if (turn_hold && player_speed < 0.5f && bl <= 6) { target[0] = a[0]; target[2] = a[2]; }   /* (you walk off: he comes at once; far off, he keeps coming: he stopped at every turn of yours, seen) */
+        float off = hypotf(target[0] - a[0], target[2] - a[2]);
+        speed = fminf(fmaxf(player_speed * 1.05f + off * 2, 1.0f), LONK_SPRINT + 1); stop = 0.15f;
+        /* (going to his spot he faces the way there, not you: he faced you till his smoothed speed passed 0.8, then swung
+           25-30 deg a frame the other way round to his path, the running "flicks", 3 a minute, measured: lens compare turns) */
+        face_player = 0;
+        if (off < 0.6f) buddy_face = 1;
+        break;
+    }
+    case LONK_FIGHT:   /* runs at the enemy, plants a bomb barrel between them, and legs it (lost sight of it: back to you) */
+        /* (no enemy, or a barrel planted in the last 25 s: with the brain off he planted one every 5 s) */
+        if (!lonk_enemy_left || lonk_fight_cooldown) { lonk_enter(LONK_STALK, 300); target[0] = a[0]; target[2] = a[2]; break; }
+        target[0] = lonk_enemy[0]; target[2] = lonk_enemy[2]; speed = LONK_SPRINT; stop = 3; face_player = 0;
+        if (hypotf(lonk_enemy[0] - a[0], lonk_enemy[2] - a[2]) < 3.4f && !spawn_left) {
+            float bomb[3] = {a[0] + (lonk_enemy[0] - a[0]) * 0.5f, a[1] + 1.0f, a[2] + (lonk_enemy[2] - a[2]) * 0.5f}, off[3] = {0};
+            spawn_body = 0; spawn_where = bomb;
+            spawn_request("fight", "BarrelBomb", off, frame, player);
+            spawn_where = NULL;
+            memcpy(lonk_flee_from, lonk_enemy, sizeof lonk_flee_from); lonk_flee_from_set = 1;
+            lonk_enter(LONK_FLEE, 240); lonk_emote_start(GAIT_SURPRISE);   /* "oh no", then he runs */
+            lonk_fight_cooldown = 1500;
+        }
+        break;
+    case LONK_HIDE: {   /* runs off to hide; found (you within 3 m), he jumps out and runs; not found in 25 s, he comes back */
+        static float spot[2], closest;
+        static int found, tries;
+        static unsigned left, no_gain;   /* (his own 25 s: with the brain off the mood's own count is an hour) */
+        if (entering) { found = 0; tries = 0; left = 1500; }
+        float to_spot = hypotf(spot[0] - a[0], spot[1] - a[2]);
+        /* not getting any closer for 2 s (a wall, an edge on the way): somewhere else, three tries */
+        if (!entering && !found) {
+            if (to_spot < closest - 0.3f || to_spot < 1) { closest = to_spot; no_gain = 0; } else no_gain += lonk_ticks;
+        }
+        if (entering || (!found && no_gain > 120)) {
+            if (++tries > 3 || !lonk_pick_hide(a, p, spot)) { lonk_enter(LONK_WANDER, 400); target[0] = a[0]; target[2] = a[2]; break; }
+            closest = hypotf(spot[0] - a[0], spot[1] - a[2]); no_gain = 0;
+            lonk_say("[survey] lonk: hides (%.1f m away)%s\n", closest, tries > 1 ? ", somewhere else" : "");
+        }
+        left = tick_down(left);
+        target[0] = spot[0]; target[2] = spot[1]; speed = LONK_RUN; stop = 0.3f; face_player = hypotf(spot[0] - a[0], spot[1] - a[2]) < 0.5f;
+        /* found: you're within 3 m once he's in his spot (counted from the start, he was "found" on the spot every time:
+           he picks hiding from right beside you) */
+        if (!found && hypotf(spot[0] - a[0], spot[1] - a[2]) < 1 && hypotf(p[0] - a[0], p[2] - a[2]) < 3) {
+            found = 1;
+            lonk_say("[survey] lonk: found!\n");
+            lonk_enter(LONK_FLEE, 200); lonk_emote_start(GAIT_SURPRISE);
+        } else if (!found && (lonk_phase_left <= 1 || !left)) { lonk_say("[survey] lonk: you didn't find him\n"); lonk_enter(LONK_STALK, 300); }
+        break;
+    }
+    case LONK_PARTY:   /* (his dance is gone, it looked broken: a hop where he stands, facing you; a gift's ends in a run) */
+        if (entering) lonk_emote_start(GAIT_JUMP);
+        target[0] = a[0]; target[2] = a[2];
+        if (lonk_gifted && lonk_phase_left <= 1) lonk_enter(LONK_FLEE, 240);
+        break;
+    case LONK_MAD: {   /* you hit him: after his startle he walks 2.5 m off (less if there's no room: a wall, a ledge), turns
+                          round and gets his own back: drops something nasty at your feet, has a snack, or something silly; then back
+                          to his mood. (Squaring up to you, a dash and hops then a stare-down, was cut: goofy, then too much) */
+        static float spot[2];
+        static int step, how;
+        static unsigned left;
+        if (entering) {
+            float way[2] = {0, 0}, free = 0;
+#if defined(TOTK_GAME_V143)
+            static const float near[] = {0, 0.52f, -0.52f, 1.05f, -1.05f};
+            if (ground_mode == GROUND_TERRAIN && isfinite(a[1])) free = fminf(best_way(a, atan2f(a[2] - p[2], a[0] - p[0]), near, 5, 2.5f, way), 2.5f);
+#endif
+            if (free < 0.8f) free = 0;   /* boxed in: he stays where he is */
+            spot[0] = a[0] + way[0] * free; spot[1] = a[2] + way[1] * free;
+            how = lonk_mad_force >= 0 ? lonk_mad_force : (int)arc4random_uniform(MAD_KINDS);
+            lonk_mad_force = -1; step = 0; left = 240;
+            lonk_say("[survey] lonk: mad, steps back %.1f m, then %s\n", free, mad_names[how]);
+        }
+        target[0] = a[0]; target[2] = a[2];
+        if (step == 0) {   /* stepping back (his back to you), a 4 s limit (the startle doesn't count) */
+            target[0] = spot[0]; target[2] = spot[1]; speed = 2.8f; stop = 0.1f; face_player = 0;   /* a brisk walk (tested: a little faster than 2) */
+            if (!lonk_emote_left) left = tick_down(left);
+            if (hypotf(spot[0] - a[0], spot[1] - a[2]) < 0.3f || !left) { step = 1; left = 30; }
+        } else if (step == 1) {   /* turns round to you, a beat */
+            if (!(left = tick_down(left)) && !spawn_left) {
+                step = 2; left = 90;
+                if (how == MAD_GIFT) {   /* monster bits, or (one time in five) a bomb barrel (cooked food isn't an actor of its
+                                            own: Item_Cook_O_01/02, dubious and rock-hard food, never spawned) */
+                    static const char *const bad[] = {"Item_Enemy_01", "Item_Enemy_02", "Item_Enemy_02", "Item_Enemy_04", "BarrelBomb"};
+                    float lx = a[0] - p[0], lz = a[2] - p[2], ll = fmaxf(hypotf(lx, lz), 0.01f);
+                    float at[3] = {p[0] + lx / ll * 0.9f, p[1] + 0.8f, p[2] + lz / ll * 0.9f}, off[3] = {0};
+                    spawn_body = 0; spawn_where = at;
+                    spawn_request("mad", bad[arc4random_uniform(sizeof bad / sizeof *bad)], off, frame, player);
+                    spawn_where = NULL;
+                } else {
+                    /* a snack; or ew, or a victory dance (looking up, "wasn't me", was cut: a 0.8 s glance up, it read
+                       as nothing at all: he backed off, looked at you and came back) */
+                    lonk_emote_start(how == MAD_EAT ? GAIT_EAT : arc4random_uniform(2) ? GAIT_YUCK : GAIT_JUMP);
+                    left = 1;
+                }
+            }
+        } else if (step == 2) {   /* his reaction plays; done, back to his mood */
+            int done = !(left = tick_down(left)) && !lonk_emote_left;
+            if (done) { step = 3; lonk_phase_left = 1; lonk_say("[survey] lonk: not mad any more\n"); }
+        }
+        break;
+    }
+    case LONK_FLEE: {   /* away from you, one way (it turns when he gets stuck, below) */
+        /* 25 m off, he stops and watches you; come within 12 m, he's off again. As a set mood he ran on till he was lost,
+           popped back behind you, and ran again (seen) */
+        static int watching;
+        float off = hypotf(a[0] - p[0], a[2] - p[2]);
+        if (entering) { lonk_pick_flee(a, lonk_flee_from_set ? lonk_flee_from : p, 0); lonk_flee_from_set = 0; watching = 0; }
+        else if (watching && off < 12) { watching = 0; lonk_pick_flee(a, p, 0); }
+        else if (!watching && off > 25) watching = 1;
+        if (watching) { target[0] = a[0]; target[2] = a[2]; stop = 0.3f; break; }
+        target[0] = a[0] + lonk_flee[0] * 5; target[2] = a[2] + lonk_flee[1] * 5; speed = LONK_SPRINT; stop = 0; face_player = 0; break;
+    }
+    default: break;
+    }
+    /* emotes: arrived somewhere on a wander, he looks around; creeping up behind you and you turn round, he startles */
+    /* behind you, out of your sight (behind your back) for 3 s: you can catch him again. Once a mood, he startled once
+       at the start of a long behind and never again (tested) */
+    static unsigned unseen;
+    unseen = lonk_kind == LONK_BEHIND && (a[0] - p[0]) * fx + (a[2] - p[2]) * fz < 0 ? unseen + lonk_ticks : 0;
+    if (unseen > 180 && lonk_emoted && !lonk_emote_left) lonk_emoted = 0;
+    /* arrived somewhere on a wander: looks around, looks up, or has a snack (which is sometimes gross) */
+    if (!lonk_emoted && !lonk_emote_left) {
+        float lx = a[0] - p[0], lz = a[2] - p[2], ll = hypotf(lx, lz);
+        if (lonk_kind == LONK_WANDER && lonk_v < 0.3f && contact.drop <= 0 && hypotf(target[0] - a[0], target[2] - a[2]) <= stop + 0.05f) {
+            static const int pick[] = {GAIT_LOOK, GAIT_LOOK, GAIT_LOOK, GAIT_LOOKUP, GAIT_LOOKUP, GAIT_EAT, GAIT_EAT, GAIT_MEAL};
+            lonk_emote_start(pick[arc4random_uniform(sizeof pick / sizeof *pick)]);
+        } else if (lonk_kind == LONK_BEHIND && !entering && ll > 0.5f && ll < 4 && (fx * lx + fz * lz) / ll > 0.8f) lonk_emote_start(GAIT_SURPRISE);
+        if (lonk_emote_left) lonk_emoted = 1;
+    }
+    /* standing about with you for a while (buddy, both still), now and then he looks up or around, or has a snack */
+    static unsigned idle_frames;
+    if (lonk_kind == LONK_BUDDY && player_speed < 0.3f && hypotf(target[0] - a[0], target[2] - a[2]) < 0.3f) idle_frames += lonk_ticks;
+    else idle_frames = 0;
+    if (idle_frames > 420 && !lonk_emote_left && arc4random_uniform(800) < lonk_ticks) {
+        static const int pick[] = {GAIT_LOOKUP, GAIT_LOOKUP, GAIT_LOOK, GAIT_LOOK, GAIT_EAT, GAIT_MEAL};
+        lonk_emote_start(pick[arc4random_uniform(sizeof pick / sizeof *pick)]);
+        idle_frames = 240;
+    }
+#if defined(TOTK_GAME_V143)
+    /* he watches what you do (your body slot's command, when it changes): you jump (or flip, or roll), he jumps a beat
+       later; you get hit (frozen, eaten), he startles; you swing at him, he's mad (LONK_MAD); you whistle, he comes; you open a chest,
+       get something or cook something great, he celebrates; you cook something bad, yuck; you climb or glide, he looks up
+       at you; you start Ultrahand, look around or talk to someone, he looks around too */
+    static char your_cmds[4][48];   /* body slots 0 to 3 (lower, upper, ...); 4 on is the face, skin, arm */
+    char all[256], *cur = all;
+    anim_cmds(player, all, sizeof all);
+    int follows_low = lonk_kind == LONK_BUDDY || lonk_kind == LONK_STALK || lonk_kind == LONK_BEHIND;
+    int roll = !strncmp(all, "FrontRoll", 9) || test_step;
+    int crouch = !strncmp(all, "Crouch", 6) || roll || test_sneak;
+    test_step = tick_down(test_step);
+    test_sneak = tick_down(test_sneak);
+    int grounded_low = !lonk_air && !lonk_swim && !lonk_climb && !lonk_falling && !lonk_jump && isfinite(a[1]);
+    int passage = follows_low && grounded_low && ground_mode == GROUND_TERRAIN && sneak_path(p, a, crouch, target);
+    lonk_sneak = grounded_low && ((follows_low && crouch) || passage || test_sneak || test_step);
+    /* FrontRoll is a low step. The feet lift inside the clip, while the
+       player's ground point travels about 3.7 m without a ballistic jump. */
+    if (roll && lonk_sneak && low_roof(a, 1.40f)) roll = 0;
+    step_age = roll && lonk_sneak ? step_age + lonk_dt : 0;
+    if (lonk_sneak) {
+        if (lonk_emote != GAIT_JUMP) lonk_emote_left = 0;
+        idle_frames = 0;
+        if (passage) {
+            float gap = hypotf(target[0]-p[0], target[2]-p[2]);
+            stop = fmaxf(0.08f, 1.45f-gap);
+            face_player = 0;
+            buddy_face = hypotf(a[0]-p[0], a[2]-p[2]) < 1.65f;
+            speed = 3.6f;
+        }
+    }
+    /* A dodge keeps its take-off direction, even if you release targeting
+       mid-jump. SideStep includes forward jumps: wait for travel to tell. */
+    static int dodge, last_step, was_side;
+    static float dodge_age, lock_left, recover, launch[2];
+    int side_step = !strncmp(all, "SideStep|", 9) || !strcmp(all, "SideStep");
+    int flip = !strncmp(all, "BackFlip|", 9) || !strcmp(all, "BackFlip");
+    int step = flip ? 2 : side_step;
+    int dueling = lonk_kind == LONK_DUEL;
+    if (dueling) step = 0;
+    int follows_lock = dueling || (follows_low && hypotf(p[0]-a[0],p[2]-a[2]) < 6) || test_lock;
+    if (!lonk_air || lonk_dive || lonk_swim || lonk_climb) dodge = 0;
+    if (dodge) dodge_age += lonk_dt;
+    recover = fmaxf(0, recover-lonk_dt);
+    /* Test only his own sword, then leave a second in guard. */
+    const char *attack = all;
+    if (dueling) {
+        attack = "";
+        int charging = !strncmp(all,"ChargeWait",10) || !strncmp(all,"ChargeMove",10);
+        duel.read_charge = charging && off < 3.5f ? duel.read_charge+lonk_dt : 0;
+        /* Read a held wind-up, then parry the release. Quick combo
+           links never arm the counter. Commit once to each return. */
+        duel.counter = duel.read_charge >= .55f ? .32f : fmaxf(0,duel.counter-lonk_dt);
+        if (duel.recovery || duel.pressure || duel.clock < 1.77f || duel.clock >= 2.65f)
+            duel.committed = 0;
+        else if (duel.clock < 2.09f && off < 2.2f && !duel.counter && !duel.read_charge)
+            duel.committed = 1;
+        if (duel.committed) attack = duel.clock < 2.09f ? "ChargeWait" : "CutS1";
+    }
+    if (test_combo) {
+        unsigned elapsed = 240 - test_combo;
+        attack = elapsed < 36 ? "" : elapsed < 43 ? "ChargeWait" : elapsed < 57 ? "CutS1" :
+                 elapsed < 63 ? "ChargeWait" : elapsed < 79 ? "CutS2" :
+                 elapsed < 85 ? "ChargeWait" : elapsed < 101 ? "CutS3" :
+                 elapsed < 108 ? "ChargeWait" : elapsed < 169 ? "CutSF" : "";
+        if (test_jump_cut) {
+            if (elapsed >= 36 && elapsed < 48 && grounded_low && !lonk_emote_left && !lonk_jump)
+                lonk_test_land = .64f;
+            attack = elapsed < 48 ? "" : elapsed < (!strcmp(lonk_arm_kind, "Lsword") ? 73 : 66) ? "CutJumpSt" :
+                     elapsed < 84 ? "CutJumpEd" : elapsed < 120 ? "CutJumpLand" : "";
+        }
+        if (test_charge)
+            attack = elapsed < 36 ? "" : elapsed < 95 ? "ChargeWait" :
+                     elapsed < 144 ? "ChargeMove" : elapsed < 207 ? "ChargeAttack" : "";
+        if (!test_jump_cut && !strcmp(lonk_arm_kind, "Lsword")) {
+            if (test_charge) attack = elapsed < 12 ? "" : elapsed < 158 ? "ChargeLSwordSpin" : elapsed < 230 ? "ChargeAttack" : "";
+            else attack = elapsed < 24 ? "" : elapsed < 42 ? "ChargeLSwordSpin" : elapsed < 90 ? "CutS1" :
+                          elapsed < 165 ? "CutSF" : elapsed < 220 ? "CutDash" : "";
+        }
+        test_combo = tick_down(test_combo);
+    }
+    /* Sprint sheathes the sword. CutDash begins one frame before the
+       drawn flag changes, with the weapon already high on the right. */
+    int dash_start = !strncmp(attack, "CutDash", 7) && (!attack[7] || attack[7] == '|');
+    int mirror = follows_lock && lonk_twin && (lonk_armed || dash_start) &&
+                 !lonk_sneak && !lonk_swim && !lonk_climb && !lonk_you_moved;
+    int cut = sword_cut(mirror && !strcmp(lonk_arm_kind, "Sword") ? attack : "");
+    int heavy = heavy_cut(mirror && !strcmp(lonk_arm_kind, "Lsword") ? attack : "", lonk_dt);
+    /* CutJumpSt plays through frame 16 at 30 Hz. CutJumpEd resumes
+       the same swing at 17, using the falling loop only on long drops. */
+    static float raised, descending, landed;
+    if (heavy == GAIT_HEAVY_JUMP) raised += lonk_dt;
+    heavy_jump_rate = 1.f;
+    if (heavy == GAIT_HEAVY_DROP) {
+        if (!descending && raised > 0)
+            heavy_jump_rate += fmaxf(0, 17.f / 30 - raised) / lonk_dt;
+        descending += lonk_dt;
+        if (descending < .7f && raised > 0) heavy = GAIT_HEAVY_JUMP;
+    } else {
+        descending = 0;
+        if (heavy != GAIT_HEAVY_JUMP) raised = 0;
+        if (raised > 16.f / 30) heavy_jump_rate = 0;
+    }
+    landed = heavy == GAIT_HEAVY_LAND ? landed + lonk_dt : 0;
+    if (landed > 1.f) heavy = 0;
+    if (heavy) cut = heavy;
+    int airborne_cut = cut == GAIT_JUMP_CUT || cut == GAIT_HEAVY_JUMP || cut == GAIT_HEAVY_DROP;
+    /* Taps use the same preparation. Switch to the looping hold
+       once the blade reaches the back of the wind-up. */
+    lonk_winding = cut >= GAIT_WINDUP && cut <= GAIT_WINDUP_3 ? lonk_winding + lonk_dt : 0;
+    if (lonk_winding >= .65f) cut = cut == GAIT_WINDUP_L ? GAIT_CHARGE_L : GAIT_CHARGE;
+    if (cut) {
+        idle_frames = 0;
+        if (lonk_emote == GAIT_EQUIP || lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP ||
+            (airborne_cut && lonk_emote == GAIT_JUMP)) lonk_emote_left = 0;
+    }
+    int bow = follows_lock && lonk_twin && lonk_bow && !lonk_sneak && !lonk_swim && !lonk_climb &&
+              !lonk_dive && !lonk_you_moved && !cut && !dodge;
+    int air_bow = bow && lonk_air && !strncmp(all, "Jump|", 5);
+    int shot = bow ? bow_pose(all, air_bow) : 0;
+    /* Between aerial shots the upper slot briefly clears. Keep following
+       the player's slowed travel until the bow goes away or we land. */
+    static int floating;
+    floating = air_bow && (shot || floating);
+    bow_time = floating;
+    if (bow) {
+        idle_frames = 0;
+        if (lonk_emote == GAIT_EQUIP || lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP ||
+            (air_bow && shot && lonk_emote == GAIT_JUMP)) lonk_emote_left = 0;
+    }
+    int targeting = dueling || !strncmp(all, "LockOn", 6) || step || !strncmp(all,"SideStepLand",12) ||
+                    !strncmp(all,"BackFlipLand",12) || test_lock;
+    lock_left = !follows_lock || lonk_sneak || lonk_swim || lonk_climb || lonk_you_moved ? 0 :
+                targeting ? .14f : fmaxf(0,lock_left-lonk_dt);
+    /* Keep the stride over short drops, just as ordinary walking does.
+       A dodge still needs solid footing at take-off. */
+    int locking = lock_left > 0 && (dodge || (!lonk_air && !lonk_jump && lonk_falling <= 12 && isfinite(a[1])));
+    if (locking) {
+        idle_frames = 0;
+        if (lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP || lonk_emote == GAIT_EAT) lonk_emote_left = 0;
+    }
+    if (locking && grounded_low && !lonk_emote_left && (test_dodge || (step && step != last_step))) {
+        int dir = test_dodge == 3 ? 0 : test_dodge ? test_dodge : flip ? 2 : fabsf(across) > fabsf(along) ? (across > 0 ? 1 : -1) : 0;
+        if (test_dodge || flip || (was_side && moved_p > .005f)) {
+            last_step = step;
+            recover = 0;
+            float ux = dir == 2 ? -fx : dir ? -fz*dir : fx;
+            float uz = dir == 2 ? -fz : dir ? fx*dir : fz;
+            if (!low_roof(a, 2.85f) && !ray_blocked(a, ux, uz, .65f)) {
+                dodge = dir == 2 ? GAIT_FLIP : dir < 0 ? GAIT_HOP_L : dir > 0 ? GAIT_HOP_R : GAIT_HOP_F;
+                float pace = dir == 2 ? 4.6f : 5.55f;
+                launch[0] = ux*pace; launch[1] = uz*pace;
+                dodge_age = 0;
+                lonk_jump = dir == 2 ? 8.8f : dir ? 7.55f : 8.2f;
+            }
+        }
+    } else if (!step || !grounded_low || !locking) last_step = step;
+    was_side = side_step;
+    test_dodge = 0;
+    test_lock = tick_down(test_lock);
+    lonk_fake_glide = tick_down(lonk_fake_glide);
+    if (lonk_test_land > 0) {
+        float height = lonk_test_land, hit[3];
+        lonk_test_land = 0;
+        float start[3] = {a[0], a[1]+0.2f, a[2]}, end[3] = {a[0], a[1]+height+2.0f, a[2]};
+        if (!lonk_air && !lonk_swim && !lonk_climb && !lonk_falling && !lonk_jump && lonk_v < 0.1f &&
+            isfinite(a[1]) && ground_mode == GROUND_TERRAIN && !ray_cast(start,end,hit,NULL)) {
+            lonk_emote_start(GAIT_JUMP);
+            lonk_jump = sqrtf(2*LONK_GRAVITY*height);
+            lonk_say("[survey] lonk: test landing from %.1f m\n", height);
+        } else lonk_say("[survey] lonk: test landing skipped (moving or no headroom)\n");
+    }
+    lonk_you_glide = strstr(all, "Glide") != NULL || lonk_fake_glide;
+    lonk_fake_climb = tick_down(lonk_fake_climb);
+    lonk_you_climb = strstr(all, "Climb") != NULL || lonk_fake_climb;
+    lonk_fake_climbjump = tick_down(lonk_fake_climbjump);
+    lonk_you_climbjump = strstr(all, "ClimbJump") != NULL || lonk_fake_climbjump;
+    {   /* your camera comes out (the pad up, or a selfie): he photobombs it */
+        int camera = strstr(all, "SelfCamera") ? 2 : strstr(all, "LookPad") ? 1 : 0;
+        if (!dueling && camera && !lonk_you_camera && hypotf(p[0] - a[0], p[2] - a[2]) < 30 && lonk_kind != LONK_FIGHT && lonk_kind != LONK_MAD &&
+            lonk_kind != LONK_STAY && lonk_kind != LONK_SPAR &&   /* (staying means staying) */
+            !lonk_air && !lonk_swim && !lonk_climb) {
+            lonk_say("[survey] lonk: your camera! photobombs it\n");
+            lonk_you_camera = camera;
+            lonk_enter(LONK_PHOTO, 1200);
+        }
+        lonk_you_camera = camera;
+    }
+    for (int slot = 0; slot < 4 && cur; slot++) {
+        char *bar = strchr(cur, '|'), cmd[48];
+        snprintf(cmd, sizeof cmd, "%.*s", bar ? (int)(bar - cur) : (int)strlen(cur), cur);
+        cur = bar ? bar + 1 : NULL;
+        if (!strcmp(cmd, your_cmds[slot])) continue;
+        snprintf(your_cmds[slot], sizeof your_cmds[0], "%s", cmd);
+        if (!cmd[0] || (dueling && strcmp(cmd, "HorseCall") && strcmp(cmd, "CallComeon"))) continue;
+        int react = -1, near = hypotf(p[0] - a[0], p[2] - a[2]) < 20 && lonk_kind != LONK_PARTY && lonk_kind != LONK_FIGHT;
+        float lx = a[0] - p[0], lz = a[2] - p[2], ll = hypotf(lx, lz);
+        int facing_him = ll > 0.1f && (fx * lx + fz * lz) / ll > 0.5f;
+        if (!strcmp(cmd, "Jump") || (!follows_lock && (!strcmp(cmd, "BackFlip") || !strcmp(cmd, "SideStep")))) react = GAIT_JUMP;
+        else if (!strncmp(cmd, "Damage", 6) || !strcmp(cmd, "Freeze") || !strcmp(cmd, "Eaten")) react = GAIT_SURPRISE;
+        else if ((!strncmp(cmd, "CutS", 4) || !strcmp(cmd, "CutDash") || !strncmp(cmd, "ChargeAttack", 12) || !strcmp(cmd, "ChargeLSwordSpin")) &&
+                 ll < 3 && facing_him && lonk_kind != LONK_MAD) {   /* swinging at him: he's mad (running off for good got lost on
+                                                                    cliffs and in water; now he only steps back) */
+            lonk_say("[survey] lonk: you swung at him (%s)\n", cmd);
+            lonk_enter(LONK_MAD, 600); lonk_emote_start(GAIT_SURPRISE);
+        } else if ((!strncmp(cmd, "CutS", 4) || !strcmp(cmd, "CutDash") || !strncmp(cmd, "ChargeAttack", 12) || !strcmp(cmd, "ChargeLSwordSpin")) &&
+                   lonk_enemy_left && lonk_kind != LONK_MAD) {   /* you're fighting something he's seen: he joins in */
+            lonk_you_swung = 0;
+            if (lonk_kind != LONK_SPAR) { lonk_say("[survey] lonk: fights beside you\n"); lonk_enter(LONK_SPAR, 1800); }
+        } else if (!strcmp(cmd, "HorseCall") || !strcmp(cmd, "CallComeon")) {   /* you whistled: he comes; whistle again right after: he stays */
+            static uint64_t last_whistle;
+            if (frame - last_whistle < 10) { last_whistle = frame; continue; }   /* (one whistle, seen in two of your slots) */
+            if (lonk_kind == LONK_BUDDY && frame - last_whistle < 300) {   /* (a whistle lasts nearly 3 s: again within 5 s) */
+                lonk_say("[survey] lonk: you whistled twice, he stays\n");
+                lonk_enter(LONK_STAY, 216000000);
+            } else if (lonk_kind != LONK_BUDDY) {
+                lonk_say("[survey] lonk: you whistled, he comes\n");
+                lonk_enter(LONK_BUDDY, 900);
+            }
+            last_whistle = frame;
+        } else if (!strcmp(cmd, "UltraHandStart") || !strncmp(cmd, "LookAround", 10) || !strcmp(cmd, "Talk") || !strcmp(cmd, "TalkHello")) react = GAIT_LOOK;
+        else if (!strncmp(cmd, "OpenTreasureBox", 15) || !strcmp(cmd, "Get") || !strcmp(cmd, "GetCookingVeryGood") || !strcmp(cmd, "GetCookingGood")) react = GAIT_JUMP;
+        else if (!strcmp(cmd, "GetCookingBad")) react = GAIT_YUCK;
+        else if (!strncmp(cmd, "Climb", 5) || !strcmp(cmd, "Glide") || !strcmp(cmd, "ParasailGlide")) react = GAIT_LOOKUP;
+        int jumping = lonk_emote_left && lonk_emote == GAIT_JUMP;
+        if (react == GAIT_JUMP && (jumping || lonk_jump > 0)) react = -1;   /* one jump per jump of yours: the slots report it more than once */
+        if (lonk_sneak && (react != GAIT_JUMP || low_roof(a, 2.7f))) react = -1;
+        if (lonk_air) react = -1;   /* in the air he's busy */
+        if (react >= 0 && near && (!lonk_emote_left || react == GAIT_SURPRISE)) {
+            lonk_say("[survey] lonk: you %s\n", cmd);
+            if (lonk_emote_start(react)) {
+                if (react == GAIT_JUMP) lonk_jump = LONK_JUMP;
+                if (react == GAIT_PARTY) lonk_emote_left = 150;
+            }
+        }
+    }
+#endif
+    /* you keep shoving him (in his 1.1 m, moving): he sulks */
+    static unsigned shoved;
+    if (hypotf(p[0] - a[0], p[2] - a[2]) < 1.2f && player_speed > 1) shoved += lonk_ticks;
+    else shoved = tick_down(shoved);
+    if (lonk_kind != LONK_DUEL && shoved > 90 && !lonk_emote_left) { lonk_emote_start(GAIT_SULK); shoved = 0; }
+    /* the way he faces (eased; set further down) */
+    static float face[2] = {0, 1};
+#if defined(TOTK_GAME_V143)
+    if (!dueling || entering) test_impact = 0;
+    if (dueling && grounded_low) {
+        float center[3], *shield = NULL;
+        int guarding = (lonk_gait >= GAIT_LOCK && lonk_gait <= GAIT_RIGHT) ||
+                       (lonk_gait >= GAIT_BLOCK && lonk_gait <= GAIT_PARRY);
+        if (guarding && lonk_shield && (p[0]-a[0])*face[0]+(p[2]-a[2])*face[1] > .3f*off) {
+            for (unsigned i = 0; i < stalker_count; i++) {
+                if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
+                uintptr_t eu = pouch_eu(stalkers[i].actor), gear = eu ? eu_link_actor(eu,4) : 0;
+                if (gear && read_mem(gear+ACTOR_POS,center,sizeof center) && valid_xyz(center) &&
+                    (center[0]-a[0])*face[0]+(center[2]-a[2])*face[1] > .1f) shield = center;
+            }
+        }
+        /* His return stroke only scores a touch. A timed guard can
+           interrupt him. Never call Player damage or durability code. */
+        /* The course supplies only a virtual defender, never Player input. */
+        int mock = test_impact && test_impact < 76 && lonk_gait == GAIT_CUT1;
+        const char *defense = mock ? "GuardJust" : all;
+        int guarding_now = !strncmp(defense,"GuardJust",9) || strstr(defense,"|GuardJust");
+        duel.guard_age = guarding_now ? duel.guard_age+lonk_dt : 0;
+        if (lonk_gait != GAIT_CUT1) duel.tagged = 0;
+        if (lonk_gait == GAIT_CUT1 && !duel.tagged) {
+            uintptr_t eu = pouch_eu(player), gear = eu ? eu_link_actor(eu,4) : 0;
+            float guard[3], *cover = NULL;
+            int just = guarding_now && duel.guard_age <= .24f;
+            if ((just || !strncmp(all,"LockOn",6)) && gear && read_mem(gear+ACTOR_POS,guard,sizeof guard) &&
+                valid_xyz(guard) && (guard[0]-p[0])*fx+(guard[2]-p[2])*fz > .1f) cover = guard;
+            if (mock) {
+                guard[0] = p[0]-.45f*face[0]; guard[1] = p[1]+1; guard[2] = p[2]-.45f*face[1];
+                cover = guard;
+            }
+            for (unsigned i = 0; i < stalker_count; i++) {
+                if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
+                int touch = duel_blade(stalkers[i].actor,p,cover,1.05f,frame,1);
+                if (!touch) break;
+                duel.tagged = 1;
+                if (touch == 1 && just) {
+                    duel.reaction = GAIT_BREAK;
+                    duel.duration = duel.recovery = .85f;
+                    duel.recoil[0] = a[0]-.85f*face[0];
+                    duel.recoil[1] = a[2]-.85f*face[1];
+                    duel.clock = 1.5f;
+                    cut = 0;
+                }
+                lonk_say("[survey] duel: %sreturn %s frame=%llu\n", mock ? "test-" : "", touch == 2 ? "touch" :
+                         just ? "parried" : "blocked", (unsigned long long)frame);
+                break;
+            }
+        }
+        int arrow, hit = duel_incoming(player,frame,all,a,shield,&arrow,entering);
+        /* Course on Lonk alone. No spawned weapon or projectile. */
+        int simulated = 0;
+        if (test_impact) {
+            unsigned before = test_impact;
+            test_impact = tick_down(before);
+            const unsigned marks[] = {300, 270, 240, 126, 78};
+            for (int i = 0; !hit && i < 5; i++) {
+                if (before <= marks[i] || test_impact > marks[i]) continue;
+                float y = i == 3 ? a[1]+.10f : shield ? shield[1] : a[1]+1.03f;
+                float from[] = {a[0]+face[0]*2,y,a[2]+face[1]*2};
+                float to[] = {a[0],y,a[2]};
+                if (i == 4) duel.counter = .2f;
+                arrow = i == 1;
+                hit = duel_contact(from,to,a,shield,arrow ? .03f : .09f);
+                simulated = 1;
+            }
+        }
+        if (hit && (!duel.recovery || (duel.reaction != GAIT_PARRY && duel.recovery <= duel.duration-.10f))) {
+            if (!duel.pressure) duel.hits = 0;
+            int parry = hit == 1 && lonk_armed && !arrow && duel.counter > 0 && !duel.hits;
+            int broken = hit == 1 && !parry && ++duel.hits >= 3;
+            duel.pressure = hit == 1 && !broken && !parry ? 1.35f : 0;
+            duel.reaction = hit == 2 ? GAIT_HURT : broken ? GAIT_BREAK : parry ? GAIT_PARRY :
+                            lonk_armed ? GAIT_BLOCK : GAIT_SHIELD_HIT;
+            duel.duration = duel.recovery = broken ? .85f : hit == 2 ? .48f : parry ? .4f : .27f;
+            float push = (parry ? 0 : hit == 2 || broken ? .85f : .34f)/fmaxf(off,.1f);
+            duel.recoil[0] = a[0]+push*(a[0]-p[0]);
+            duel.recoil[1] = a[2]+push*(a[2]-p[2]);
+            duel.clock = parry ? 1.74f : 1.35f;
+            duel.counter = 0;
+            duel.committed = 0;
+            cut = 0;
+            lonk_say("[survey] duel: %s %s frame=%llu\n", simulated ? (arrow ? "test-arrow" : "test-blade") : arrow ? "arrow" : "blade", gait_names[duel.reaction], (unsigned long long)frame);
+        }
+    }
+#endif
+    if (lonk_emote_left) {
+        /* an emote's time counts once it plays (waiting for his loop to come round ate up to 40 of its frames), or after
+           a second of waiting anyway; a jump's always counts (it's only there in case he never lands) */
+        int playing = lonk_gait == lonk_emote || lonk_emote == GAIT_JUMP || lonk_emote_late >= 60;
+        if (!playing) lonk_emote_late += lonk_ticks;
+        /* its clip is done when the game has faded him back to PauseMenuWait (not the take-off: that one ends when he
+           lands); before, he held the clip's last pose until the timer ran out (look around: a second of clip, three of
+           standing there) */
+        static unsigned back_frames, end_frames;
+        back_frames = lonk_gait == lonk_emote && lonk_emote != GAIT_JUMP && lonk_emote != GAIT_PARTY && !lonk_body_emote ? back_frames + 1 : 0;
+        if (back_frames >= 2 && lonk_emote_left > 1) lonk_emote_left = 1;
+        /* or when its clip sits at its last frame: since the mod's bone blender is over UseItem too, its other side (a
+           standing loop) never ends, so the game never fades him back by itself, and he held the last pose (a startle:
+           0.7 s of clip, 5.5 s of standing there; tested: "he does that for too long") */
+        float emote_loop = 0;
+        if (lonk_body_emote && lonk_body) read_mem(lonk_body + 0x1e0, &emote_loop, sizeof emote_loop);
+        end_frames = lonk_gait == lonk_emote && lonk_emote != GAIT_JUMP && lonk_emote != GAIT_PARTY && lonk_body_emote && emote_loop >= 0.999f ? end_frames + 1 : 0;
+        if (end_frames >= 2 && lonk_emote_left > 1) lonk_emote_left = 1;
+        if (playing && lonk_ticks && !(lonk_emote_left = tick_down(lonk_emote_left))) {
+            lonk_jump = 0;   /* a jump that never took off doesn't go off later */
+            if (lonk_jump_aimed) {   /* a ledge jump: made it, or one more failed try (two, and he pops over to you) */
+                lonk_jump_aimed = 0;
+                if (p[1] - a[1] > 0.6f && ++lonk_jump_tries >= 2) {
+                    float at[2];
+                    lonk_say("[survey] lonk: couldn't jump up, comes to you\n");
+                    spot_near(p, fx, fz, at); a[0] = at[0]; a[2] = at[1]; a[1] = p[1]; lonk_jump_tries = 0;
+                } else if (p[1] - a[1] <= 0.6f) lonk_jump_tries = 0;
+            }
+            if (lonk_emote == GAIT_EAT && arc4random_uniform(3) == 0) lonk_emote_start(GAIT_YUCK);   /* ew */
+        }
+        if (lonk_emote != GAIT_JUMP) { target[0] = a[0]; target[2] = a[2]; }   /* he jumps on the go */
+        else if (lonk_jump_aimed) { target[0] = lonk_jump_to[0]; target[2] = lonk_jump_to[1]; stop = 0; }   /* up a ledge: straight over */
+    }
+    /* told to stay where he is (an emote, a party, a mood that gave up) while still moving: he brakes to a stop a little
+       way on, the way he was going, instead of in one frame */
+    static float brake_to[2];   /* (picked once: picked every frame, it ran ahead of him and he never stopped) */
+    static int brake_set;
+    if (hypotf(target[0] - a[0], target[2] - a[2]) < 0.01f && (lonk_v > 0.3f || brake_set) && !lonk_air) {
+        if (!brake_set) {
+            float brake = lonk_v * lonk_v / (2 * LONK_BRAKE);
+            brake_to[0] = a[0] + face[0] * brake; brake_to[1] = a[2] + face[1] * brake; brake_set = 1;
+        }
+        target[0] = brake_to[0]; target[2] = brake_to[1]; stop = 0;
+    } else brake_set = 0;
+    /* on a wall only his climb moves him (below). Walking to his spot beside you went on too: from a standing start each
+       frame (the climb stops him), 60 m/s/s got him to 1 m/s at once, 1/60 m a frame, as fast as he slid along the wall
+       the other way: his climb left played on the spot, swinging 0.3 m back and forth (the recorder, 2026-11-06) */
+#if defined(TOTK_GAME_V143)
+    if (recover > 0 && grounded_low && moved_p < .025f) {
+        target[0] = a[0]; target[2] = a[2]; lonk_v = 0; brake_set = 0;
+    }
+#endif
+    if (lonk_climb) { target[0] = a[0]; target[2] = a[2]; brake_set = 0; }
+    float before[2] = {a[0], a[2]}, speed_before = lonk_v;
+    int wanted = 0;   /* he's trying to get somewhere this frame */
+    /* following you, you're below: he steps off ledges (and falls) instead of stopping at them */
+    int follows = lonk_kind == LONK_STALK || lonk_kind == LONK_BUDDY || lonk_kind == LONK_BLOCK || lonk_kind == LONK_BEHIND || lonk_kind == LONK_GIFT;
+    lonk_drop_ok = follows && isfinite(a[1]) && p[1] < a[1] - 1.5f && p[1] > a[1] - 25;   /* (12 m: you went 19 m down off a ledge, he paced up there 13 s till "lost") */
+    /* you're swimming below him: water's a soft landing, he goes in after you from any height (on a lily pad, you 1.5 m
+       below in the water, he ran round its edge and never came down: the user) */
+    int you_swim = follows && lonk_kind == LONK_BUDDY ? you_swimming(p) : 0;
+    /* you're in the water (swimming, or standing in it on a lily pad your weight sinks) and not above him: water's no
+       cliff, he steps in after you (from one lily pad to yours, the gap of water was a ledge: he ran back and forth along
+       its edge, the user) */
+    {
+        float ws;
+        int you_wet = you_swim || (follows && lonk_kind == LONK_BUDDY && water_surface(p[0], p[2], p[1] + 1.5f, p[1] - 0.5f, &ws) && ws > p[1] - 0.2f);
+        if (follows && !lonk_drop_ok && isfinite(a[1]) && p[1] < a[1] + 1.0f && p[1] > a[1] - 25 && you_wet) lonk_drop_ok = 1;
+    }
+    /* he swims, you stand on something in the water (a lily pad, sunk under you): he makes for you, not the spot beside you,
+       which was open water (he trod water there 2.5 min, 1.7 m off, you 1 m up: the user); over its floor he steps out */
+    if (lonk_swim && follows && !lonk_climb && !lonk_you_climb && isfinite(a[1]) && p[1] > a[1] + 0.3f && p[1] < a[1] + 2.5f && !you_swim &&   /* (not while you climb out up a wall: it pulled him under you, off his spot beside you where he joins your climb; he swam there 3-5 s till you were up top, measured) */
+        hypotf(p[0] - a[0], p[2] - a[2]) < 12) {
+        float tx = p[0] - a[0], tz = p[2] - a[2], tl = hypotf(tx, tz);
+        if (tl > 0.9f) { target[0] = p[0] - tx / tl * 0.8f; target[2] = p[2] - tz / tl * 0.8f; }
+        static uint64_t said;
+        if (frame - said > 300) { lonk_say("[survey] lonk: swims to you (you're %.1f m up, out of the water)\n", p[1] - a[1]); said = frame; }
+    }
+    float dx = target[0] - a[0], dz = target[2] - a[2], dist = hypotf(dx, dz), want_v = 0, room = 0;
+#if defined(TOTK_GAME_V143)
+    static int was_diving;
+    int diving = strstr(all, "WaterDiveJump") != NULL;
+    int launch_dive = diving && !was_diving && follows && ground_mode == GROUND_TERRAIN &&
+        !lonk_air && !lonk_swim && !lonk_climb && !lonk_jump && lonk_falling <= 12 &&
+        fabsf(a[1]-p[1]) < 2 && hypotf(a[0]-p[0], a[2]-p[2]) < 5 &&
+        dive_path(a, fx, fz, lonk_air_vel);
+    was_diving = diving;
+    if (launch_dive) {
+        plunge_time = 0;
+        lonk_dive = lonk_air = 1;
+        lonk_emote_left = 0;
+        lonk_say("[survey] lonk: dives with you at %.2f m/s\n", hypotf(lonk_air_vel[0], lonk_air_vel[1]));
+    }
+#endif
+    if (plunge_time > 0) {
+        /* Drag slows the entry. Keep the takeoff direction instead of steering
+           back toward a player who hasn't hit the water yet. */
+        float drag = expf(-7.0f * plunge_time);
+        float v = hypotf(lonk_air_vel[0], lonk_air_vel[1]);
+        if (v > 0.01f && !ray_blocked(a, lonk_air_vel[0]/v, lonk_air_vel[1]/v, 0.45f)) {
+            a[0] += lonk_air_vel[0]*drag*lonk_dt;
+            a[2] += lonk_air_vel[1]*drag*lonk_dt;
+        }
+        dx = lonk_air_vel[0]; dz = lonk_air_vel[1]; face_player = buddy_face = 0;
+        lonk_v = v*drag; dist = 0;
+    } else if (lonk_air) {   /* on his take-off's way, unless that's into a wall (a wall only: the ledge check stopped him dead
+                         mid-air over any drop, and he came straight down) */
+#if defined(TOTK_GAME_V143)
+        /* Circling a close target curves a side hop with your facing. */
+        if (side_step && (dodge == GAIT_HOP_L || dodge == GAIT_HOP_R)) {
+            float side_v = dodge == GAIT_HOP_R ? 5.55f : -5.55f;
+            lonk_air_vel[0] = -fz*side_v; lonk_air_vel[1] = fx*side_v;
+        }
+#endif
+        float v = hypotf(lonk_air_vel[0], lonk_air_vel[1]);
+#if defined(TOTK_GAME_V143)
+        if (!lonk_dive && v > 0.01f && isfinite(a[1]) && ray_blocked(a, lonk_air_vel[0] / v, lonk_air_vel[1] / v, 1.0f)) v = 0;
+#endif
+        if (v > 0) {
+            float dt = bow_time ? fminf(lonk_dt, moved_p / v) : lonk_dt;
+            a[0] += lonk_air_vel[0] * dt; a[2] += lonk_air_vel[1] * dt;
+            v *= dt / lonk_dt;
+        }
+        lonk_v = v;   /* (he lands with it) */
+        dist = 0;
+    } else if (dist > 0.01f) {
+        /* he only has a run, and slower than Link's own run it plays as slow motion (at 4 m/s it played at 0.8), so he
+           moves at a run or not at all, except beside you, where he keeps your pace; but he gets up to speed and brakes
+           the way Link does, braking in time to stop at the stop distance (v*v = 2 * brake * the room left) */
+        if (lonk_kind != LONK_BUDDY && lonk_kind != LONK_MAD && lonk_kind != LONK_WANDER && lonk_kind != LONK_DUEL) speed = fmaxf(speed, LONK_RUN);   /* (stepping back from you, or strolling, he walks) */
+        /* following you with a speed dish on, your run is faster than his (6.1 vs 5.7): he keeps up. Never slower than
+           his own run, so without a dish nothing changes; the smaller of your two speeds, so the tail of a sprint doesn't count */
+        if ((lonk_kind == LONK_STALK || lonk_kind == LONK_BEHIND) && !player_sprinting && speed < LONK_SPRINT)
+            speed = fmaxf(speed, fminf(fminf(player_pace, player_speed), LONK_RUN * 1.3f));
+        if (lonk_swim) speed = fminf(speed, fmaxf(LONK_SWIM, fminf(player_speed, 6.0f)));   /* (your swim dash: he keeps up, at a fast swim) */
+#if defined(TOTK_GAME_V143)
+        if (lonk_sneak) {
+            if (roll) speed = step_age < 0.16f ? 10.f : fmaxf(1.5f, 9.f - 16.f*(step_age-0.16f));
+            else speed = fminf(speed, 3.8f);
+        }
+#endif
+        room = fmaxf(dist - stop, 0.0f);
+        want_v = fminf(speed, sqrtf(2 * LONK_BRAKE * room));
+        lonk_v = want_v > lonk_v ? fminf(want_v, lonk_v + LONK_ACCEL * lonk_dt) : fmaxf(want_v, lonk_v - LONK_BRAKE * lonk_dt);
+        /* (swimming, his speed surges with each stroke, as yours does: smooth, he glided along, seen) */
+        float stroke = 0;
+        if (lonk_swim && lonk_swim_gait == GAIT_SWIM && lonk_body) read_mem(lonk_body + 0x1e0, &stroke, sizeof stroke);
+        float surge = lonk_swim && lonk_swim_gait == GAIT_SWIM && isfinite(stroke) ? 1 + lonk_swim_push * sinf(6.2832f * stroke) : 1;
+        float step = fminf(lonk_v * lonk_dt * surge, room), ux = dx / dist, uz = dz / dist;
+#if defined(TOTK_GAME_V143)
+        /* around rocks, walls and trees: if the way ahead is blocked, try 30, 45, 90 then 120 degrees off to one side (the side
+           that worked last time first, so he doesn't dither), then the other; boxed in, he stands still */
+        static int steer = 1;
+        static float detour[2];
+        static unsigned detour_left;   /* a way round, kept for a third of a second so he doesn't flip between sides */
+        static unsigned blocked_run;   /* (frames in a row the straight way read blocked) */
+        wanted = step > 0.001f;
+        if (step > 0.001f && detour_left && isfinite(a[1]) && way_blocked(a, ux, uz) && !way_blocked(a, detour[0], detour[1])) {
+            ux = detour[0]; uz = detour[1]; detour_left = tick_down(detour_left);
+        } else if (step > 0.001f && isfinite(a[1]) && way_blocked(a, ux, uz) && ++blocked_run >= 2) {   /* (2 frames running: a one-frame "blocked" jerked him aside and back) */
+            static const float turns[] = {0.524f, 0.785f, 1.571f, 2.094f};
+            int found = 0;
+            for (int side = 0; side < 2 && !found; side++, steer = -steer)
+                for (int t = 0; t < 4 && !found; t++) {
+                    float r = turns[t] * steer, cx = ux * cosf(r) - uz * sinf(r), cz = ux * sinf(r) + uz * cosf(r);
+                    if (!way_blocked(a, cx, cz)) { ux = cx; uz = cz; found = 1; }
+                }
+            if (found) { steer = -steer; detour[0] = ux; detour[1] = uz; detour_left = 20; lonk_stat_detour++; }   /* undo the flip the loop did after the side that worked */
+            else { step = 0; detour_left = 0; lonk_stat_boxed++; lonk_v = 0; }
+        } else { detour_left = 0; if (!(step > 0.001f && isfinite(a[1]) && way_blocked(a, ux, uz))) blocked_run = 0; }
+#endif
+        a[0] += ux * step; a[2] += uz * step;
+    } else lonk_v = 0;
+    /* braking to a stop (or stopped), but only for a spot that stays put: right behind you on the run he's always within
+       his braking distance, and counted as stopping he slid along after you in his idle pose (tested) */
+    static float last_target[2];
+    float target_v = hypotf(target[0] - last_target[0], target[2] - last_target[1]) / fmaxf(lonk_dt, 0.001f);
+    last_target[0] = target[0]; last_target[1] = target[2];
+    int stopping = !lonk_air && target_v < 1.0f && room < lonk_v * lonk_v / (2 * LONK_BRAKE) + 0.02f;
+    int braking = stopping || (!lonk_air && target_v < 1.0f && lonk_v < speed_before &&
+                               room <= speed_before*speed_before / (2*LONK_BRAKE) + 0.02f);
+    /* steering stats, every 10 s: frames he wanted to move, frames he got anywhere, detours, boxed in, stuck, lost */
+    static unsigned st_want, st_moved, st_frames;
+    int got_on = hypotf(a[0] - before[0], a[2] - before[1]) > 0.02f;
+    if (wanted) { st_want++; if (got_on) st_moved++; }
+    lonk_blocked = wanted && !got_on ? lonk_blocked + lonk_ticks : 0;   /* frames in a row he's tried and not moved */
+    /* you're up on a ledge (more than a step, 0.6 to 7 m above, within 20 m) and he's been stuck at its foot or sliding
+       along it: he jumps, just high enough, and carries on towards you in the air (my trick: jumping made him copy
+       the jump and that got him over) */
+    float rise = p[1] - a[1], gap = hypotf(target[0] - a[0], target[2] - a[2]);
+    static float closest;   /* not getting any closer (sliding along the ledge's foot counts as stuck too) */
+    static unsigned jump_rest;   /* and not hopping on the spot: 2 s between tries */
+    unsigned no_gain = lonk_no_gain;
+    if (gap < closest - 0.3f || gap > closest + 3 || gap < stop + 0.5f) { closest = gap; no_gain = 0; } else no_gain += lonk_ticks;
+    lonk_no_gain = follows ? no_gain : 0;
+    jump_rest = tick_down(jump_rest);
+#if defined(TOTK_GAME_V143)
+    {   /* how far off the wall Link climbs (at his chest and knees, as his are measured), once a second: his to match */
+        static unsigned gap_look;
+        if (lonk_you_climb && !lonk_fake_climb && !(gap_look = tick_down(gap_look))) {
+            gap_look = 60;
+            float gaps[2];
+            for (int k = 0; k < 2; k++) {
+                float up = k ? 0.4f : 1.4f, gf[3] = {p[0], p[1] + up, p[2]}, gt[3] = {p[0] + fx * 2, p[1] + up, p[2] + fz * 2}, gh[3];
+                gaps[k] = ray_cast(gf, gt, gh, NULL) ? hypotf(gh[0] - p[0], gh[2] - p[2]) : -1;
+            }
+            float sx = -climb_n[1], sz = climb_n[0];
+            lonk_say("[survey] lonk: you climb %.2f m off the wall at your chest, %.2f at your knees (him: %s, %.2f m to your side, %.2f below, %.2f apart)\n",
+                    gaps[0], gaps[1], lonk_climb ? "on it" : "not on it", (a[0] - p[0]) * sx + (a[2] - p[2]) * sz, p[1] - a[1], hypotf(a[0] - p[0], a[2] - p[2]));
+        }
+    }
+    if (lonk_climb_test == 1 && isfinite(a[1])) {   /* (the test: onto the nearest wall; again each time it's asked for) */
+        float best = 1e9f, bn[3] = {0}, bh[3] = {0};
+        /* (from you, all round: off screen his pose isn't kept up (seen), so turn the camera onto him for the body log) */
+        float yaw = atan2f(fz, fx);
+        for (int k = 0; k < 25; k++) {
+            float r = yaw + k * 0.2513f, f1[3] = {p[0], p[1] + 1.0f, p[2]}, t1[3] = {p[0] + cosf(r) * 14, p[1] + 1.0f, p[2] + sinf(r) * 14}, hit[3], n[3];
+            int tall = ray_cast(f1, t1, hit, n) && fabsf(n[1]) < 0.7f && hypotf(n[0], n[2]) > 0.1f;
+            float d = tall ? hypotf(hit[0] - p[0], hit[2] - p[2]) : 0;
+            for (int up = 2; up <= 4 && tall; up++) {   /* (a wall 4 m high at least: the same face 2, 3, 4 m up, within 0.8 m) */
+                float f2[3] = {p[0], p[1] + up, p[2]}, t2[3] = {p[0] + cosf(r) * 16, p[1] + up, p[2] + sinf(r) * 16}, h2[3];
+                tall = ray_cast(f2, t2, h2, NULL) && fabsf(hypotf(h2[0] - p[0], h2[2] - p[2]) - d) < 0.8f;
+            }
+            if (tall) {
+                if (d < best) { best = d; memcpy(bn, n, sizeof bn); memcpy(bh, hit, sizeof bh); }
+            }
+        }
+        if (best < 1e8f) {
+            float nl = hypotf(bn[0], bn[2]);
+            climb_n[0] = bn[0] / nl; climb_n[1] = bn[2] / nl; lonk_climb = 1; climb_left = 900; lonk_v = 0; climb_vy = 0; climb_from = a[1]; climb_side = 0;
+            lonk_climb_clip = CLIMB_UP; climb_tilt = 0; climb_fit_d = climb_fit_t = 0; climb_yaw = 0; lonk_climb_test = 2;
+            a[0] = bh[0] + climb_n[0] * lonk_climb_gap; a[2] = bh[2] + climb_n[1] * lonk_climb_gap;   /* (straight onto it: a test) */
+            memcpy(climb_test_at, a, sizeof climb_test_at);
+            lonk_teleports++;   /* (the recorder: ours, not a snap) */
+            lonk_say("[survey] lonk: test climb on a wall %.1f m from you (out %.2f,%.2f)\n", best, climb_n[0], climb_n[1]);
+        } else { lonk_climb_test = 0; lonk_say("[survey] lonk: test climb: no wall 4 m high within 14 m of you\n"); }
+    }
+    /* you're climbing, 1 m above him or more: he climbs after you, up the wall you're on (the one in front of your chest)
+       or the one between you. Only a wall: there at 1 m and 1.8 m up (a step at the foot of one started a climb, then a
+       hop up the step and a snap back, seen), and within 1.6 m: he slides onto it (it was a snap). Waiting for him to be
+       stuck at the foot of it first made him slow to join you (seen) */
+    /* (looking up at you as you climb doesn't keep him off the wall: he stood there looking while you went up, seen) */
+    if (follows && !lonk_climb && !lonk_air && !lonk_swim && lonk_you_climb && rise > 1.0f &&
+        hypotf(p[0] - a[0], p[2] - a[2]) < 12 && (!lonk_emote_left || lonk_emote == GAIT_LOOKUP) && isfinite(a[1])) {
+        float ways[2][2], yf[3] = {p[0], p[1] + 1.0f, p[2]}, yt[3] = {p[0] + fx * 1.5f, p[1] + 1.0f, p[2] + fz * 1.5f}, yh[3], yn[3];
+        int nw = 0, ways_yours = 0;
+        if (ray_cast(yf, yt, yh, yn) && hypotf(yn[0], yn[2]) > 0.1f) {
+            float l = hypotf(yn[0], yn[2]);
+            ways[nw][0] = -yn[0] / l; ways[nw][1] = -yn[2] / l; nw++; ways_yours = 1;
+        }
+        float gx = p[0] - a[0], gz = p[2] - a[2], gl = hypotf(gx, gz);
+        if (gl > 0.3f) { ways[nw][0] = gx / gl; ways[nw][1] = gz / gl; nw++; }
+        for (int k = 0; k < nw; k++) {
+            float f1[3] = {a[0], a[1] + 1.0f, a[2]}, t1[3] = {a[0] + ways[k][0] * 1.6f, a[1] + 1.0f, a[2] + ways[k][1] * 1.6f};
+            float f2[3] = {a[0], a[1] + 1.8f, a[2]}, t2[3] = {a[0] + ways[k][0] * 2.2f, a[1] + 1.8f, a[2] + ways[k][1] * 2.2f};
+            float hit[3], n[3], hit2[3], n2[3];
+            if (!ray_cast(f1, t1, hit, n) || fabsf(n[1]) > 0.7f || hypotf(n[0], n[2]) < 0.1f || !ray_cast(f2, t2, hit2, n2) || fabsf(n2[1]) > 0.85f) continue;
+            float nl = hypotf(n[0], n[2]);
+            climb_n[0] = n[0] / nl; climb_n[1] = n[2] / nl; lonk_climb = 1; climb_left = 900; lonk_v = 0; climb_vy = 0; climb_from = a[1]; climb_side = 0; lonk_climb_clip = CLIMB_UP; climb_tilt = 0; climb_fit_d = climb_fit_t = 0; climb_yaw = 0;
+            if (lonk_emote_left > 1) lonk_emote_left = 1;   /* (the look up ends) */
+            lonk_say("[survey] lonk: climbs after you (%.1f m up, the wall %.1f m off, %s)\n", rise, hypotf(hit[0] - a[0], hit[2] - a[2]), ways_yours && !k ? "yours" : "between you");
+            break;
+        }
+    }
+#endif
+    /* (why he isn't climbing up to you, once a second while you're over 1.2 m above him: for the recorder) */
+    if (follows && !lonk_climb && !lonk_you_climb && rise > 1.2f && rise < 25) {
+        static unsigned why_left;
+        if (!(why_left = tick_down(why_left))) {
+            why_left = 60;
+            int edge = lonk_at_edge(a, p), walk = lonk_walk_up(a, p);
+            if (!((lonk_blocked > 8 || no_gain > 10) && hypotf(p[0] - a[0], p[2] - a[2]) < 20 && !lonk_emote_left && lonk_jump == 0 && !jump_rest && edge && !walk))
+                lonk_say("[survey] lonk: below you %.1f m, not climbing up: blocked %d no_gain %d far %.1f emote %d jump %d rest %d at_edge %d walk_up %d\n", rise,
+                         (int)lonk_blocked, (int)no_gain, hypotf(p[0] - a[0], p[2] - a[2]), (int)lonk_emote_left, lonk_jump != 0, (int)jump_rest, edge, walk);
+        }
+    }
+    /* (not while you're on a wall: he climbs after you, above; a 1 to 2 m hop at it as you started up looked like a jump) */
+    if (follows && !lonk_sneak && !lonk_air && !lonk_climb && !lonk_you_climb && (lonk_blocked > 8 || no_gain > 10) && rise > 1.2f && rise < 25 && hypotf(p[0] - a[0], p[2] - a[2]) < 20 &&
+        !lonk_emote_left && lonk_jump == 0 && !jump_rest && lonk_at_edge(a, p) && !lonk_walk_up(a, p)) {
+        /* higher than a hop: he climbs it, the way you'd get up there (he jumped up to 7 m, 6 m in a sixth of a second
+           once, seen; your Link's jump is 0.6 m). The wall between you, there at 1 m up (and at 1.8 m, past 2 m of it);
+           with you up top and off the wall his climb goes on up after you and over the top. No wall there: no jump either
+           (if he gets nowhere, he's lost in 3 to 4 s and back next to you) */
+        float gx = p[0] - a[0], gz = p[2] - a[2], gl = hypotf(gx, gz), hit[3], n[3], hit2[3], n2[3];
+        jump_rest = 90;
+        if (gl > 0.3f) {
+            gx /= gl; gz /= gl;
+            float f1[3] = {a[0], a[1] + 1.0f, a[2]}, t1[3] = {a[0] + gx * 1.6f, a[1] + 1.0f, a[2] + gz * 1.6f};
+            float f2[3] = {a[0], a[1] + 1.8f, a[2]}, t2[3] = {a[0] + gx * 2.2f, a[1] + 1.8f, a[2] + gz * 2.2f};
+            if (ray_cast(f1, t1, hit, n) && fabsf(n[1]) < 0.7f && hypotf(n[0], n[2]) > 0.1f && (rise < 2 || (ray_cast(f2, t2, hit2, n2) && fabsf(n2[1]) < 0.85f))) {
+                float nl = hypotf(n[0], n[2]);
+                climb_n[0] = n[0] / nl; climb_n[1] = n[2] / nl; lonk_climb = 1; climb_left = 900; lonk_v = 0; climb_vy = 0; climb_from = a[1]; climb_side = 0; lonk_climb_clip = CLIMB_UP; climb_tilt = 0; climb_fit_d = climb_fit_t = 0; climb_yaw = 0;
+                lonk_no_gain = 0;
+                lonk_say("[survey] lonk: climbs up to you (%.1f m up, the wall %.1f m off)\n", rise, hypotf(hit[0] - a[0], hit[2] - a[2]));
+            } else lonk_say("[survey] lonk: can't get up to you (%.1f m up, no wall to climb toward you)\n", rise);
+        }
+    }
+    if (follows && !lonk_sneak && !lonk_air && !lonk_climb && !lonk_you_climb && (lonk_blocked > 8 || no_gain > 10) && rise > 0.6f && rise <= 1.2f && hypotf(p[0] - a[0], p[2] - a[2]) < 20 &&
+        !lonk_emote_left && lonk_jump == 0 && !jump_rest && lonk_at_edge(a, p) && !lonk_walk_up(a, p)) {
+        lonk_no_gain = 0; jump_rest = 90; lonk_jump_aimed = 1;
+        lonk_jump = sqrtf(2 * LONK_GRAVITY * (rise + 0.6f));
+        lonk_emote_start(GAIT_JUMP);
+        lonk_say("[survey] lonk: jumps up to you (%.1f m)\n", rise);
+    }
+    if (++st_frames >= 600) {
+        double n_ = tick_n ? tick_n * 1e6 : 1;
+        fprintf(stderr, "[survey] lonk stats: wanted %u moved %u (%.0f%%) detours %u boxed %u stuck %u lost %u, %.3f ms a frame (max %.2f; step %.2f check %.2f draw %.2f dress %.2f)\n",
+                st_want, st_moved, st_want ? 100.0f * st_moved / st_want : 100.0f, lonk_stat_detour, lonk_stat_boxed, lonk_stat_stuck, lonk_stat_lost,
+                tick_n ? tick_ns_sum / 1e6 / tick_n : 0.0, tick_ns_max / 1e6, part_ns[0] / n_, part_ns[1] / n_, part_ns[2] / n_, part_ns[3] / n_);
+        tick_ns_sum = tick_ns_max = 0; tick_n = 0; memset(part_ns, 0, sizeof part_ns);
+        st_want = st_moved = st_frames = lonk_stat_detour = lonk_stat_boxed = lonk_stat_stuck = lonk_stat_lost = 0;
+    }
+    /* a second of trying to get somewhere without getting 0.4 m further: a wander picks somewhere else, a flee turns,
+       anything else counts as stuck (three such seconds and he pops back next to you, below) */
+    static float watch_from[2];
+    static unsigned watch_frames, watch_wanted, stuck_seconds;
+    if (wanted) watch_wanted += lonk_ticks;
+    if ((watch_frames += lonk_ticks) >= 60) {
+        int stuck = watch_wanted > 40 && hypotf(a[0] - watch_from[0], a[2] - watch_from[1]) < 0.4f && !lonk_climb;
+        /* or pacing: 3 s of running somewhere still far off and ending up within 1.5 m of where he was (he ran up and down
+           a ledge's edge at full speed for 15 s, getting 0.4 m further every second, tested) */
+        static float was_at[3][2];
+        static unsigned busy_seconds;
+        int busy = watch_wanted > 40 && hypotf(target[0] - a[0], target[2] - a[2]) > stop + 2;
+        busy_seconds = busy ? busy_seconds + 1 : 0;
+        if (!stuck && !lonk_climb && busy_seconds >= 3 && hypotf(a[0] - was_at[1][0], a[2] - was_at[1][1]) < 1.5f) {
+            stuck = 1; busy_seconds = 0;
+            lonk_say("[survey] lonk: pacing up and down, counts as stuck\n");
+        }
+        memmove(was_at[1], was_at[0], sizeof was_at[0] * 2); was_at[0][0] = watch_from[0]; was_at[0][1] = watch_from[1];
+        if (stuck && lonk_kind == LONK_WANDER) {
+            lonk_pick_wander(a, p);
+            lonk_say("[survey] lonk: stuck, wandering somewhere else\n");
+        } else if (stuck && lonk_kind == LONK_FLEE) {
+            lonk_pick_flee(a, p, 1);
+            lonk_say("[survey] lonk: stuck, fleeing another way\n");
+        }
+        if (stuck) lonk_stat_stuck++;
+        if (stuck && lonk_kind == LONK_BUDDY) {   /* that side of you is a wall: the other side, then */
+            lonk_buddy_side = -lonk_buddy_side; lonk_buddy_round = 150;
+            stuck = 0;
+        }
+        if (stuck && lonk_kind == LONK_BLOCK) {   /* can't get in front of you (a wall there): he tags along for 5 s, then tries
+                                                     again (for the rest of the mood, it was the rest of the hour; tested) */
+            lonk_say("[survey] lonk: can't get in front of you, follows instead\n");
+            lonk_enter(LONK_STALK, 300);
+            stuck = 0;
+        }
+        stuck_seconds = stuck && lonk_kind != LONK_WANDER && lonk_kind != LONK_FLEE ? stuck_seconds + 1 : 0;
+        watch_frames = watch_wanted = 0; watch_from[0] = a[0]; watch_from[1] = a[2];
+    }
+    /* Never through the player: overlapping Link reads as a low ceiling and forces a crouch, so keep 1.1 m and slide round */
+    float ox = a[0] - p[0], oz = a[2] - p[2], od = hypotf(ox, oz);
+    static unsigned pushed_left;   /* you've been shoving him along: his gait follows how fast he really goes */
+    pushed_left = tick_down(pushed_left);
+    /* beside you he keeps 1.4 m: running round you in circles he cut in to 1.1 and it looked too close (tested) */
+    float keep = lonk_kind == LONK_BUDDY ? 1.4f : 1.1f;
+    if (od < keep && !lonk_jump_aimed && !lonk_air && !lonk_climb) {   /* (not while jumping up a ledge: it pushed him back off; not on a wall: off it) */
+        if (od < 0.01f) { ox = -fx; oz = -fz; od = 1; }
+        int pushable = 1;
+#if defined(TOTK_GAME_V143)
+        if (ground_mode == GROUND_TERRAIN && isfinite(a[1])) pushable = !way_blocked(a, ox / od, oz / od);   /* not into a wall or off a ledge */
+#endif
+        if (pushable) {
+            float shove = keep - od;
+            /* out to 1.4 m at most 8 m/s (faster than you sprint into him): landing from a jump 0.6 m from you, the whole
+               shove in one frame popped his body 0.73 m sideways (S1 01:30:39, a body-snap alarm) */
+            float to = od + fminf(shove, lonk_push_speed * lonk_dt);
+            a[0] = p[0] + ox / od * to; a[2] = p[2] + oz / od * to; pushed_left = 10;
+            /* shoved in the middle of an emote, he lets it go and steps out of your way, instead of sliding along in its
+               pose (tested: you could push him around frozen in his startle) */
+            if (shove > 0.02f && lonk_emote_left > 1 && lonk_emote != GAIT_JUMP) lonk_emote_left = 1;
+        }
+    }
+    /* Beside a stopping player the 30 cm lead shrinks back through his
+       position. That's a correction to his spot, not a command to turn back.
+       Smoothed speed takes several more frames to catch up with still feet. */
+    int settling = buddy_face && !lonk_air && !lonk_climb && !lonk_swim && !pushed_left &&
+                   (room <= 0.02f || (lonk_v < speed_before && moved_p < 2.0f*lonk_dt));
+    if (settling && lonk_v < speed_before) braking = 1;
+    /* his speed (m/s, smoothed; a teleport counts as standing still) picks the gait, and moving he faces where he goes */
+    static float lonk_speed;
+    float mx = a[0] - before[0], mz = a[2] - before[1], moved = hypotf(mx, mz);
+    lonk_speed += ((moved > 2 ? 0 : moved / lonk_dt) - lonk_speed) * ease(0.2f);
+    /* (the way he goes, eased: a single frame's move pointed sideways or back whenever a shove out of your way or a
+       sidestep came in, and he turned 30-40 degrees toward it for a frame and back: the shake meter's facing flicks) */
+    static float mv[2];
+    if (moved < 2) { mv[0] += (mx / lonk_dt - mv[0]) * ease(0.25f); mv[1] += (mz / lonk_dt - mv[1]) * ease(0.25f); }
+    if (lonk_speed > 0.8f && moved > 0.001f && hypotf(mv[0], mv[1]) > 0.3f) { face_player = 0; dx = mv[0]; dz = mv[1]; }
+#if defined(TOTK_GAME_V143)
+    /* coming down: his fall (a jump past its top, or more than a fifth of a second off a ledge; a step down he just walks off) */
+    /* the gait from the speed he means to go (lonk_v, not smoothed: that lagged 20 frames behind every stop), beside you
+       your run or sprint (not his catching up), shoved along by you how fast he really goes */
+    float gait_v = lonk_kind == LONK_BUDDY && lonk_v > 0.8f && player_pace > 1 ? (player_sprinting ? LONK_SPRINT : LONK_RUN) :
+                   stopping ? lonk_v : fmaxf(lonk_v, want_v);   /* (getting up to a sprint: the sprint, not 12 frames of a run at rate 2.4) */
+    if (pushed_left) gait_v = fmaxf(gait_v, lonk_speed);
+    /* Don't briefly re-enter walk as his target recedes inside the stop radius. */
+    int at_rest = stopping || (settling && (lonk_v < 2.5f || room <= 0.02f));
+    int move_gait = lonk_move_gait(gait_v, at_rest && !pushed_left, lonk_kind == LONK_BUDDY && lonk_v > 0.8f && player_pace > 1 && !pushed_left);
+    if (lonk_sneak && !lonk_jump) {
+        /* A one-frame correction to his spot shouldn't restart the stride. */
+        static int low_move, candidate;
+        static float held;
+        float pace = moved / lonk_dt;
+        int want = pace < .18f ? GAIT_LOW :
+                   pace > 2.15f || (low_move == GAIT_SCURRY && pace > 1.75f) ? GAIT_SCURRY : GAIT_CREEP;
+        if (lonk_gait < GAIT_LOW || lonk_gait >= GAIT_STEP) low_move = want;
+        held = want == low_move ? 0 : (candidate == want ? held : 0) + lonk_dt;
+        candidate = want;
+        if (held >= .065f) low_move = want;
+        move_gait = roll ? GAIT_STEP : low_move;
+    }
+    float aim_x = fx, aim_z = fz;
+    if (!dueling && (locking || dodge)) {
+        /* Only converge on a recently sighted enemy on your sightline.
+           Otherwise stay parallel, including when you hold ZL in the open. */
+        static float seen[3], visible, probe;
+        visible -= lonk_dt; probe -= lonk_dt;
+        if (probe <= 0 || (!dodge && lonk_gait < GAIT_LOCK)) {
+            probe = .08f;
+            float start[3] = {p[0]+fx*.45f,p[1]+.9f,p[2]+fz*.45f};
+            float end[3] = {p[0]+fx*22,p[1]+.9f,p[2]+fz*22}, hit[3], pos[3];
+            uint64_t keep = ray_layers;
+            ray_layers = 0xfffcffff00000003ull;
+            uintptr_t who = ray_cast(start,end,hit,NULL) ? ray_hit_actor() : 0;
+            ray_layers = keep;
+            char name[7] = {0};
+            if (who && read_mem(read_ptr(who+GAME_ACTOR_NAME),name,6) && !strcmp(name,"Enemy_") &&
+                read_mem(who+ACTOR_POS,pos,sizeof pos) && valid_xyz(pos)) {
+                memcpy(seen,pos,sizeof seen);
+                visible = .30f;
+            }
+        }
+        const float *enemy = visible > 0 ? seen : lonk_enemy;
+        float ex = enemy[0]-p[0], ez = enemy[2]-p[2];
+        if ((visible > 0 || lonk_enemy_left > 150) && ex*fx+ez*fz > .4f && fabsf(ez*fx-ex*fz) < .8f) {
+            float tx = enemy[0]-a[0], tz = enemy[2]-a[2], len = hypotf(tx,tz);
+            if (len > .4f) { aim_x = tx/len; aim_z = tz/len; }
+        }
+    }
+    if (dueling && off > .01f) {
+        aim_x = (p[0]-a[0])/off;
+        aim_z = (p[2]-a[2])/off;
+    }
+    int charge_walk = cut == GAIT_CHARGE_FWD || cut == GAIT_CHARGE_L_FWD;
+    if ((locking || charge_walk) && !dodge) {
+        if (lonk_gait >= GAIT_HOP_L && moved < 2) { mv[0] = mx/lonk_dt; mv[1] = mz/lonk_dt; }
+        float forward = mv[0]*aim_x + mv[1]*aim_z, right = mv[1]*aim_x - mv[0]*aim_z;
+        static int stride, pending;
+        static float held;
+        int want = moved < .001f || moved > 2 || hypotf(forward,right) < .2f ? GAIT_LOCK :
+                   fabsf(right) > fabsf(forward) ? (right > 0 ? GAIT_RIGHT : GAIT_LEFT) :
+                   forward > 0 ? GAIT_ADVANCE : GAIT_RETREAT;
+        if (charge_walk && want == GAIT_LOCK)
+            want = lonk_gait >= GAIT_CHARGE_FWD && stride ? stride : GAIT_ADVANCE;
+        if (!stride || (charge_walk ? lonk_gait < GAIT_CHARGE_FWD :
+                        lonk_gait < GAIT_LOCK || lonk_gait > GAIT_RIGHT)) stride = want;
+        held = want == stride ? 0 : (pending == want ? held : 0) + lonk_dt;
+        pending = want;
+        if (held >= .05f) stride = want;
+        if (charge_walk) cut += stride - GAIT_ADVANCE;
+        else move_gait = stride;
+    }
+    int falls = lonk_falling > (lonk_air ? 0 : 12) || lonk_dive;   /* (his dive at once: it shows only in his fall) */
+    if (lonk_kind != LONK_PHOTO) lonk_photo_there = 0;
+    /* a pose is a look at the loop, 5 s: it used to stay on till "off", and he walked about in his climb (seen) */
+    if (lonk_pose >= 0 && !(lonk_pose_left = tick_down(lonk_pose_left))) { lonk_pose = -1; lonk_cling = 0; }
+    /* in the water: tread, swim, fast swim, each held a third of a second, with a gap between their speeds. At one line
+       (0.3 m/s) beside you he flipped between swim and tread every few frames, each flip restarted the clip, and he
+       looked frozen (seen) */
+    int swim_g = lonk_swim_gait >= 0 ? lonk_swim_gait : GAIT_TREAD;
+    static unsigned swim_held;
+    /* (no fast swim: its clip lunges forward by itself, and with its own root bones he shot ahead and snapped back, seen;
+       the swim plays faster instead) */
+    /* (and while you swim, he swims: beside you he caught up, slowed, caught up, and flipped between swim and tread, each
+       flip his height too, so he bobbed up and down, seen; treading water only after 3/4 s of stopping) */
+    int swim_want = lonk_v > (swim_g == GAIT_TREAD ? 0.8f : 0.2f) || (player_speed > 0.8f && lonk_v > 0.05f) ? GAIT_SWIM : GAIT_TREAD;
+    swim_held = swim_want == swim_g ? 0 : swim_held + lonk_ticks;
+    if (!lonk_swim || swim_held >= (swim_want == GAIT_TREAD ? 45u : 20u)) { swim_g = lonk_swim ? swim_want : GAIT_TREAD; swim_held = 0; }
+    if (plunge_time > 0) { swim_g = GAIT_TREAD; swim_held = 0; }
+    lonk_swim_gait = swim_g;
+    /* (his jump out of the water before the swim: it only takes off once his gait is the jump, and in the water it never
+       was, so he never got out, seen) */
+    int special = dodge && dodge_age < .73f ? dodge :
+                  recover > 0 && grounded_low && !lonk_sneak && !lonk_emote_left ? GAIT_FLIP_LAND : -1;
+    /* CutJumpSt adds a second upward impulse even at the top of
+       a stationary jump. Apply once, never on the descent command. */
+    static int was_jump_cut;
+    int jump_cut = airborne_cut && !strncmp(attack, "CutJumpSt", 9);
+    /* On uneven ground he can touch down a frame before the
+       attack arrives. Allow the same impulse from his own floor. */
+    int lift_cut = jump_cut && !was_jump_cut && (lonk_air || grounded_low) && !dodge && !lonk_dive && !lonk_climb && !lonk_swim;
+    was_jump_cut = jump_cut;
+    if (cut && !dodge && !lonk_emote_left && !lonk_climb && !lonk_swim &&
+        (airborne_cut || (!lonk_air && !lonk_jump && !falls))) special = cut;
+    if (dueling && grounded_low && duel.recovery) special = duel.reaction;
+    if (bow && special < 0 && !lonk_emote_left && !dodge && !lonk_climb && !lonk_swim) {
+        if (air_bow && shot) special = shot;
+        else if (shot && !air_bow && !strncmp(all, "SideStepLand|", 13)) {
+            bow_legs = GAIT_LOCK;
+            special = shot;
+        }
+        else if (!lonk_air && !lonk_jump && !falls) {
+            bow_legs = move_gait >= GAIT_LOCK && move_gait <= GAIT_RIGHT ? move_gait :
+                       move_gait == GAIT_DASH ? GAIT_RUN : move_gait == GAIT_WALK || move_gait == GAIT_RUN ? move_gait : GAIT_IDLE;
+            special = shot ? shot : locking ? GAIT_BOW_READY : GAIT_BOW_CARRY;
+        }
+    }
+    if ((lonk_pose == GAIT_BOW_CARRY || lonk_pose == GAIT_BOW_AIM || lonk_pose == GAIT_BOW_AIR_AIM) &&
+        (special < 0 || special == GAIT_BOW_CARRY) && grounded_low && !lonk_emote_left) {
+        special = lonk_pose;
+        bow_legs = lonk_pose == GAIT_BOW_CARRY ? GAIT_IDLE : lonk_pose_left > 150 ? GAIT_ADVANCE : GAIT_LEFT;
+    }
+    pouch_gait(special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? (lonk_you_glide ? GAIT_GLIDE : GAIT_FALL) : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
+               lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_v < 0.5f ? GAIT_SWING :
+               move_gait,
+               pushed_left ? fmaxf(lonk_v, lonk_speed) : lonk_v);   /* (his legs go at the speed he's at, getting up to it too) */
+#endif
+    int match_facing = buddy_face && (lonk_speed < 0.8f || settling ||
+                                     (moved <= 0.001f && !lonk_air && !lonk_climb && !lonk_swim));
+    if (match_facing) { dx = fx; dz = fz; }   /* standing beside you: same way you face */
+#if defined(TOTK_GAME_V143)
+    if (locking || dodge || cut >= GAIT_CHARGE) { face_player = 0; dx = aim_x; dz = aim_z; }
+#endif
+    if (lonk_kind != LONK_SPAR) lonk_sparring = 0;
+    if (lonk_sparring) { face_player = 0; dx = lonk_enemy[0] - a[0]; dz = lonk_enemy[2] - a[2]; }   /* (facing what he swings at) */
+    float hx = face_player ? p[0] - a[0] : dx, hz = face_player ? p[2] - a[2] : dz, hl = hypotf(hx, hz);
+    if (hl < 0.01f) { hx = face[0]; hz = face[1]; hl = 1; }   /* nowhere to look: on as he was (it was "your way back", a spin) */
+    hx /= hl; hz /= hl;
+    /* turn toward that over a few frames instead of snapping; a teleport (behind) snaps */
+    if (!(lonk_kind == LONK_BEHIND && entering)) {   /* by angle: blending the two directions got stuck on a U-turn */
+        float now = atan2f(face[1], face[0]), want = atan2f(hz, hx), d = remainderf(want - now, 6.2832f);
+        lonk_want_off = d * 57.2958f; lonk_want_why = face_player ? 1 : match_facing ? 2 : lonk_sparring ? 3 : 0;
+        float turn = d * ease(0.18f), least = 0.03f * lonk_dt * 60;
+        if (fabsf(turn) < least) turn = fabsf(d) < least ? d : copysignf(least, d);
+        hx = cosf(now + turn); hz = sinf(now + turn);
+    }
+#if defined(TOTK_GAME_V143)
+    /* At full speed the heavy blade turns over twice a second.
+       Normal follow smoothing loses most of a quarter turn. */
+    if ((heavy || shot || bow_time) && !test_lock) { hx = fx; hz = fz; }
+#endif
+    face[0] = hx; face[1] = hz;
+#if defined(TOTK_GAME_V143)
+    /* on the wall: lonk_climb_gap off it (a ray 1.4 m up finds it each frame and follows its turns, eased in: he slides
+       onto it), sliding sideways towards you at up to 1 m/s, facing it. Up and down with you, 1 m below your feet (he went
+       on up past you when you stopped, and stayed up when you climbed down, walking down the wall's face, seen); the ray
+       finds no wall for 3 frames: his chest is over the top, he pulls himself up and steps 1 m in onto it, both eased.
+       You let go (or 15 s): he drops too, down along the wall's face to the floor, so a wall leaning back doesn't catch
+       him (he fell straight into one and stuck in it, seen). lonk_climb 1 on the wall, 2 over the top, 3 dropping */
+    static float climb_top, climb_in;   /* (pulling himself up: the top's floor; how far in he has stepped) */
+    static unsigned climb_open;   /* (frames the ray found no wall) */
+    if (lonk_climb != 1) { lonk_climb_dir = 0; climb_jump_t = -1; }
+    if (lonk_climb != 1) { climb_tilt -= climb_tilt * ease(0.15f); if (fabsf(climb_tilt) < 0.001f) climb_tilt = 0; }   /* (off the wall, or over the top: upright again) */
+    if (lonk_climb == 2) {   /* over the top: up the last bit at the wall, quickly, then a step in onto it */
+        climb_yaw -= climb_yaw * ease(0.15f);   /* (square to it again, eased) */
+        float yc = cosf(-climb_yaw), ys = sinf(-climb_yaw);
+        face[0] = -climb_n[0] * yc + climb_n[1] * ys; face[1] = -climb_n[0] * ys - climb_n[1] * yc;
+        hx = face[0]; hz = face[1];
+        lonk_v = 0; lonk_blocked = 0; climb_vy = 0;
+        if (a[1] < climb_top - 0.01f) { a[1] = fminf(a[1] + 3.0f * lonk_dt, climb_top); climb_in = 0; }
+        else {
+            float in = fminf(3.0f * lonk_dt, 1.0f - climb_in);
+            a[0] -= climb_n[0] * in; a[2] -= climb_n[1] * in; climb_in += in;
+            if (climb_in >= 0.999f) { lonk_climb = 0; lonk_say("[survey] lonk: climbs over the top\n"); }
+        }
+    } else if (lonk_climb) {
+        climb_side_v = 0;
+        if (lonk_climb == 1) {   /* beside you, 1.5 m off to the side he's on (right under you, then 1 m, was too close, seen), where the wall goes on */
+            float sx = -climb_n[1], sz = climb_n[0], side = (p[0] - a[0]) * sx + (p[2] - a[2]) * sz;
+            if (!climb_side) climb_side = side >= 0 ? 1 : -1;
+            float off = lonk_you_climb ? side - climb_side * 1.5f : side;   /* (you're over the top: straight after you) */
+            if (lonk_climb_test) off = climb_test_side ? climb_test_side - ((a[0] - climb_test_at[0]) * sx + (a[2] - climb_test_at[2]) * sz) : 0;   /* (0: no sliding) */
+            /* (only once he's 0.4 m off, then all the way: while you hung still, your sway had him shuffle left and right,
+               each step a climb sideways, seen) */
+            static int sliding;
+            sliding = fabsf(off) > (sliding ? 0.1f : 0.4f);
+            if (!sliding) off = 0;
+            float slide = fminf(fmaxf(off * 2, -1.0f), 1.0f) * lonk_dt;
+            float lf[3] = {a[0] + sx * copysignf(0.5f, slide), a[1] + 1.4f, a[2] + sz * copysignf(0.5f, slide)};
+            float lt[3] = {lf[0] - climb_n[0] * 2.5f, lf[1], lf[2] - climb_n[1] * 2.5f}, lh[3];   /* (2.5 m: a curved wall falls away) */
+            if (fabsf(off) > 0.1f && ray_cast(lf, lt, lh, NULL)) { a[0] += sx * slide; a[2] += sz * slide; climb_side_v = fabsf(slide) / fmaxf(lonk_dt, 1e-4f); climb_side_dir = slide > 0 ? 1 : -1; }
+            else if (fabsf(off) > 0.1f && lonk_you_climb && fabsf(side) < 0.75f) climb_side = -climb_side;   /* the wall ends that way: your other side */
+            else if (lonk_climb_test) { climb_test_side -= off; sliding = 0; }   /* (the test: the wall ends that way, he stays) */
+        }
+        float from[3] = {a[0], a[1] + 1.4f, a[2]}, to[3] = {a[0] - climb_n[0] * 1.8f, a[1] + 1.4f, a[2] - climb_n[1] * 1.8f}, hit[3], n[3];
+        int wall = ray_cast(from, to, hit, n) && fabsf(n[1]) < 0.85f && hypotf(n[0], n[2]) > 0.1f;
+        /* hanging still with you he holds still: the wall's hits wobble from frame to frame, and turning to face each one
+           shook him, his hands most (seen); he moves again once the wall is 5 cm off where he holds */
+        int still = lonk_climb == 1 && lonk_climb_clip == CLIMB_STILL && !climb_vy && climb_side_v == 0;
+        /* which way the wall faces: across his body (rays 0.35 m to his left and right, at his chest and his knees: the
+           line between their hits), not the slope of the one spot the middle ray hits: on a carved wall that pointed
+           anywhere, and hanging still he kept whichever it was (his right hand and toe 0.35 m off a rounded pillar, his
+           left ones on it: the recorder, 2026-11-06). Across him it's steady, so hanging still he keeps turning to it, slowly */
+        float across[2] = {0, 0};
+        for (int k = 0; k < 2 && wall; k++) {
+            float y = a[1] + (k ? 0.6f : 1.4f), sx = -climb_n[1], sz = climb_n[0], pts[2][3];
+            int got = 0;
+            for (int e = 0; e < 2; e++) {
+                float side = e ? -0.35f : 0.35f, f2[3] = {a[0] + sx * side, y, a[2] + sz * side}, t2[3] = {f2[0] - climb_n[0] * 2.5f, y, f2[2] - climb_n[1] * 2.5f};
+                got += ray_cast(f2, t2, pts[e], NULL);
+            }
+            float cx = pts[0][0] - pts[1][0], cz = pts[0][2] - pts[1][2], cl = hypotf(cx, cz);   /* (from his right to his left) */
+            if (got == 2 && cl > 0.3f) { across[0] += cz / cl; across[1] -= cx / cl; }
+        }
+        if (wall) {
+            float nl = hypotf(n[0], n[2]), want[2] = {n[0] / nl, n[2] / nl}, al = hypotf(across[0], across[1]);
+            if (al > 0.5f && (across[0] * climb_n[0] + across[1] * climb_n[1]) / al > 0.5f) { want[0] = across[0] / al; want[1] = across[1] / al; }
+            else if (still) want[0] = climb_n[0], want[1] = climb_n[1];   /* (no line across him: still, as before) */
+            float rate = ease(still ? 0.03f : 0.08f);
+            climb_n[0] += (want[0] - climb_n[0]) * rate; climb_n[1] += (want[1] - climb_n[1]) * rate;
+            nl = fmaxf(hypotf(climb_n[0], climb_n[1]), 0.01f); climb_n[0] /= nl; climb_n[1] /= nl;
+            /* Link leans with the wall and puts his hands and feet on it; he can't bend them, so he leans with it too: by
+               the wall at his knees (0.4 m up) and at his hands (1.9 m), how far it leans back. Upright he had a hand
+               through a wall leaning back and his feet off it, and on curved ones hands and feet in it (seen) */
+            static const float heights[2] = {1.9f, 0.4f};
+            float dist[2] = {NAN, NAN};
+            for (int k = 0; k < 2; k++) {
+                float hf[3] = {a[0], a[1] + heights[k], a[2]}, ht[3] = {a[0] - climb_n[0] * 2.5f, a[1] + heights[k], a[2] - climb_n[1] * 2.5f}, hh[3];
+                if (ray_cast(hf, ht, hh, NULL)) dist[k] = (a[0] - hh[0]) * climb_n[0] + (a[2] - hh[2]) * climb_n[1];
+            }
+            if (isfinite(dist[0]) && isfinite(dist[1]) && !still && lonk_climb == 1)
+                climb_tilt += ((lonk_climb_upright ? fminf(fmaxf(atanf((dist[0] - dist[1]) / 1.5f), -0.5f), 0.7f) : 0) - climb_tilt) * ease(0.1f);   /* (upright only: his own hips lean with his climb) */
+            /* the fit: his hands and toes just on the wall (5 cm off), from where the game drew them: nearer by the toes' gap,
+               leaning in by what the hands have more over his height (1.5 m); quickly out of it, slowly into it (a hand
+               leaves the wall each move). He can't bend them onto it as Link does; standing off and leaning as one, at a
+               fixed gap (and leaning with the wall), his hands went in it, or 0.5 m off, and his feet too (measured) */
+            if (lonk_climb == 1 && !lonk_climb_upright && (isfinite(climb_c_hand) || isfinite(climb_c_foot))) {
+                float eh = climb_c_hand - 0.05f, ef = climb_c_foot - 0.05f;
+                float gh = eh < 0 ? 0.25f : 0.06f, gf = ef < 0 ? 0.25f : 0.06f;
+                float move = isfinite(ef) ? ef * gf : isfinite(eh) ? eh * gh : 0;
+                float tip = isfinite(eh) && isfinite(ef) ? (eh * gh - ef * gf) / 1.5f : 0;
+                climb_fit_d = fminf(fmaxf(climb_fit_d + move, -0.7f), 0.4f);
+                climb_fit_t = fminf(fmaxf(climb_fit_t + tip, -0.4f), 0.6f);
+            }
+            if (!lonk_climb_upright) climb_tilt = climb_fit_t;
+            float lean = tanf(climb_tilt);
+            /* at his chest lonk_climb_gap off it, then out more where his hands or knees would be closer (leaning, his
+               body at a height h is h * tan(lean) further in than his feet). (Link: 0.5 m at his chest, 0.4 at his knees,
+               measured; 0.6 looked right on a straight wall) */
+            float gap = lonk_climb_gap - (lonk_climb_upright ? 0 : climb_fit_d);
+            float tx = hit[0] + climb_n[0] * (gap + 1.4f * lean), tz = hit[2] + climb_n[1] * (gap + 1.4f * lean);
+            float out = 0;
+            for (int k = 0; k < 2; k++) {
+                float need = (k ? gap - 0.1f : gap) + heights[k] * lean;
+                if (!lonk_climb_upright && climb_fit_age < 10) need = -1;   /* (fitting: his own hands and feet say where the wall is; unseen, as before) */
+                float hf[3] = {tx, a[1] + heights[k], tz}, ht[3] = {tx - climb_n[0] * (need + 0.5f), a[1] + heights[k], tz - climb_n[1] * (need + 0.5f)}, hh[3];
+                if (ray_cast(hf, ht, hh, NULL)) out = fmaxf(out, need - ((tx - hh[0]) * climb_n[0] + (tz - hh[2]) * climb_n[1]));
+            }
+            tx += climb_n[0] * out; tz += climb_n[1] * out;
+            /* eased (a rough wall's hits jump about from frame to frame); not dropping: he fell faster than he eased off a
+               wall leaning back, into it (seen) */
+            float e = lonk_climb == 3 ? 1.0f : ease(0.15f);
+            if (!still || hypotf(tx - a[0], tz - a[2]) > 0.05f) { a[0] += (tx - a[0]) * e; a[2] += (tz - a[2]) * e; }
+        }
+        /* turned to the wall by his own hands and toes: whichever side's further off it, he turns that side in (his hand and
+           toe on one side touched, the other side's 0.3 to 0.5 m off, either side: the recorder, 2026-11-06). Slowly
+           while he climbs (each hand leaves the wall in turn), quicker hanging still */
+        if (lonk_climb == 1 && !lonk_climb_upright) {
+            float turn = 0;
+            int pairs = 0;
+            for (int k = 0; k < 4; k += 2) {
+                float span = climb_c_lat[k] - climb_c_lat[k + 1];   /* (left minus right: his left is + along the wall) */
+                if (!isfinite(climb_c_part[k]) || !isfinite(climb_c_part[k + 1]) || fabsf(span) < 0.15f) continue;
+                turn += atan2f(climb_c_part[k + 1] - climb_c_part[k], fabsf(span)); pairs++;
+            }
+            if (pairs) climb_yaw = fminf(fmaxf(climb_yaw + turn / pairs * (still ? 0.1f : 0.02f), -0.6f), 0.6f);
+        } else climb_yaw -= climb_yaw * ease(0.15f);
+        {
+            float c = cosf(-climb_yaw), sn = sinf(-climb_yaw);
+            face[0] = -climb_n[0] * c + climb_n[1] * sn; face[1] = -climb_n[0] * sn - climb_n[1] * c;
+            /* (and drawn that way: the heading drawn was worked out above, last frame's turned 18% toward you, and with
+               you right behind him that turned left one frame, right the next: he flickered 65 degrees, seen) */
+            hx = face[0]; hz = face[1];
+        }
+        lonk_v = 0; lonk_blocked = 0;
+        climb_open = wall ? 0 : climb_open + 1;
+        /* you've stepped off the wall onto a slope you can walk (partway up, "WallOff"): so does he, onto it, once it's
+           that slope in front of him (to him it was still wall, steeper than 58 degrees counts: he climbed on past you,
+           leaning all he can, and let go, 3 times at 7 m, seen) */
+        /* ...but only where the floor he'd stand on, half a metre into the wall from his feet, is one his walk takes (the
+           walk calls steeper than 53 degrees a wall's face): off onto 62 degrees, he walked into the slope, his floor ray
+           began inside the rock and went through, and he fell 6 m into the hill and ran about in there for 35 s (seen).
+           Steeper, he keeps sliding over to you (you're standing on something walkable) */
+        float off_h, off_up = 0;
+        /* (and only with you about his height: you'd gone over the top 2.5 m above him, he let go there onto 44 degrees,
+           went down the rock's face and into the rock, seen) */
+        if (lonk_climb == 1 && wall && !lonk_you_climb && !lonk_climb_test && n[1] > 0.45f && p[1] > a[1] - 1.0f && p[1] < a[1] + 1.0f &&
+            ray_floor(a[0] - climb_n[0] * 0.5f, a[2] - climb_n[1] * 0.5f, a[1] + 1.5f, a[1] - 1.0f, &off_h, &off_up) && off_up > 0.6f) {
+            lonk_climb = 0; climb_vy = 0;
+            lonk_say("[survey] lonk: steps off the wall onto the slope (%.0f degrees in front, %.0f where he stands), as you did\n",
+                    acosf(fminf(n[1], 1)) * 57.3f, acosf(fminf(off_up, 1)) * 57.3f);
+        }
+        if (lonk_climb == 1) {
+            float v = 1.2f;   /* (Link's climb, about) */
+            /* you let go: for a third of a second (your climb flickered off for a frame high up, and he dropped 15 m, seen),
+               or you're 2 m below him, falling */
+            static unsigned you_off;
+            you_off = lonk_you_climb ? 0 : you_off + lonk_ticks;
+            int you_on = lonk_you_climb || (you_off <= 20 && p[1] > a[1] - 2) || lonk_climb_test;
+            /* you're off the wall, at most 1 m below him: over the top (you're above: up after you), or stepped off it onto
+               a slope partway up ("WallOff", then walking): he keeps to your height and slides over to you along the wall
+               (off sideways, above) till that slope's in front of him, then steps off onto it (below). Up after you
+               whatever, he climbed on past you, and let go (the recorder, 2026-11-06) */
+            int you_near = !lonk_you_climb && !lonk_climb_test && p[1] > a[1] - 1.0f;
+            if (you_near && p[1] > a[1] + 0.5f) lonk_climb_dir = 1;
+            else if (you_on || you_near) {   /* 0.4 m lower than you: faster the further off he is, smoothly (he went in fits and starts), still near it */
+                float err = lonk_climb_test ? climb_test_at[1] + climb_test_up - a[1] : p[1] - 0.4f - a[1];
+                v = fminf(fmaxf(err * 2.5f, -1.2f), 1.2f);
+                if (fabsf(err) < (climb_vy != 0 ? 0.05f : 0.25f)) v = 0;
+                lonk_climb_dir = v > 0 ? 1 : v < 0 ? -1 : 0;
+            } else lonk_climb_dir = -2;   /* down off the wall: he drops */
+            if (!lonk_you_climb && !lonk_climb_test) climb_left = tick_down(climb_left);   /* (15 s off the wall without you: with you, up a tall one, he let go at 11 m, seen) */
+            if (lonk_climb_dir == -2 || !climb_left) {
+                lonk_climb = 3; lonk_climb_dir = 0; climb_vy = 0;
+                lonk_say("[survey] lonk: drops off the wall (%.1f m up; %s, you %.1f m above him, off the wall %u ticks)\n", a[1] - climb_from,
+                        !climb_left ? "15 s without you" : lonk_you_climb ? "you climb" : "you're off it", p[1] - a[1], you_off);
+            } else climb_vy = lonk_climb_dir ? copysignf(fabsf(v), (float)lonk_climb_dir) : 0;
+            /* you climb-jump (on a wall: up 4 m in under a second): so does he, the way yours goes (measured from yours: a
+               0.13 s crouch, then 3.9 m in 0.4 s, 6 cm back, held to 0.95 s); he climbed on at 1.2 m/s and was 4 m behind */
+            static int you_jumped;
+            if (lonk_you_climbjump && !you_jumped && climb_jump_t < 0 && lonk_climb == 1 && (p[1] > a[1] - 1.0f || lonk_climb_test)) { climb_jump_t = 0; climb_jump_y0 = a[1]; }
+            you_jumped = lonk_you_climbjump;
+            if (climb_jump_t >= 0 && lonk_climb == 1) {
+                static const float at[] = {0, 0.067f, 0.133f, 0.2f, 0.267f, 0.333f, 0.4f, 0.467f, 0.533f, 0.6f, 0.667f, 0.95f};
+                static const float up[] = {0, 0.10f, 0.25f, 0.62f, 1.51f, 2.35f, 3.15f, 3.71f, 4.01f, 4.08f, 4.02f, 3.98f};
+                climb_jump_t += lonk_dt;
+                int k = 0;
+                while (k < 10 && climb_jump_t > at[k + 1]) k++;
+                float u = fminf((climb_jump_t - at[k]) / (at[k + 1] - at[k]), 1.0f), want = climb_jump_y0 + up[k] + (up[k + 1] - up[k]) * u;
+                climb_vy = (want - a[1]) / fmaxf(lonk_dt, 1e-4f);
+                if (climb_jump_t >= 0.95f) climb_jump_t = -1;
+            } else climb_jump_t = -1;
+        } else climb_vy = fmaxf(climb_vy - LONK_GRAVITY * lonk_dt, -20.0f);
+        {   /* which climb he plays: the way he goes most (up and down over sideways), still under 0.15 m/s; a new one only
+               once it's held for 6 frames (speeds near the line flipped them) */
+            static int want_was, want_for;
+            float up_v = fabsf(climb_vy), side_v = climb_side_v;
+            /* (going both ways at once, the one he's in keeps on till the other is half as fast again: they flipped every
+               few frames, up, right, up, right, and looked like no climb at all, seen) */
+            int sideways = lonk_climb_clip == CLIMB_LEFT || lonk_climb_clip == CLIMB_RIGHT;
+            int side_wins = sideways ? side_v * 1.5f > up_v : side_v > up_v * 1.5f;
+            int want = lonk_climb != 1 ? CLIMB_UP : up_v < 0.15f && side_v < 0.2f ? CLIMB_STILL : !side_wins ? (climb_vy > 0 ? CLIMB_UP : CLIMB_DOWN) :
+                       (climb_side_dir > 0) != (lonk_climb_flip != 0) ? CLIMB_LEFT : CLIMB_RIGHT;
+            want_for = want == want_was ? want_for + (int)lonk_ticks : 0;
+            want_was = want;
+            /* held a quarter of a second before it switches (from hanging still: at once, nearly) */
+            if (want != lonk_climb_clip && (want_for >= (lonk_climb_clip == CLIMB_STILL ? 4 : 15) || lonk_climb != 1)) {
+                static const char *const ways[] = {"hanging still", "up", "down", "left", "right"};
+                lonk_climb_clip = want;
+                lonk_say("[survey] lonk: climbs %s (%.2f m/s up, %.2f sideways, leaning %.0f deg)\n", ways[want], climb_vy, climb_side_v * climb_side_dir, climb_tilt * 57.3f);
+            }
+            lonk_climb_speed = lonk_climb_clip == CLIMB_LEFT || lonk_climb_clip == CLIMB_RIGHT ? side_v : up_v;
+        }
+        float step = climb_vy * lonk_dt;
+        /* (climbing down, or dropping: not the 6 cm his climb jump settles back at its end, which found a ledge 18 m up and
+           stood him on it, stuck there when you went down: the log, 2026-11-06) */
+        if (step < 0 && (lonk_climb == 3 || lonk_climb_dir < 0) && climb_jump_t < 0) {   /* going down: the floor under his feet (flat: the wall's own face doesn't count) */
+            float ff[3] = {a[0], a[1] + 0.5f, a[2]}, ft[3] = {a[0], a[1] + step - 0.05f, a[2]}, fh[3], fn[3];
+            if (ray_cast(ff, ft, fh, fn) && fn[1] > 0.6f) {
+                a[1] = fh[1]; climb_vy = 0; lonk_climb = 0;
+                lonk_say("[survey] lonk: down off the wall, on the floor\n");
+            }
+        }
+        if (lonk_climb == 1 && climb_open >= 3 && lonk_climb_dir > 0 && a[1] > climb_from + 0.5f) {   /* (onto the top's floor, 1 m in: from his feet a floor ray found the wall's sloping face below it, tested) */
+            float top;
+            if (ray_height(a[0] - climb_n[0], a[2] - climb_n[1], a[1] + 3, a[1] - 0.5f, &top) && top > a[1]) climb_top = top;
+            else climb_top = a[1];
+            lonk_climb = 2; climb_vy = 0; climb_in = 0;
+        } else if (lonk_climb == 1 && climb_open >= 10 && !lonk_climb_test) {
+            /* no wall in front of him for a sixth of a second and not on his way up: on a leaning slab's thin top he was past
+               its edge, "climbing" down in the air 2.5 s (seen). A floor a metre in, about his height: over the top onto it;
+               none: he lets go */
+            float top;
+            if (ray_height(a[0] - climb_n[0], a[2] - climb_n[1], a[1] + 1.5f, a[1] - 1.0f, &top)) {
+                climb_top = fmaxf(top, a[1]); lonk_climb = 2; climb_vy = 0; climb_in = 0;
+                lonk_say("[survey] lonk: the wall's gone, onto the floor beyond it (%.1f m up)\n", top - a[1]);
+            } else {
+                lonk_climb = 0; climb_vy = 0;
+                lonk_say("[survey] lonk: the wall's gone, nothing beyond it: lets go\n");
+            }
+        }
+    }
+    if (lonk_climb) { no_gain = 0; lonk_no_gain = 0; }   /* (waiting below you on the wall isn't "no way to you") */
+#endif
+    float ground = ground_mode == GROUND_TRAIL || ground_mode == GROUND_TERRAIN ? trail_height(a[0], a[2], p[1]) : p[1];
+    static const char *ground_src;
+    ground_src = "footsteps";
+#if defined(TOTK_GAME_V143)
+    int feet_mode = 0;
+    if (ground_mode == GROUND_TERRAIN) {
+        /* He has feet: the floor is looked for from a step (0.7 m) above them down, so a cave roof or a boulder beside him
+           doesn't count. Lower floor and he falls; none within 60 m and he stays put (and gets lost, below). */
+        static float vy;
+        int snap = (lonk_kind == LONK_BEHIND && entering) || !isfinite(a[1]);
+        float feet = snap ? p[1] : a[1], h, up = 0;
+        feet_mode = 1;
+        float incoming = vy;
+        if (snap) vy = 0;
+        else if (lift_cut) {
+            float start[3] = {a[0], feet + 1.4f, a[2]}, end[3] = {a[0], feet + 2.75f, a[2]}, hit[3];
+            if (!ray_cast(start, end, hit, NULL)) {
+                if (!lonk_air) {
+                    lonk_air_vel[0] = lonk_air_vel[1] = 0;
+                    lonk_air = 1;
+                }
+                vy = 8.2f + .5f*LONK_GRAVITY*lonk_dt;
+            }
+        }
+        if (launch_dive) vy = LONK_DIVE_UP + 0.5f*LONK_GRAVITY*lonk_dt;
+        if (lonk_jump > 0 && !lonk_air && (lonk_gait == GAIT_JUMP || (dodge && lonk_gait == dodge))) {   /* up he goes, the way he was going */
+            vy = lonk_jump; feet += 0.06f; lonk_jump = 0; lonk_air = 1;
+            int going = moved < 2 && lonk_speed > 0.8f;   /* standing, he jumps on the spot (one step at take-off flew him past you) */
+            lonk_air_vel[0] = going ? mx / lonk_dt : 0; lonk_air_vel[1] = going ? mz / lonk_dt : 0;
+            /* on the go Link jumps higher (traced, yours: 0.64 m standing, 1.04 m running 5.6 m/s, 1.21 m sprinting 8 m/s,
+               same gravity): the take-off speed rises with his ground speed, 6.4 -> 8.2 -> 8.8 m/s */
+            if (dodge) {
+                lonk_air_vel[0] = launch[0]; lonk_air_vel[1] = launch[1];
+                vy += .5f*LONK_GRAVITY*lonk_dt;
+            }
+            if (!lonk_jump_aimed && vy == LONK_JUMP) {
+                float gv = hypotf(lonk_air_vel[0], lonk_air_vel[1]);
+                vy = gv < 5.6f ? LONK_JUMP + (8.16f - LONK_JUMP) * gv / 5.6f : fminf(8.16f + (8.8f - 8.16f) * (gv - 5.6f) / 2.4f, 8.8f);
+            }
+            if (lonk_jump_aimed) {   /* up a ledge: straight over it, at a run */
+                float jx = lonk_jump_to[0] - a[0], jz = lonk_jump_to[1] - a[2], jl = fmaxf(hypotf(jx, jz), 0.01f);
+                lonk_air_vel[0] = jx / jl * LONK_RUN; lonk_air_vel[1] = jz / jl * LONK_RUN;
+            }
+        }
+        /* deep water (the surface more than 1.2 m over the floor, looked for every 4 frames): he floats with the surface
+           at his chest, the way Link swims (his feet 1.4 m under it, as yours were) */
+        static float water_at;
+        static unsigned water_look, out_wait;
+        /* His climb already sets standing height. A pending swim offset used to fire
+           seconds later on the ledge, dropping him 1.5 m and forcing another climb. */
+        static float sink, was_sink;
+        static unsigned sink_wait;
+        if (lonk_climb) { lonk_swim = 0; water_look = out_wait = 0; plunge_time = 0; }
+        else if (lonk_dive || plunge_time > 0 || !(water_look = tick_down(water_look))) {
+            float wh, fh;
+            water_look = 4;
+            /* shallow water you walk through (a puddle, a stream) counted as deep: he floated 1.4 m under its surface, in
+               the ground with his head out (seen). Now the floor is looked for from half a metre over the surface and must
+               be 1.6 m under it; no floor within 60 m is still deep (the sea) */
+            int wet = water_surface(a[0], a[2], feet + (plunge_time > 0 ? 4.0f : 2.5f), feet - 4, &wh), bottom = wet && ray_floor(a[0], a[2], wh + 0.5f, wh - 60, &fh, NULL);
+            /* (and the surface at his feet to get in: it's looked for down to 4 m under them, and on a bridge over a river
+               he'd have counted as swimming and dropped to it) */
+            int deep = wet && (lonk_swim || wh > feet - 0.3f) && (!bottom || wh - fh > 1.6f);
+            if (deep != lonk_swim) lonk_say("[survey] lonk: %s (surface %.2f, floor %s%.2f, feet %.2f)\n", deep ? "in the water, swims" : "out of the water",
+                                           wet ? wh : 0.0f, bottom ? "" : "none ", bottom ? fh : 0.0f, feet);
+            if (lonk_swim && !deep && lonk_swim_sink < 0) out_wait = (unsigned)lonk_out_frames + 1;
+            if (deep) out_wait = 0;
+            /* into the water from a jump: the jump's over (it ends on landing, and water isn't one: he swam along in his
+               take-off pose 1.4 s, off a lily pad, the user) */
+            if (deep && !lonk_swim && lonk_emote_left > 1 && lonk_emote == GAIT_JUMP) lonk_emote_left = 1;
+            if (deep && lonk_dive && !lonk_swim && vy < 0) {
+                /* A previous swim may have left the 1.5 m stroke offset set.
+                   Both the held dive and tread use the unshifted anchor. */
+                sink = was_sink = lonk_swim_sink = 0; sink_wait = 0;
+                plunge_start = feet - wh;
+                plunge_depth = 3.1f;
+                plunge_time = 0.00001f;
+            }
+            if (plunge_time > 0) {
+                if (!deep) { plunge_time = 0; lonk_air = lonk_dive = 0; }
+                else if (bottom) plunge_depth = fminf(plunge_depth, fmaxf(1.4f, wh - fh - 0.35f));
+            }
+            lonk_swim = deep; water_at = deep ? wh : water_at;
+        }
+        if (lonk_climb) { feet += lonk_climb == 2 ? 0 : climb_vy * lonk_dt; vy = 0; lonk_air = 0; ground_src = "climbing"; h = feet; up = 1; }   /* (Link's climb, about) */
+        /* (a jump out of the water flies till he comes down into it again: from its top the swim pulled him back down, and
+           he never got out onto the bank; and not on the way up, where his feet start 1.4 m under the surface, seen) */
+        else if (plunge_time > 0) {
+            plunge_time += lonk_dt;
+            feet = water_at + plunge_y(plunge_time, plunge_start, plunge_depth);
+            if (plunge_time >= PLUNGE_DOWN) lonk_dive = 0;
+            if (plunge_time >= PLUNGE_END) { plunge_time = 0; lonk_air = 0; }
+            vy = 0; ground_src = "water"; h = feet; up = 1;
+        }
+        else if (lonk_swim && (lonk_dive || !lonk_air || (vy <= 0 && feet < water_at - 0.3f))) {
+            /* swimming, 0.5 m lower: his tree takes the root bone from a standing clip (so his runs don't drift), and the swim
+               clip's root is what puts the body in the water: at your height he swam in the air above it (seen) */
+            /* swimming, higher: his tree plays the swim clip's own root bones (the mod), which already put his body down in
+               it; at the tread's height he swam under the surface, 0.5 m higher still too low, 1.65 too high (seen) */
+            float want_sink = lonk_swim_gait == GAIT_SWIM ? -lonk_swim_lift : -lonk_tread_lift;
+            /* (from swim to tread and back the clip's root bones switch at once, so his height jumps too, when the game
+               shows the new clip: lonk_swim_delay frames after the switch is written. Eased, he sat at the wrong height
+               for a third of a second, seen; in the same frame, a quicker snap, seen) */
+            if (want_sink != sink && !sink_wait) sink_wait = lonk_swim_delay + 1;
+            if (sink_wait && !--sink_wait) sink = want_sink;
+            if (sink != was_sink && fabsf(feet - (water_at - 1.4f - was_sink)) < 0.3f) feet -= sink - was_sink;
+            was_sink = sink; lonk_swim_sink = sink;
+            feet += (water_at - 1.4f - sink - feet) * ease(0.1f); vy = 0; lonk_air = 0; ground_src = "water"; h = feet; up = 1;
+        } else if (lonk_dive && vy > -55 && !ray_floor(a[0], a[2], feet + 0.7f, feet - 60, &h, &up)) {
+            /* A deep lake may have no bottom in range. */
+            vy -= LONK_GRAVITY * lonk_dt; feet += vy * lonk_dt;
+            ground_src = "falling"; h = feet; up = 0;
+        } else if (ray_floor(a[0], a[2], feet + 0.7f, feet - 60, &h, &up)) {
+            ground_src = "ray";
+            /* out of the water: swimming, we held him the swim's height over a standing Link (the swim clip's own root
+               bones put his body down in the water); the frame the game shows his run clip, his body went up by that
+               (1.43 m in one frame, then fell back down: the observatory, 2026-11-07). So he drops by it then (not under
+               the floor) */
+            if (out_wait && !--out_wait) { feet = fmaxf(feet + lonk_swim_sink, h); vy = 0; lonk_say("[survey] lonk: out of the water, down %.2f m to his standing height\n", -lonk_swim_sink); }
+            /* walking, he follows the floor's average over 80 cm along his way: up stairs, easing onto each step on its
+               own, he went up in jerks (10 cm, then almost nothing, 7 times a second) and looked like he ran at a low
+               frame rate (tested). Averaged, a staircase is a ramp; a drop of more than half a metre still isn't */
+            float hs = h;
+            int glide = 0;
+            if (!lonk_air && lonk_speed > 0.5f && moved > 0.001f && moved < 2) {
+                /* only where the floor keeps going one way (stairs, a hill): over a rock (up, then down) the average
+                   sank his feet into it */
+                float ux = mx / moved, uz = mz / moved, hk[5], sum = 0;
+                int ok = 1, rises = 1, falls = 1;
+                for (int k = -2; k <= 2 && ok; k++) {
+                    if (!k) hk[2] = h;
+                    else ok = ray_height(a[0] + ux * 0.2f * k, a[2] + uz * 0.2f * k, h + 0.5f, h - 0.5f, &hk[k + 2]);
+                }
+                for (int k = 0; k < 5 && ok; k++) {
+                    sum += hk[k];
+                    if (k && hk[k] < hk[k - 1] - 0.03f) rises = 0;
+                    if (k && hk[k] > hk[k - 1] + 0.03f) falls = 0;
+                }
+                if (ok && (rises || falls)) hs = sum / 5;
+                glide = ok && (rises || falls) && fabsf(hs - feet) < 0.5f && fabsf(h - feet) < 0.5f;
+            }
+            if (glide) { feet += (hs - feet) * ease(0.3f); vy = 0; ground_src = "stairs"; }
+            else if (h < feet - 0.05f || (lonk_air && vy > 0)) {   /* (going up, uphill, his feet are near the ground but he's flying) */
+                /* is there a floor at his feet that the ray (from 0.7 m up) missed because it began inside the ground (he'd
+                   walked into a steep face)? Then he doesn't fall through it: back to the last place he stood (he fell 6 m
+                   into a hill that way, seen) */
+                float h_over, up_over;
+                if (!lonk_air && vy == 0 && isfinite(lonk_last_solid[0]) && ray_floor(a[0], a[2], feet + 1.5f, h + 0.3f, &h_over, &up_over) && h_over > feet - 0.6f && h_over < feet + 1.2f) {   /* (not a roof over his head) */
+                    static uint64_t said;
+                    if (frame - said > 120) lonk_say("[survey] lonk: into the ground (a floor %.2f m above his feet, his ray missed it), back to where he stood\n", h_over - feet);
+                    said = frame;
+                    a[0] = lonk_last_solid[0]; a[2] = lonk_last_solid[2]; feet = lonk_last_solid[1]; h = feet; lonk_v = 0;
+                    ground_src = "back out";
+                } else {
+                vy -= LONK_GRAVITY * lonk_dt;
+                if (bow_time && isfinite(bow_dy)) vy = fmaxf(-20.f, fminf(8.f, bow_dy / lonk_dt));
+                /* you're gliding: so is he (no paraglider of his own, his arms up anyway), sinking as fast as you do */
+                if (lonk_you_glide && vy < 0) vy = fmaxf(vy, fminf(fmaxf(player_climb, -6.0f), -1.5f));
+                feet = fmaxf(feet + vy * lonk_dt, h); ground_src = "falling"; if (feet == h) { vy = 0; ground_src = "ray"; } } }
+            else if (up < 0.6f) { ground_src = "steep"; vy = 0; }   /* a wall's face isn't a step: he doesn't climb it */
+            else { feet += (h - feet) * ease(0.3f); vy = 0; }
+        } else if (ray_floor(a[0], a[2], feet + 3, feet - 0.5f, &h, &up) && up > 0.6f) { feet = h; vy = 0; ground_src = "step up"; }   /* feet just under a mound */
+        else { ground_src = "none"; vy = 0; }
+        if (!lonk_air && vy == 0 && up > 0.6f && (!strcmp(ground_src, "ray") || !strcmp(ground_src, "stairs") || !strcmp(ground_src, "step up"))) {
+            lonk_last_solid[0] = a[0]; lonk_last_solid[1] = feet; lonk_last_solid[2] = a[2];
+        }
+        snprintf(lonk_src_now, sizeof lonk_src_now, "%s", ground_src);
+        lonk_falling = !strcmp(ground_src, "falling") && vy < 0 ? lonk_falling + (lonk_ticks ? lonk_ticks : 1) : 0;   /* (counts at least 1: in the air, > 0 means past the top) */
+        if (plunge_time <= 0 && (lonk_climb || lonk_swim || lonk_you_glide || (vy == 0 && strcmp(ground_src, "falling")))) lonk_dive = 0;
+        /* landed: the jump's over, back to you. On the frame his feet touch (that frame used to count as still falling, so
+           the next one went back to his take-off clip for a frame: "fall, jump, run" in the log after every jump) */
+        if (lonk_air && plunge_time <= 0 && vy == 0 && strcmp(ground_src, "falling")) {
+            lonk_air = 0;
+            if (dodge == GAIT_FLIP) recover = .24f;
+            if (dodge) { lonk_v = 0; mv[0] = mv[1] = 0; }
+            if (lonk_emote_left && lonk_emote == GAIT_JUMP) lonk_emote_left = 1;
+        }
+        int grounded = vy == 0 && (!strcmp(ground_src, "ray") || !strcmp(ground_src, "stairs") ||
+                                  !strcmp(ground_src, "step up")) && up > 0.45f;
+        contact_step(snap ? 0 : -incoming, speed_before, braking && !pushed_left, grounded && !lonk_sneak, hx, hz, frame, a);
+#if defined(TOTK_GAME_V143)
+        /* Once the string is taut, the line between the player's wrists
+           follows the shot. Pivot around his hips and use the existing
+           contact correction to keep both feet under the moving torso. */
+        static float bow_pitch;
+        int drawing = shot == GAIT_BOW_AIM || shot == GAIT_BOW_AIR_AIM;
+        int releasing = shot == GAIT_BOW_SHOOT || shot == GAIT_BOW_AIR_SHOOT;
+        float pitch = releasing ? bow_pitch : 0;
+        if (drawing) {
+            float cell[3], l[3], r[3];
+            int src;
+            for (int j = 0; j < 3; j++) cell[j] = 10 * floorf(p[j] / 10);
+            if (body_bone(0, 1, cell, frame, l, &src) && body_bone(0, 4, cell, frame, r, &src)) {
+                float span = hypotf(l[0]-r[0], l[2]-r[2]);
+                float height = r[1]-l[1], length = hypotf(span, height);
+                if (length > .68f && length < .92f && isfinite(span))
+                    pitch = fminf(.26f, fmaxf(-.22f, atan2f(height, span) - .025f));
+            } else pitch = bow_pitch;
+        }
+        bow_pitch += (pitch - bow_pitch) * ease(.23f);
+        if ((!shot && lonk_gait != GAIT_BOW_READY && lonk_gait != GAIT_BOW_CARRY) || lonk_swim || lonk_climb)
+            bow_pitch = 0;
+        if (fabsf(bow_pitch) > .004f && !foot_ik_off && contact.plant == 0) {
+            contact.lean += bow_pitch;
+            contact.back += .88f * sinf(bow_pitch);
+            contact.drop += .88f * (1 - cosf(bow_pitch));
+            contact.fx = hx;
+            contact.fz = hz;
+        }
+#endif
+        ground = feet;
+        /* lost for 3 s (5 m above or below you or 30 m away and not getting anywhere, 60 m away, stuck against something, or
+           nothing under him): he's back behind you. Up a staircase or off on a run of his own is fine. */
+        static unsigned lost;
+        float far = hypotf(p[0] - a[0], p[2] - a[2]);
+        const char *why = fabsf(feet - p[1]) > 5 && lonk_blocked > 30 ? "height" : (far > 30 && lonk_blocked > 30) || (far > 60 && lonk_kind != LONK_STAY) ? "far" : lonk_no_gain > 240 ? "no way to you" : !strcmp(ground_src, "none") ? "no floor" :
+                          stuck_seconds ? "stuck" : !lonk_air && feet < p[1] - 8 && !lonk_you_glide && player_climb > -2 ? "fell below you" : NULL;
+        lost = why ? lost + lonk_ticks : 0;
+        /* inside something: 5 or more of his body parts in it for half a second, off any wall and out of the water (in a
+           rock, his rays don't stop him: he ran about in one for 13 s and jumped 6 m out of its top, seen). Your Link never
+           had 5 in for even a third of a second */
+        static unsigned inside_ticks;
+        inside_ticks = lonk_parts_inside >= 5 && !lonk_climb && !lonk_swim ? inside_ticks + lonk_ticks : 0;   /* (lonk_buried: measured only, not trusted yet: it missed him in the slab, 2026-11-06) */
+        if (inside_ticks > 30) { lost = 999; why = "inside something"; inside_ticks = 0; }
+        if (lonk_you_moved && far > 10) { lost = 999; why = "you teleported"; }
+        if (lonk_you_moved) lonk_you_moved--;
+        if (lost > 180) {
+            lonk_say("[survey] lonk: lost (%s), back behind you\n", why);
+            lonk_stat_lost++;
+            float at[2];
+            spot_near(p, fx, fz, at);
+            a[0] = at[0]; a[2] = at[1]; ground = p[1]; vy = 0; lost = 0; lonk_climb = 0; climb_vy = 0;   /* (off any wall) */
+        }
+    }
+#endif
+    /* ease toward the new height (no pops when the nearest footstep changes); a teleport snaps */
+    if (!feet_mode && !(lonk_kind == LONK_BEHIND && entering) && isfinite(a[1]) && fabsf(ground - a[1]) < 30) ground = a[1] + (ground - a[1]) * 0.15f;
+    for (unsigned i = 0; i < stalker_count; i++) {
+        float y = ground;
+#if defined(TOTK_GAME_V143)
+        if ((lonk_gait == GAIT_RUN || lonk_gait == GAIT_WALK) && !lonk_air && lonk_body && !lonk_body_emote) {
+            float bob_loop = 0;
+            read_mem(lonk_body + 0x1e0, &bob_loop, sizeof bob_loop);
+            if (isfinite(bob_loop) && bob_loop >= 0 && bob_loop <= 1)
+                y += lonk_bob[0] * (lonk_gait == GAIT_WALK ? 0.5f : 1.0f) * (lonk_armed ? 1.25f : 1.0f) * fminf(lonk_speed / LONK_WALK, 1.0f) *
+                     -cosf(4 * 3.14159f * (bob_loop - lonk_bob[1]));
+        }
+#endif
+        if (lonk_trace && i == 0 && frame % 3 == 0) {   /* where the game has him (before we move him) vs where we put him */
+            float was[3] = {NAN, NAN, NAN};
+            read_mem(stalkers[i].actor + ACTOR_POS, was, sizeof was);
+            float loop = NAN, w = NAN, p_loop = NAN, p_rate = NAN;
+            uint32_t switches = 0;
+#if defined(TOTK_GAME_V143)
+            if (lonk_body) { read_mem(lonk_body + 0x1e0, &loop, 4); read_mem(lonk_body + 0x184, &w, 4); read_mem(lonk_body + 0xbc, &switches, 4); }
+            /* and your own body's Move slot: its rate and loop, to set his walk by yours */
+            uintptr_t pas = anim_state(player), ptable = pas ? read_ptr(pas + 0x20) : 0;
+            uint32_t pslots = 0;
+            if (pas) read_mem(pas + 0x18, &pslots, 4);
+            for (uint32_t k = 0; k < pslots && k < 4 && ptable; k++) {
+                uintptr_t slot = read_ptr(ptable + k * 0x48);
+                char cmd[16] = {0};
+                if (slot && read_mem(read_ptr(slot + 0x10), cmd, sizeof cmd - 1) && !strcmp(cmd, "Move")) {
+                    read_mem(slot + 0x1e0, &p_loop, 4); read_mem(slot + 0xd0, &p_rate, 4); break;
+                }
+            }
+#endif
+            fprintf(stderr, "[survey] trace: f=%llu %s gait=%d v=%.2f want=%.2f anchor=%.2f,%.2f,%.2f actor=%.2f,%.2f,%.2f player=%.2f,%.2f,%.2f loop=%.3f rate=%.2f sw=%x w=%.2f air=%d dt=%.1f/%.1f side=%.0f face=%.0f you: v=%.2f loop=%.3f rate=%.2f face=%.0f\n",
+                    (unsigned long long)frame, lonk_names[lonk_kind], lonk_gait, lonk_speed, lonk_v, a[0], ground, a[2], was[0], was[1], was[2], p[0], p[1], p[2], loop, lonk_rate,
+                    switches >> 16, w, lonk_air, lonk_dt * 1000, lonk_dt_wall * 1000, lonk_buddy_side,
+                    atan2f(face[0], face[1]) * 57.3f, player_speed, p_loop, p_rate, atan2f(fx, fz) * 57.3f);   /* faces: degrees, 0 = +z */
+        }
+#if defined(TOTK_GAME_V143)
+        if (lonk_trace && i == 0) {   /* raw, every frame, to lonk_trace.bin next to the log: his body animation slot and his model */
+            static FILE *bin;
+            if (!bin) {
+                char path[512];
+                snprintf(path, sizeof path, "%s/Library/Logs/MacNativeGames/lonk_trace.bin", getenv("HOME") ? getenv("HOME") : "/tmp");
+                bin = fopen(path, "wb");
+            }
+            static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
+            uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_model, 5);
+            uintptr_t as = anim_state(stalkers[i].actor), table = as ? read_ptr(as + 0x20) : 0, body = 0;
+            uint32_t slots = 0;
+            if (as) read_mem(as + 0x18, &slots, 4);
+            for (uint32_t k = 0; k < slots && k < 8 && table && !body; k++) {
+                uintptr_t slot = read_ptr(table + k * 0x48);
+                char cmd[16] = {0};
+                if (slot && read_mem(read_ptr(slot + 0x10), cmd, sizeof cmd - 1) && (!strcmp(cmd, "PauseMenuWait") || !strcmp(cmd, "UseItem"))) body = slot;
+            }
+            uintptr_t model = get_model ? get_model(stalkers[i].actor) : 0;
+            struct { uint64_t frame; float anchor[3], actor[3], player[3]; uint8_t slot[0x200], model[0x300]; } rec;
+            memset(&rec, 0, sizeof rec);
+            rec.frame = frame;
+            memcpy(rec.anchor, (float[3]){a[0], ground, a[2]}, 12);
+            read_mem(stalkers[i].actor + ACTOR_POS, rec.actor, 12);
+            memcpy(rec.player, p, 12);
+            if (body) read_mem(body, rec.slot, sizeof rec.slot);
+            if (model) read_mem(model, rec.model, sizeof rec.model);
+            if (bin) { fwrite(&rec, sizeof rec, 1, bin); fflush(bin); }
+        }
+#endif
+        if (ground_mode == GROUND_PHYSICS) read_mem(stalkers[i].actor + ACTOR_POS + 4, &y, sizeof y);   /* keep its own height */
+        /* swimming, tilted head up (about his right side), eased in and out */
+        static float tilt;
+        /* (and on a wall, leaning in with it: head forward, so the other way) */
+        tilt += ((lonk_swim && lonk_swim_gait == GAIT_SWIM ? lonk_swim_pitch * 0.01745f : 0) - tilt) * ease(0.1f);
+        if (lonk_climb || fabsf(climb_tilt) > 0.001f) tilt = -climb_tilt;
+        float tc = cosf(tilt - contact.lean), ts = sinf(tilt - contact.lean);
+        /* clip cuts onto and off a wall: the climb clips sit in another branch of his tree than the ground ones, so the game
+           cuts between them (no blend) and his body jumped on his actor: onto a wall his waist dropped 0.31 m and 0.20 m
+           back, every time (16 of 16, `lens.py switches`); off it up to 0.3 m up/forward. On the frame the new clip shows
+           (2 after the switch), he's drawn that much the other way, and it eases out in ~0.2 s: no pop. The waist's place
+           on his actor in each clip: climbing (-0.06 right, 0.67 up, -0.11 forward), standing (0, 0.98, 0.09); before the
+           cut it's read off his drawn body (the frame before, so the old clip's for sure) */
+        {
+            static int pop_gait = -1, pop_wait, pop_into;
+            static float pop_rel[2][3]; static uint64_t pop_rel_at[2];
+            float wb[3], ap[3], cl[3]; int from;
+            if (read_mem(stalkers[i].actor + ACTOR_POS, ap, sizeof ap)) {
+                for (int r = 0; r < 3; r++) cl[r] = 10 * floorf(ap[r] / 10);
+                if (body_bone(1, 12, cl, frame, wb, &from)) {
+                    memcpy(pop_rel[0], pop_rel[1], sizeof pop_rel[0]); pop_rel_at[0] = pop_rel_at[1];
+                    for (int r = 0; r < 3; r++) pop_rel[1][r] = wb[r] - ap[r];
+                    pop_rel_at[1] = frame;
+                }
+            }
+            int climbing = lonk_gait == GAIT_CLIMB;
+            if (pop_gait >= 0 && (pop_gait == GAIT_CLIMB) != climbing && lonk_pop_frames >= 0) { pop_wait = lonk_pop_frames; pop_into = climbing;   /* (counted from here: measured, +1 was a frame late) */ }
+            pop_gait = lonk_gait;
+            const float *pr = pop_rel[0];
+            if (pop_wait && !--pop_wait && pop_rel_at[0] + 3 > frame && hypotf(pr[0], pr[2]) < 0.5f && pr[1] > 0.4f && pr[1] < 1.2f) {   /* (a sane read: on his actor, not from before a jump) */
+                static const float rel_of[2][3] = {{0, 0.98f, 0.09f}, {-0.06f, 0.67f, -0.11f}};   /* (standing, climbing: right, up, forward) */
+                const float *q = rel_of[pop_into];
+                float after[3] = {q[0] * hz + q[2] * hx, q[1], -q[0] * hx + q[2] * hz};
+                for (int r = 0; r < 3; r++) lonk_pop[r] += pop_rel[0][r] - after[r];
+                lonk_say("[survey] lonk: clip cut %s a wall, drawn %+.2f %+.2f %+.2f m off (waist was %+.2f %+.2f %+.2f on him), easing out\n", pop_into ? "onto" : "off", lonk_pop[0], lonk_pop[1], lonk_pop[2], pr[0], pr[1], pr[2]);
+            }
+            if (fabsf(lonk_pop[0]) + fabsf(lonk_pop[1]) + fabsf(lonk_pop[2]) > 1.0f) lonk_pop[0] = lonk_pop[1] = lonk_pop[2] = 0;   /* (never a big one: a wrong read) */
+        }
+        float matrix[12] = {hz,  -hx * ts, hx * tc, a[0] + lonk_pop[0],
+                            0,   tc,       ts,      y - fik_drop + lonk_pop[1],   /* (lowered on slopes: foot IK) */
+                            -hx, -hz * ts, hz * tc, a[2] + lonk_pop[2]};
+        if (lonk_gait == GAIT_FLIP) {
+            float phase = 0;
+            if (lonk_body && read_mem(lonk_body+0x1e0, &phase, 4) && isfinite(phase))
+                matrix[7] += flip_offset(dodge_age > .01f ? phase + lonk_dt*1.6f : 0);
+        }
+        matrix[3] -= hx*contact.back;
+        matrix[7] -= contact.drop;
+        /* The standing root removes horizontal clip travel (over 3 m on
+           Squat_Step_F) but also its vertical motion. Restore the height
+           from the legs as the poses blend. Leave the anchor on the floor. */
+        static float squat_drop, last_fit, hop_blend;
+        if ((lonk_gait >= GAIT_LOW && lonk_gait <= GAIT_RIGHT) || lonk_gait == GAIT_FLIP_LAND) sneak_release = .32f;
+        else sneak_release = fmaxf(0, sneak_release-lonk_dt);
+        if (sneak_release > 0 && !lonk_air && !lonk_climb && !lonk_swim) {
+            float fit = frame - sneak_fit_frame <= 3 ? sneak_fit :
+                        lonk_gait == GAIT_LOW ? .54f : lonk_gait >= GAIT_LOW && lonk_gait <= GAIT_STEP ? .31f : 0;
+            float delta = fminf(.055f, fmaxf(-.065f, fit-last_fit));
+            last_fit = fit;
+            float limit = 4.8f * lonk_dt;
+            float next = fmaxf(0, fminf(.55f, fit+delta));
+            if (lonk_gait >= GAIT_LOCK && lonk_gait <= GAIT_RIGHT) {
+                /* Guard roots already lower the waist (shield about 6 cm,
+                   sword and shield 15 cm). Follow the stance, not each
+                   passing foot as the legs trade places. */
+                float lowered = lonk_twin && lonk_shield ? (lonk_armed ? .15f : .06f) : 0;
+                next = squat_drop + ease(.18f)*(fmaxf(0, fit-lowered)-squat_drop);
+                limit = 1.35f*lonk_dt;
+            } else if (lonk_gait == GAIT_STEP) {
+                /* Both toes leave the floor and trade places. Inferring height
+                   from the lower one gave him two false peaks on take-off.
+                   Use the step's clock and a single rise, float and landing. */
+                float phase = 0;
+                if (!lonk_body || !read_mem(lonk_body+0x1e0, &phase, 4) || !isfinite(phase) || step_age < .04f)
+                    phase = 0;
+                next = step_drop(phase);
+                limit = 2.55f * lonk_dt;
+                hop_blend = .12f;
+            } else if (hop_blend > 0) {
+                hop_blend -= lonk_dt;
+                limit = 1.6f * lonk_dt;
+            }
+            squat_drop += fminf(limit, fmaxf(-limit, next-squat_drop));
+            matrix[7] -= squat_drop * fminf(1, sneak_release/.10f);
+        } else squat_drop = last_fit = hop_blend = 0;
+        /* The stationary bow root removes stride travel, including the
+           rise between footfalls. Follow his ankle separation, not the
+           arm clock, which loops independently once the string is taut. */
+        static float rise, sway, previous_split;
+        static uint64_t split_frame;
+        float up_step = 0, side_step = 0;
+        if (lonk_gait >= GAIT_BOW_CARRY && lonk_gait <= GAIT_BOW_SHOOT &&
+            (bow_legs == GAIT_WALK || bow_legs == GAIT_RUN ||
+             (bow_legs >= GAIT_ADVANCE && bow_legs <= GAIT_RIGHT)) && !lonk_air) {
+            float l[3], r[3], cell[3] = {0};
+            int src;
+            if (body_bone(1, 8, cell, frame, l, &src) && body_bone(1, 9, cell, frame, r, &src)) {
+                float split = l[1] - r[1];
+                float lead = frame == split_frame + 1 ? fminf(.10f, fmaxf(-.10f, split-previous_split)) : 0;
+                previous_split = split;
+                split_frame = frame;
+                int lateral = bow_legs == GAIT_LEFT || bow_legs == GAIT_RIGHT;
+                float phase = fminf(1, fmaxf(-1, (split + lead) / (lateral ? .185f : .405f)));
+                float weight = bow_legs == GAIT_WALK ? .45f : 1;
+                up_step = weight * (lateral ? .102f - .079f * phase * phase : .089f - .134f * phase * phase);
+                side_step = weight * .013f * phase;
+            }
+        }
+        rise += fminf(1.55f*lonk_dt, fmaxf(-1.55f*lonk_dt, up_step-rise));
+        sway += (side_step-sway)*ease(.55f);
+        matrix[7] += rise;
+        matrix[3] += hz*sway;
+        matrix[11] -= hx*sway;
+        for (int r = 0; r < 3; r++) lonk_pop[r] *= 1 - ease(0.2f);
+        /* forceSetMatrix's flags: with 0 the game takes every frame as a teleport and resets his cloth, so his ponytail hung
+           still (tested: "mine bounces"); with 1 it moves with him. A real jump (over a metre in a frame: popping back
+           behind you, a respawn) still goes as a teleport, or his hair would whip across with him. (The menu's own
+           set-transform, 0x2ba758, didn't put him where asked: he stood on a boulder metres away.) */
+        static float placed[2];
+        int jumped = hypotf(a[0] - placed[0], a[2] - placed[1]) > 1.0f;
+        placed[0] = a[0]; placed[1] = a[2];
+        if (jumped) lonk_teleports++;
+        survey_force((void *)stalkers[i].actor, matrix, jumped ? 0 : 1);
+    }
+    a[1] = ground;
+    if (frame % 60 == 0) {
+        float rh = NAN, th = NAN;
+#if defined(TOTK_GAME_V143)
+        ray_height(a[0], a[2], p[1] + 10, p[1] - 50, &rh); terrain_height(a[0], a[2], p[1] + 2, &th);
+#endif
+        lonk_say("[survey] lonk: frame=%llu %s ground=%s (%s) dist=%.2f y=%.2f player_y=%.2f ray=%.2f terrain=%.2f at %.2f,%.2f\n",
+                (unsigned long long)frame, lonk_names[lonk_kind], ground_names[ground_mode], ground_src, hypotf(p[0] - a[0], p[2] - a[2]), ground,
+                p[1], rh, th, a[0], a[2]);
+    }
+}

@@ -88,13 +88,13 @@ None of this is promised, it's what I'm working toward.
 
 ## What I built
 
-Only my own code is here: a patch for the MacNativeGames runtime, plus notes. No game files, keys or extracted game
+Only my own code is here: runtime sources, an integration patch and tools. No game files, keys or extracted game
 data. You need your own legally dumped copy of the game, like the port itself does.
 
-- `patches/lonk.patch`: the changes to `games/totk/runtime/world_survey.c` and `game_version.h`: spawning, dressing,
-  animation, the raycasts, the brain, the hot reload, and a crash fix for spawned shop mannequins.
+- [src/](src/): the C runtime. See [Runtime layout](#runtime-layout).
+- `patches/lonk.patch`: the ordered includes in `world_survey.c` and address definitions in `game_version.h`.
 - `patches/BASE_COMMIT`: the MacNativeGames commit the patch applies to.
-- `apply.sh`: applies the patch to a MacNativeGames checkout.
+- `apply.sh`: applies the patch and copies the modules into `games/totk/runtime/lonk/`.
 - `mod/make_mod.py`: builds his animation mod from your own game files (nothing from the game is in this repo).
 - `tools/plugin.sh`: builds his code as a hot-reload plugin (see below).
 - `tools/lonk_panel.swift`: a floating control panel (see below).
@@ -162,7 +162,7 @@ swiftc -O tools/lonk_panel.swift -o lonk_panel
 ### Changing him without rebuilding the app
 
 Rebuilding the app takes minutes. Start the test session with `TOTK_LONK_PLUGIN=<path>/lonk.dylib` as well, then after
-each change to `world_survey.c` run `tools/plugin.sh /path/to/MacNativeGames <MacNativeGames build> <path>/lonk.dylib`
+each change to the installed or linked runtime run `tools/plugin.sh /path/to/MacNativeGames <MacNativeGames build> <path>/lonk.dylib`
 (about a second). The running game picks it up within half a second and swaps his code without a restart. He doesn't
 even notice: his state (where he is, his mood, his clothes) carries over, variable by variable. `survey reload` forces a
 reload.
@@ -191,6 +191,33 @@ reload.
 - With the mod installed, the inventory Link's "holding items up" pose plays a walk instead.
 - With the mod installed, the inventory Link runs, sprints, celebrates, startles or eats in the pause menu when you hold
   a weapon.
+
+## Runtime layout
+
+Both the app and plugin compile `world_survey.c` as one translation unit. Its include order keeps static helpers visible and preserves the `KEEP` variables used for hot reload. Compile only the entry point.
+
+| Module | What to look for |
+| --- | --- |
+| [state.c](src/state.c) | Shared state, initialization, spawning and trails |
+| [physics.c](src/physics.c) | Engine calls, raycasts and actor queries |
+| [body.c](src/body.c) | Bones, foot IK, pose diagnostics and input probes |
+| [animation.c](src/animation.c) | Dive paths, inspection commands, animation slots and moods |
+| [gear.c](src/gear.c) | Placement, dressing, weapon links and draw state |
+| [combat.c](src/combat.c) | Arrows, fuse, duel contacts and movement helpers |
+| [step.c](src/step.c) | The complete per-frame `lonk_step` function |
+| [recorder.c](src/recorder.c) | Frame capture, marks and alarms |
+| [survey.c](src/survey.c) | Commands, tick dispatch and plugin reload |
+
+Re-running `./apply.sh /path/to/MacNativeGames` accepts identical sources. If the directory differs, review and move it aside first. For development with sibling checkouts, replace the installed copy after saving any edits with a symlink from `games/totk/runtime/lonk` to `../../../../lonk/src`. Touch `games/totk/runtime/world_survey.c` before incremental app builds so Make sees module edits. The plugin script always recompiles.
+
+Publish module edits directly in `src/`. For glue changes, run from the Lonk checkout with MacNativeGames alongside it.
+
+```sh
+git -C ../MacNativeGames diff "$(cat patches/BASE_COMMIT)" -- \
+  games/totk/runtime/game_version.h games/totk/runtime/world_survey.c > patches/lonk.patch
+git -C ../MacNativeGames apply --check --reverse ../lonk/patches/lonk.patch
+git diff --check
+```
 
 ## License
 
