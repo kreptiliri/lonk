@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds Lonk's RomFS mod from your own game files: his walk, run, sprint and his emotes.
+"""Builds Lonk's RomFS mod from your own game files: his animations and arrow pool.
 
 The inventory Link (PouchPlayer) has one full-body animation command, the pause menu's PauseMenuWait. Its tree starts
 with a selector on the ASB blackboard int "HoldAnimationType" (the weapon he holds in the menu): 1 to 5 go to the weapon
@@ -11,8 +11,8 @@ carrying him around (below). Adding new commands or nodes to the ASB crashes the
 (Side effect: with the mod installed, the inventory Link walks, runs, sprints, celebrates or falls when you hold a
 weapon in the menu.)
 
-Nothing from the game is in this repo. The script reads AS/PouchPlayer.root.asb.zs and the zstd dictionaries from the RomFS
-that MacNativeGames prepared (extracted/v143/romfs: romfs.bin + index.json), edits it with dt-12345's ASB tool, and writes
+Nothing from the game is in this repo. The script reads AS/PouchPlayer.root.asb.zs and Pack/Actor/PouchPlayer.pack.zs from the RomFS
+that MacNativeGames prepared (extracted/v143/romfs: romfs.bin + index.json), edits the tree with dt-12345's ASB tool, and writes
 a mod folder for TOTK_ROMFS_MODS, then runs MacNativeGames' make_mod_manifest.py on it.
 
 usage: make_mod.py <MacNativeGames checkout> <extracted/v143/romfs folder> <dt-12345/asb checkout> <output mod folder>
@@ -170,6 +170,42 @@ def sarc(blob):
         at = names + (attributes & 0xffff) * 4
         files[blob[at:blob.index(b'\0', at)].decode()] = blob[data_start + start:data_start + end]
     return files
+
+
+def arrow_pool(read, dictionaries, out):
+    """Allow several of his shots in flight. Keep the menu scene for idle arrows."""
+    path = 'Pack/Actor/PouchPlayer.pack.zs'
+    dictionary = zstandard.ZstdCompressionDict(dictionaries['pack.zsdic'])
+    pack = zstandard.ZstdDecompressor(dict_data=dictionary).decompress(read(path), max_output_size=1 << 26)
+    params = sarc(pack)['Component/ShooterParam/PouchPlayer.game__component__ShooterParam.bgyml']
+    # Edit only the two existing BYML integer values, preserving archive layout.
+    def word(offset):
+        return struct.unpack_from('<I', params, offset)[0]
+
+    def field(node, key, kind):
+        if params[node] != 0xc1:
+            raise ValueError('expected shooter parameter dictionary')
+        for i in range(word(node) >> 8):
+            entry = node + 4 + 8 * i
+            table = word(4)
+            name = table + word(table + 4 + 4 * (word(entry) & 0xffffff))
+            if params[name:params.index(b'\0', name)] == key and params[entry + 3] == kind:
+                return entry + 4
+        raise ValueError(f'missing shooter parameter {key}')
+
+    settings = word(field(word(12), b'ShootableActorSettings', 0xc0))
+    if params[:4] != b'YB\x07\x00' or word(settings) != 0x1c0 or params[settings + 4] != 0xc1 or pack.count(params) != 1:
+        raise ValueError('unexpected PouchPlayer shooter layout')
+    actor = word(settings + 8)
+    edited = bytearray(params)
+    for key in (b'CreateNumOnInitialization', b'MaxActors'):
+        offset = field(actor, key, 0xd1)
+        if word(offset) != 1:
+            raise ValueError('unexpected arrow pool size')
+        struct.pack_into('<I', edited, offset, 6)
+    target = out / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(zstandard.ZstdCompressor(level=16, dict_data=dictionary).compress(pack.replace(params, edited)))
 
 
 def main():
@@ -605,6 +641,7 @@ def main():
     AsbFile.from_dict(doc).to_binary(str(work) + '/')
     edited = (work / 'PouchPlayer.root.asb').read_bytes()
 
+    arrow_pool(read, dictionaries, out)
     target = out / ASB
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(zstandard.ZstdCompressor(level=16, dict_data=zs).compress(edited))
