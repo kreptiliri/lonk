@@ -628,8 +628,14 @@ def main():
     nodes[179]['Body'] = dict(nodes[311]['Body'], **{'Start Frame': 22.0})
     nodes[172]['Body']['Frame Controls'] = [179]
     nodes[351]['Node Type'] = 'SkeletalAnimation'
-    nodes[351]['Body'] = dict(nodes[266]['Body'], Animation='Fall_Loop')
-    for t, i in enumerate((351, 247, 173, 177), 3047):
+    # Bow_Move_Run_Upper drives both roots in the bow blend. At rest
+    # use the standing bow pose under the usual stationary root instead.
+    # Share the existing fall clip with the airborne bow's lower body.
+    if nodes[248]['Body'].get('Animation') != 'Fall_Loop':
+        sys.exit('missing fall clip for airborne bow')
+    nodes[351]['Body'] = dict(nodes[266]['Body'], Animation='A_Pose_Bow_Wait')
+    root['Body']['Child Nodes'].insert(-1, {'Condition': 33, 'Node Index': 351})
+    for t, i in enumerate((248, 247, 173, 177), 3047):
         squat['Body']['Child Nodes'].insert(-1, {'Condition Min': t - 0.5, 'Condition Max': t + 0.5, 'Node Index': i})
     # every clip his tree names must be one of Link's (a missing one plays nothing: he freezes in his last pose)
     anims = b''.join(zstandard.ZstdDecompressor(dict_data=zs).decompress(read(f'Model/{f}.anim.bfres.zs'), max_output_size=1 << 28)

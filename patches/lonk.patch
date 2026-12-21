@@ -26,7 +26,7 @@ index 9179e3c..95d94aa 100644
  #endif
  #ifndef GAME_NAME
 diff --git a/games/totk/runtime/world_survey.c b/games/totk/runtime/world_survey.c
-index c05d6c3..f5c42b7 100644
+index c05d6c3..f37c0a9 100644
 --- a/games/totk/runtime/world_survey.c
 +++ b/games/totk/runtime/world_survey.c
 @@ -5,7 +5,10 @@
@@ -360,7 +360,7 @@ index c05d6c3..f5c42b7 100644
      survey_enabled = 1;
      fprintf(stderr, "[survey] enabled: test profile, game frame-end commands, original forceSetMatrix\n");
  }
-@@ -282,66 +553,7510 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
+@@ -282,66 +553,7659 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
                  tag, status, (unsigned long long)frame, (unsigned long long)actor, xyz[0], xyz[1], xyz[2]);
      else fprintf(stderr, "[survey] tag=%s status=%s frame=%llu actor=0\n", tag, status, (unsigned long long)frame);
  }
@@ -2635,7 +2635,7 @@ index c05d6c3..f5c42b7 100644
 +
 +static float lonk_winding, heavy_jump_rate;
 +static int lonk_body_emote;   /* his body slot is playing the UseItem command (an emote, his take-off) */
-+static KEEP int lonk_pose = -1, lonk_cling;   /* "survey lonk pose <swim|fastswim|tread|climb|cling|climbdown|climbleft|climbright|glide|swing|bowwalk|bowair|off>": play that loop where he stands (cling: 1 hanging still, 2 to 4 down, left, right) */
++static KEEP int lonk_pose = -1, lonk_cling;   /* "survey lonk pose <swim|fastswim|tread|climb|cling|climbdown|climbleft|climbright|glide|swing|bowidle|bowwalk|bowair|off>": play that loop where he stands (cling: 1 hanging still, 2 to 4 down, left, right) */
 +static int lonk_pose_left;   /* (frames the pose has left) */
 +static int lonk_you_glide;   /* your body plays a glide (the paraglider) */
 +static int lonk_equip_clip;   /* the mod's draw/put away clip: 21 sword, 22 two-hander, 23 spear out; 24 two-hander, 25 spear, else sword away */
@@ -2668,6 +2668,8 @@ index c05d6c3..f5c42b7 100644
 +        hold[gait] = gait >= GAIT_BOW_AIR_LOAD ? 29 + gait - GAIT_BOW_AIR_LOAD : gait >= GAIT_BOW_CARRY ? 27 + gait - GAIT_BOW_CARRY :
 +                     gait >= GAIT_HEAVY_WIND ? 20 : gait >= GAIT_CHARGE_L_FWD ? 19 : gait >= GAIT_CHARGE_FWD ? 18 : guard ? (lonk_armed ? 17 : 16) : 14;
 +    }
++    /* The running bow layer moves his root even if the legs are idle. */
++    if (gait == GAIT_BOW_CARRY && bow_legs == GAIT_IDLE) hold[gait] = 33;
 +    /* The arm draw is a one-shot. Keep its progress through landing,
 +       then change just the arm layer before the 24-frame clip wraps. */
 +    static float draw_age;
@@ -2844,12 +2846,13 @@ index c05d6c3..f5c42b7 100644
 +        /* the rate Link's own tree plays them at (its frame controllers: walk 0.9, run 1.5, sprint 1.75), scaled by how fast he goes
 +           against Link's own speeds; matching his steps to the ground instead came out at 1.1 to 1.2, which looked a bit
 +           slow. Everything else at 1, as in the Player's tree (the take-off too: Nml_Wait_Jump has no frame controller) */
-+        int moving = !emote_cmd && (waiting ? lonk_gait : gait) >= GAIT_WALK && (waiting ? lonk_gait : gait) <= GAIT_DASH;
 +        int shown = waiting ? lonk_gait : gait;
++        int pace = shown == GAIT_BOW_CARRY ? bow_legs : shown;
++        int moving = !emote_cmd && pace >= GAIT_WALK && pace <= GAIT_DASH;
 +        /* on the wall: his climb as fast as he goes that way (half at least), hanging still at Link's own rate */
 +        float climb_rate = climb_jump_t >= 0 ? 1.0f : lonk_climb == 1 && lonk_climb_clip != CLIMB_STILL ? fmaxf(lonk_climb_speed / 1.2f, 0.5f) : 1.0f;
-+        float rate = shown == GAIT_SWIM ? fminf(fmaxf(speed / 2.5f, 0.8f), 2.0f) : !moving ? (shown == GAIT_CLIMB ? climb_rate : 1.0f) : shown == GAIT_WALK ? fminf(fmaxf(0.9f * speed / LONK_WALK, 0.5f), 2.0f) :
-+                     fminf(fmaxf(shown == GAIT_DASH ? 1.75f * speed / LONK_SPRINT : 1.5f * speed / LONK_RUN, 1.0f), 2.5f);   /* never slow motion */
++        float rate = shown == GAIT_SWIM ? fminf(fmaxf(speed / 2.5f, 0.8f), 2.0f) : !moving ? (shown == GAIT_CLIMB ? climb_rate : 1.0f) : pace == GAIT_WALK ? fminf(fmaxf(0.9f * speed / LONK_WALK, 0.5f), 2.0f) :
++                     fminf(fmaxf(pace == GAIT_DASH ? 1.75f * speed / LONK_SPRINT : 1.5f * speed / LONK_RUN, 1.0f), 2.5f);   /* never slow motion */
 +        /* Same clip, different clocks: in two paired dives his head passed waist
 +           height at 0.62 s, the player's at 0.34 s. Only accelerate the dive. */
 +        if (aiming && hold[gait] != 32) rate = 1.25f;
@@ -3602,8 +3605,134 @@ index c05d6c3..f5c42b7 100644
 +    return (unsigned)index < count ? index : -1;
 +}
 +
++/* The bow's material normally goes through inventory selection. Create
++   a separate attachment with a private watcher instead. */
++static struct {
++    uintptr_t watcher, arrow;
++    uint64_t requested;
++    char name[64];
++} arrow_fuse;
++
++static uintptr_t arrow_component(uintptr_t actor) {
++    uintptr_t components = read_ptr(actor + 0x228);
++    uintptr_t c = components ? read_ptr(components + 0x440) : 0;
++    return c && read_ptr(c + 0x18) == actor ? c : 0;
++}
++
++static uintptr_t arrow_material(uintptr_t c) {
++    uintptr_t link = c ? read_ptr(c + 0x130) : 0;
++    return link ? eu_link_actor(link - 0x20, 0) : 0;
++}
++
++/* Only mirror the live material link on the player's prepared normal
++   arrow. Never pass the source actor, handle or inventory to creation. */
++static void arrow_selection(uintptr_t player, char name[64]) {
++    name[0] = 0;
++    uintptr_t eu = pouch_eu(player), shooter;
++    unsigned count;
++    uint32_t key, index;
++    if (!eu || !read_mem(eu + 0x3ef8, &key, 4) || key != ARROW_KEY ||
++        !read_mem(eu + 0x3efc, &index, 4)) return;
++    uintptr_t pool = arrow_pool(player, &shooter, &count);
++    if (!pool || index >= count) return;
++    uintptr_t slot = pool + index * 0xf8;
++    if (arrow_state(slot) != 1) return;
++    uintptr_t actor = eu_link_actor(slot, 0);
++    uintptr_t part = actor ? arrow_material(arrow_component(actor)) : 0;
++    char item[64];
++    uintptr_t components = part ? read_ptr(part + 0x228) : 0;
++    if (!components || !read_ptr(components + 0x120) || !actor_name_at(part, item) ||
++        !strncmp(item, "Enemy_", 6) || !strncmp(item, "Player", 6) || !strcmp(item, "PouchPlayer")) return;
++    snprintf(name, 64, "%s", item);
++}
++
++static bool arrow_blast_clear(const char *item, const float start[3], const float v[3], float speed, const float you[3]) {
++    /* Secondary effects may reach the player even if the shaft misses.
++       Skip nearby terrain impacts for common area-effect attachments. */
++    if (strcmp(item, "BombFruit") && strcmp(item, "FireFruit") && strcmp(item, "ElectricalFruit") &&
++        strcmp(item, "IceFruit") && strncmp(item, "Item_Chuchu", 11) && strncmp(item, "Item_Ore_", 9)) return true;
++    float end[3], hit[3];
++    for (int i = 0; i < 3; i++) end[i] = start[i] + v[i] * (12.f / speed);
++    return !ray_cast(start, end, hit, NULL) || arrow_distance(hit, you) > 8.f;
++}
++
++static void arrow_copy_material(uintptr_t player, uintptr_t arrow, const char *name, uint64_t frame) {
++    static const uint32_t w_init[] = {0xaa0003e8, 0xaa0003e9, 0xb900081f, 0xaa0003ee, 0xb000eeea};
++    static const uint32_t w_bool[] = {0xa9bc7bfd, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0x910003fd};
++    static const uint32_t w_create[] = {0xa9ba7bfd, 0xa9016ffc, 0x910003fd, 0xa90267fa, 0xa9035ff8};
++    static const uint32_t w_take[] = {0xa9bd7bfd, 0xa90157f6, 0xa9024ff4, 0x910003fd, 0xaa0003f5};
++    static const uint32_t w_cancel[] = {0xf9400008, 0xb5000068, 0x52800020, 0xd65f03c0, 0xd10143ff};
++    static const uint32_t w_attach[] = {0xd10143ff, 0xa9017bfd, 0xf90013f7, 0xa90357f6, 0xa9044ff4};
++    static const uint32_t w_clear[] = {0xa9bb7bfd, 0xf9000bf9, 0xa9025ff8, 0xa90357f6, 0xa9044ff4};
++    static const uint32_t w_set[] = {0xaa0103e8, 0x52800029, 0x1ac22121, 0xaa0803e2, 0x141c6b2b};
++    void (*init)(void *) = game_fn(0x1b809ec, w_init, 5);
++    void (*set_bool)(void *, const char **, const uint8_t *) = game_fn(0xc32658, w_bool, 5);
++    spawn_create_fn create = game_fn(0x599670, w_create, 5);
++    bool (*take)(uintptr_t *, void *, int, uintptr_t) = game_fn(0x19682f8, w_take, 5);
++    void (*cancel)(uintptr_t *, bool) = game_fn(0x97df04, w_cancel, 5);
++    void (*attach)(uintptr_t, void *, bool) = game_fn(0x1d1ee5c, w_attach, 5);
++    void (*clear)(void *) = game_fn(0x1aff9c, w_clear, 5);
++    void (*set_transform)(uintptr_t, void *, int) = game_fn(0x2ba758, w_set, 5);
++    if (!init || !set_bool || !create || !take || !cancel || !attach || !clear || !set_transform) return;
++    uintptr_t *watch = &arrow_fuse.watcher;
++    if (*watch && (arrow != arrow_fuse.arrow || strcmp(arrow_fuse.name, name) || frame - arrow_fuse.requested > 120)) {
++        cancel(watch, true);
++        *watch = 0;
++        arrow_fuse.arrow = 0;
++    }
++    if (!arrow || !*name) { arrow_fuse.arrow = 0; return; }
++    uintptr_t c = arrow_component(arrow);
++    uintptr_t drawn = c ? read_ptr(c + 0x40) : 0;
++    if (!drawn || read_ptr(c + 0x30) != drawn || read_ptr(drawn + 0x18) != arrow ||
++        read_ptr(drawn + 0x50) != c) return;
++    if (!*watch) {
++        if (arrow_fuse.arrow == arrow && !strcmp(arrow_fuse.name, name) && frame - arrow_fuse.requested < 30) return;
++        uintptr_t manager = read_ptr(read_ptr(survey_main + 0x395e008));
++        struct spawn_create_arg arg = {0};
++        if (!manager || !read_mem(arrow + ACTOR_POS, arg.position, 12) || !valid_xyz(arg.position)) return;
++        arg.rotation[0] = arg.rotation[4] = arg.rotation[8] = 1;
++        arg.scale[0] = arg.scale[1] = arg.scale[2] = 1;
++        arg.name = "";
++        arg.flags48[0] = arg.flags48[6] = arg.flags48[7] = 1;
++        arg.transform_flags = 1;
++        uint64_t request[0x1980 / 8] = {0};
++        init(request);
++        arg.blackboard_info = request + 1;
++        const char *key = "Attachment_IsCreatedAsAttachment";
++        uint8_t yes = 1, no = 0;
++        set_bool(arg.blackboard_info, &key, &yes);
++        key = "Attachment_CanPuchToPouch";
++        set_bool(arg.blackboard_info, &key, &no);
++        arrow_fuse.arrow = arrow;
++        arrow_fuse.requested = frame;
++        snprintf(arrow_fuse.name, sizeof arrow_fuse.name, "%s", name);
++        const char *item = arrow_fuse.name;
++        create((void *)manager, &item, &arg, watch, 0, NULL, NULL, NULL, 0, NULL, NULL);
++        return;
++    }
++    uint16_t phase;
++    if (!read_mem(*watch, &phase, 2) || phase != 3) return;
++    /* Temporary ActorLink, released after the arrow has its own reference. */
++    struct { uintptr_t vt, handle; uint32_t id, flags; } link = {survey_main + 0x361dbf8, 0, UINT32_MAX, 1};
++    if (!take(watch, &link, 0, 0)) return;
++    uintptr_t material = eu_link_actor((uintptr_t)&link - 0x20, 0);
++    char actual[64];
++    if (material && actor_name_at(material, actual) && !strcmp(actual, name)) {
++        uint64_t transform[10] = {0};
++        set_transform(material, transform, 0);
++        attach(drawn, &link, false);
++        int linked = arrow_material(c) == material;
++        int visible = linked && arrow_show(player, material);
++        fprintf(stderr, "[survey] arrow: fuse=%s linked=%d world=%d frame=%llu\n",
++                actual, linked, visible, (unsigned long long)frame);
++    }
++    clear(&link);
++}
++
 +static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
 +    static uintptr_t held_by;
++    if (arrow_fuse.arrow && (!drawing || (arrow_fuse.watcher && frame - arrow_fuse.requested > 120)))
++        arrow_copy_material(player, 0, "", frame);
 +    if (!drawing && !held_by) return;
 +    uintptr_t him = 0, shooter;
 +    for (unsigned i = 0; i < stalker_count; i++)
@@ -3646,6 +3775,17 @@ index c05d6c3..f5c42b7 100644
 +    if (!arrow || !actor_name_at(arrow, name) || strcmp(name, "NormalArrow") ||
 +        arrow_state(slot) != 1 || !arrow_show(player, arrow)) return;
 +    survey_force((void *)arrow, m, 1);
++    char selected[64], current[64];
++    arrow_selection(player, selected);
++    uintptr_t part = arrow_material(arrow_component(arrow));
++    if (part && actor_name_at(part, current) && strcmp(current, selected)) {
++        /* Retire only his arrow. The native unfuse command refunds the
++           player's inventory, which this copy never drew from. */
++        arrow_return(shooter, slot);
++        arrow_copy_material(player, 0, "", frame);
++        return;
++    }
++    if (!part && (arrow_fuse.arrow || *selected)) arrow_copy_material(player, arrow, selected, frame);
 +}
 +
 +static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
@@ -3719,7 +3859,16 @@ index c05d6c3..f5c42b7 100644
 +    if (!own || count > 6 || shooter == source || own == pool) return;
 +    /* Use the native allocator's slot so a follow-up leaves earlier arrows in flight. */
 +    int index = arrow_ready(shooter, own, count, start);
-+    if (index >= 0) index = arrow_request(shooter, count, index, start, v, stats, power);
++    if (index >= 0) {
++        uintptr_t nocked = eu_link_actor(own + index * 0xf8, 0);
++        uintptr_t material = nocked ? arrow_material(arrow_component(nocked)) : 0;
++        char item[64];
++        if (material && (!actor_name_at(material, item) || !arrow_blast_clear(item, start, v, speed, you))) {
++            fprintf(stderr, "[survey] arrow: skipped close impact seq=%u\n", seq);
++            return;
++        }
++        index = arrow_request(shooter, count, index, start, v, stats, power);
++    }
 +    uintptr_t arrow = index >= 0 ? eu_link_actor(own + index * 0xf8, 0) : 0;
 +    char name[64];
 +    int shown = arrow && arrow != eu_link_actor(slot, 0) && actor_name_at(arrow, name) &&
@@ -5374,14 +5523,14 @@ index c05d6c3..f5c42b7 100644
 +        }
 +        else if (!lonk_air && !lonk_jump && !falls) {
 +            bow_legs = move_gait >= GAIT_LOCK && move_gait <= GAIT_RIGHT ? move_gait :
-+                       move_gait == GAIT_WALK || move_gait == GAIT_RUN ? move_gait : GAIT_IDLE;
++                       move_gait == GAIT_DASH ? GAIT_RUN : move_gait == GAIT_WALK || move_gait == GAIT_RUN ? move_gait : GAIT_IDLE;
 +            special = shot ? shot : locking ? GAIT_BOW_READY : GAIT_BOW_CARRY;
 +        }
 +    }
-+    if ((lonk_pose == GAIT_BOW_AIM || lonk_pose == GAIT_BOW_AIR_AIM) &&
++    if ((lonk_pose == GAIT_BOW_CARRY || lonk_pose == GAIT_BOW_AIM || lonk_pose == GAIT_BOW_AIR_AIM) &&
 +        (special < 0 || special == GAIT_BOW_CARRY) && grounded_low && !lonk_emote_left) {
 +        special = lonk_pose;
-+        bow_legs = lonk_pose_left > 150 ? GAIT_ADVANCE : GAIT_LEFT;
++        bow_legs = lonk_pose == GAIT_BOW_CARRY ? GAIT_IDLE : lonk_pose_left > 150 ? GAIT_ADVANCE : GAIT_LEFT;
 +    }
 +    pouch_gait(special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? (lonk_you_glide ? GAIT_GLIDE : GAIT_FALL) : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
 +               lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_v < 0.5f ? GAIT_SWING :
@@ -7400,11 +7549,11 @@ index c05d6c3..f5c42b7 100644
 +    if ((used = 0, sscanf(line, "survey lonk pose %15s %n", word, &used)) == 1 && used && !line[used]) {
 +        static const struct { const char *name; int gait, cling; } poses[] = {
 +            {"swim", GAIT_SWIM, 0}, {"tread", GAIT_TREAD, 0}, {"climb", GAIT_CLIMB, 0}, {"cling", GAIT_CLIMB, 1}, {"climbdown", GAIT_CLIMB, 2}, {"climbleft", GAIT_CLIMB, 3}, {"climbright", GAIT_CLIMB, 4}, {"glide", GAIT_GLIDE, 0}, {"swing", GAIT_SWING, 0}, {"fastswim", GAIT_SWIMDASH, 0},
-+            {"bowwalk", GAIT_BOW_AIM, 0}, {"bowair", GAIT_BOW_AIR_AIM, 0}, {"off", -1, 0}};
++            {"bowidle", GAIT_BOW_CARRY, 0}, {"bowwalk", GAIT_BOW_AIM, 0}, {"bowair", GAIT_BOW_AIR_AIM, 0}, {"off", -1, 0}};
 +        int found = 0;
 +        for (unsigned k = 0; k < sizeof poses / sizeof *poses; k++)
 +            if (!strcmp(word, poses[k].name)) { lonk_pose = poses[k].gait; lonk_cling = poses[k].cling; lonk_pose_left = 300; found = 1; }
-+        fprintf(stderr, found ? "[survey] lonk: pose %s\n" : "[survey] rejected: lonk pose <swim|fastswim|tread|climb|cling|climbdown|climbleft|climbright|glide|swing|bowwalk|bowair|off> (%s)\n", word);
++        fprintf(stderr, found ? "[survey] lonk: pose %s\n" : "[survey] rejected: lonk pose <swim|fastswim|tread|climb|cling|climbdown|climbleft|climbright|glide|swing|bowidle|bowwalk|bowair|off> (%s)\n", word);
 +        return 1;
 +    }
 +    unsigned every;
