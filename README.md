@@ -55,6 +55,7 @@ Runs on the [MacNativeGames](https://github.com/ly05010419/MacNativeGames) nativ
 | hide | runs off to a spot you can't see; find him and he bolts, give up and so does he |
 | race | (new, while you're running) "race you!": a finish 45 m ahead on a clear run, he races you to it at about your pace; first there he hops for joy, beaten he sulks. Set from the panel, he waits beside you till you set off |
 | fight | (when he sees an enemy) sprints at it, plants a bomb barrel next to it, panics and runs; lighting it is your job |
+| duel | 1v1 sparring mood (from the panel or `survey lonk duel`): guards, strafes, blocks melee combos and stops incoming arrows, guard-breaks after rapid hits, parries telegraphed charges and throws harmless return swings |
 
 And whatever the mood, he watches you:
 
@@ -129,7 +130,7 @@ from his first frame.
 | `survey lonk start [mood]` | spawn him and start his brain, or spawn him straight into one mood (brain off) |
 | `survey lonk twin` / `survey lonk naked` | dress him like you (and follow your changes, fused weapons included) / back to his underwear |
 | `survey lonk outfit <set\|random>` | a whole armor set: `hylian`, `wild`, `zora`, `desert`, `snowquill`, `flamebreaker`, `stealth`, `climbing`, `radiant`, `soldier`, `rubber`, `barbarian`, `royal`, `glide`, `froggy`, `miner`, `ember`, `charged`, `frostbite`, `mystic`, `zonaite`, `awakening`, `depths`, `yiga` |
-| `survey lonk <mood> <frames>` | force a mood: `stalk`, `buddy`, `block`, `behind`, `wander`, `gift`, `flee`, `fight`, `hide`, `race` |
+| `survey lonk <mood> <frames>` | force a mood: `stalk`, `buddy`, `duel`, `block`, `behind`, `wander`, `gift`, `flee`, `fight`, `hide`, `race` |
 | `survey lonk hit [gift\|eat\|silly]` | as if you'd swung at him (any reaction, or that one) |
 | `survey lonk emote <name>` | `look`, `lookup`, `eat`, `meal` (the same as `eat` now), `yuck`, `jump`, `sulk`, `surprise` |
 | `survey lonk mark [note]` | write the last 15 s of both Links to `~/Library/Logs/MacNativeGames/lonk_mark_<time>.txt` (also the panel's "that was weird"); `survey lonk alarms on\|off`, `survey lonk rec on\|off` |
@@ -178,8 +179,10 @@ reload.
   he just walks over.
 - As your twin he only reaches for his weapons standing still; moving, they just switch between his back and his hands.
 - As your twin he holds a two-hander in one hand when he stands still (his tree has no two-handed idle; it looks tough, so
-  it stays). He raises his shield in front of him while targeting, even with your sword put away. He doesn't block hits yet,
-  and white weapon swing trails and ground impact sparks are not wired yet.
+  it stays). He raises his shield in front of him while targeting, even with your sword put away. Outside `duel` his
+  guard is pose-only; in `duel` he blocks your swings and stops incoming arrows, but his return swings are harmless
+  (no player damage or real parry clang yet), you can't ZL lock onto him yet, and white weapon swing trails and ground
+  impact sparks are not wired yet.
 - Spear attacks aren't mirrored yet, and his armed spear run plays the upper-body clip whole-body (no leg stride).
 - As your twin he's in his underwear for about half a second after he spawns, until his clothes are on.
 - On slopes his feet sit like yours now (measured), but only uphill does he switch to the slope clips: downhill, and with

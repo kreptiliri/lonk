@@ -637,6 +637,20 @@ def main():
     root['Body']['Child Nodes'].insert(-1, {'Condition': 33, 'Node Index': 351})
     for t, i in enumerate((248, 247, 173, 177), 3047):
         squat['Body']['Child Nodes'].insert(-1, {'Condition Min': t - 0.5, 'Condition Max': t + 0.5, 'Node Index': i})
+    # Share identical face events to keep the original node count.
+    reactions = ('Sword_Guard_Hit', 'Shield_Guard_Hit', 'Sword_Guard_Just',
+                 'Nml_Damage_S_F', 'Sword_Guard_Break')
+    for i, clip in enumerate(reactions, 343):
+        if nodes[i]['Body'] != nodes[342]['Body'] or i in reached(doc):
+            sys.exit('unexpected companion face event')
+        for node in nodes.values():
+            body = node.get('Body', {})
+            if i in body.get('Events', []):
+                body['Events'] = [342 if e == i else e for e in body['Events']]
+        nodes[i]['Node Type'] = 'SkeletalAnimation'
+        nodes[i]['Body'] = dict(nodes[266]['Body'], Animation=clip)
+        t = 3051 + i - 343
+        squat['Body']['Child Nodes'].insert(-1, {'Condition Min': t - .5, 'Condition Max': t + .5, 'Node Index': i})
     # every clip his tree names must be one of Link's (a missing one plays nothing: he freezes in his last pose)
     anims = b''.join(zstandard.ZstdDecompressor(dict_data=zs).decompress(read(f'Model/{f}.anim.bfres.zs'), max_output_size=1 << 28)
                      for f in ('Player_Animation', 'Player_Demo_Animation'))

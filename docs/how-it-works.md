@@ -632,3 +632,13 @@ Bow mirroring uses `HoldAnimationType` cases `27`–`33` layered over ground str
 
 - **Real recoverable arrows:** `PouchPlayer` already owns a `Shooter` component with a `NormalArrow`, but binds it to the inventory scene with a pool of 1. The mod expands `CreateNumOnInitialization` and `MaxActors` from 1 to 6 in `ShooterParam`. On aim, the runtime nocks one of Lonk's own arrows, moves it to the world scene along his wrist line, and fires it natively when your shooter counter advances, copying velocity, power and flight parameters while suppressing shots through the player. Landed arrows persist in the world and can be picked up; when all six slots are full, the oldest landed arrow is returned natively via `0x1bfa7a8` (and unused nocked arrows return on draw cancel).
 - **Fused arrows:** When you fuse a material to your arrow, the runtime reads the attached actor off your arrow's `Shootable` component (`+0x228` -> `+0x440` -> `+0x130`) and spawns a separate attachment copy for Lonk through a private asynchronous watcher, attaching it via `0x1d1ee5c` without touching your inventory, refund or durability paths. Mid-draw swaps and cancels update or clear his attachment cleanly, and nearby terrain guards reduce accidental self-hits on explosive/elemental fuses.
+
+### Shield blocking and 1v1 duel
+
+`PouchPlayer` doesn't have `Player`'s `Player_Tgt_Body` capsule or attack sensors, and adding new ASB nodes or `AtCollision` crashes spawn. To stay at the original node count, the mod shares duplicate `Face` event node 342 across its callers and reuses slots `343`–`347` (Temperature `3051`–`3055` under case 20) for `Sword_Guard_Hit`, `Shield_Guard_Hit`, `Sword_Guard_Just`, `Nml_Damage_S_F` and `Sword_Guard_Break`.
+
+In `duel` mood (`survey lonk duel` or the panel), Lonk guards and strafes at Link's measured lock-on speeds, closes for a telegraphed one-handed cut, and tests swept segments from your active blade and in-flight arrows against his live shield position before his body:
+
+- **Melee & pressure:** Shield hits push him back and build combo pressure, breaking his guard on the third rapid block; hits around his guard or during an opening trigger `Nml_Damage_S_F`. Holding a charge attack lets him read the release for a timed shield parry (`Sword_Guard_Just`).
+- **Arrow stops:** When a confirmed in-flight normal or fused arrow intersects his shield or body, the runtime retires it natively via `0x1bfa7a8` without touching inventory or unfuse paths.
+- **Safety boundary:** His return swings only log touches and don't call player damage or shield durability code yet, and native ZL target lock onto Lonk is still open.
