@@ -55,7 +55,7 @@ Runs on the [MacNativeGames](https://github.com/ly05010419/MacNativeGames) nativ
 | hide | runs off to a spot you can't see; find him and he bolts, give up and so does he |
 | race | (new, while you're running) "race you!": a finish 45 m ahead on a clear run, he races you to it at about your pace; first there he hops for joy, beaten he sulks. Set from the panel, he waits beside you till you set off |
 | fight | (when he sees an enemy) sprints at it, plants a bomb barrel next to it, panics and runs; lighting it is your job |
-| duel | 1v1 sparring mood (from the panel or `survey lonk duel`): guards, strafes, blocks melee combos and stops incoming arrows, guard-breaks after rapid hits, parries telegraphed charges and throws harmless return swings |
+| duel | 1v1 sparring mood (from the panel or `survey lonk duel`): guards, strafes, accepts ZL lock-on, blocks melee combos and stops incoming arrows, guard-breaks after rapid hits, parries telegraphed charges and throws harmless return swings |
 
 And whatever the mood, he watches you:
 
@@ -181,7 +181,7 @@ reload.
 - As your twin he holds a two-hander in one hand when he stands still (his tree has no two-handed idle; it looks tough, so
   it stays). He raises his shield in front of him while targeting, even with your sword put away. Outside `duel` his
   guard is pose-only; in `duel` he blocks your swings and stops incoming arrows, but his return swings are harmless
-  (no player damage or real parry clang yet), you can't ZL lock onto him yet, and white weapon swing trails and ground
+  (no player damage or real parry clang yet); you can ZL lock onto him in `duel`, and white weapon swing trails and ground
   impact sparks are not wired yet.
 - Spear attacks aren't mirrored yet, and his armed spear run plays the upper-body clip whole-body (no leg stride).
 - As your twin he's in his underwear for about half a second after he spawns, until his clothes are on.

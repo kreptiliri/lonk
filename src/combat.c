@@ -957,3 +957,13 @@ static int sneak_path(const float p[3], const float a[3], int crouch, float targ
     return 1;
 }
 #endif
+
+#if defined(TOTK_GAME_V143)
+static int melee_life(uintptr_t actor) {
+    uintptr_t table = actor ? read_ptr(actor + 0x228) : 0;
+    uintptr_t life = table ? read_ptr(table + 0x2f8) : 0;
+    uintptr_t gauge = life ? read_ptr(life + 0x1830) : 0;
+    int value;
+    return gauge && read_mem(gauge + 8, &value, sizeof value) ? value : -1;
+}
+#endif

@@ -450,12 +450,153 @@ int runtime_survey_command(const char *line) {
     pthread_mutex_unlock(&survey_lock);
     return 1;
 }
+
+#if defined(SURVEY_SPAWN) && defined(TOTK_GAME_V143)
+/* A model-free sender with native LockOn and AttackTarget clients. The
+   regular PreActor path activates it in the world. Validate both directions
+   and the instance id since the game recycles both addresses. */
+static KEEP struct { uintptr_t pre, actor; uint32_t id; } duel_link;
+static KEEP uintptr_t duel_watch;
+static KEEP uint64_t duel_requested;
+static KEEP uintptr_t duel_info, duel_original;
+
+/* The sender normally belongs to a giant. Its only tags are Camera and
+   Camera_LockOn_GiantSize. Give this PreActor a private untagged descriptor.
+   Keep one immutable copy alive across plugin reloads and deferred deletion. */
+static void duel_framing(uintptr_t pre, int enable) {
+    uintptr_t slot = pre + 0x18, info = read_ptr(slot);
+    if (!info) return;
+    if (enable && info == duel_info) return;
+    if (!enable) {
+        if (info == duel_info && duel_original)
+            __atomic_store_n((uintptr_t *)slot, duel_original, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!duel_info) {
+        uint32_t row[0xd8 / 4];
+        if (!read_mem(info, row, sizeof row) || row[0xd0 / 4] != 2882 ||
+            memcmp((char *)row + 0x14, "Enemy_Drake_Attention", sizeof "Enemy_Drake_Attention")) return;
+        row[0xd0 / 4] = UINT32_MAX;
+        void *copy = malloc(sizeof row);
+        if (!copy) return;
+        memcpy(copy, row, sizeof row);
+        duel_original = info;
+        duel_info = (uintptr_t)copy;
+    }
+    if (info == duel_original) __atomic_store_n((uintptr_t *)slot, duel_info, __ATOMIC_RELEASE);
+}
+
+/* ExecutePlayerCameraLockOn reads its boom limits from a 0xa8-byte
+   PlayerCameraParamLockOn. Use a private copy only for our target. */
+static KEEP uintptr_t duel_node, duel_param, duel_zoom;
+static void duel_camera(uintptr_t player, uintptr_t target, uint64_t frame) {
+    if (!duel_node && !target) return;
+    if (target && !obs_cam_actor && player && !(frame % 120)) obs_cam_find(player);
+    const uintptr_t vt = survey_main + 0x3793170, param_vt = survey_main + 0x3623148;
+    if (duel_node && read_ptr(duel_node) != vt) duel_node = 0;
+    if (!duel_node && target && obs_cam_actor) {
+        char name[64];
+        uintptr_t heap = read_ptr(obs_cam_actor + 8);
+        uint32_t size;
+        if (!actor_name_at(obs_cam_actor, name) || strcmp(name,"PlayerCamera") ||
+            !heap || !read_mem(heap + 0x30, &size, 4) || size < 0x8d18 || size > 0x40000) return;
+        uintptr_t node = heap + 0x8bf0, param = read_ptr(node + 0x28);
+        if (read_ptr(node) != vt || !param || read_ptr(param) != param_vt) return;
+        uint32_t copy[0xa8/4];
+        if (!read_mem(param, copy, sizeof copy) || copy[0x84/4] != 0x40e9999a || copy[0x88/4] != 0x40a9999a) return;
+        float limits[] = {7.3f * 1.10f, 5.3f * 1.10f};
+        memcpy(copy + 0x84/4, limits, sizeof limits);
+        if (!duel_zoom) duel_zoom = (uintptr_t)malloc(sizeof copy);
+        if (!duel_zoom) return;
+        memcpy((void *)duel_zoom, copy, sizeof copy);
+        duel_node = node;
+        duel_param = param;
+    }
+    if (!duel_node) return;
+    uintptr_t slot = duel_node + 0x28, param = read_ptr(slot), camera = read_ptr(duel_node + 0x20);
+    if (param != duel_param && param != duel_zoom) { duel_node = 0; return; }
+    bool ours = target && camera && eu_link_actor(camera + 0x4c0, 0) == target;
+    /* +0x78 is the native yaw limit either side of the target line.
+       Ease it in from 180 degrees when locking from the far side. */
+    if (ours) {
+        float limit = 180.f;
+        if (param == duel_zoom) memcpy(&limit, (void *)(duel_zoom + 0x78), sizeof limit);
+        limit = fmaxf(60.f, limit - ease(0.15f) * 80.f);
+        memcpy((void *)(duel_zoom + 0x78), &limit, sizeof limit);
+    }
+    uintptr_t want = ours ? duel_zoom : duel_param;
+    if (param != want) __atomic_store_n((uintptr_t *)slot, want, __ATOMIC_RELEASE);
+    if (!target) duel_node = 0;
+}
+
+static void duel_target(uintptr_t player, uint64_t frame) {
+    uintptr_t him = 0;
+    if (player && stalk_left && lonk_kind == LONK_DUEL && lonk_anchored && survey_force && melee_life(player) > 0)
+        for (unsigned i = 0; i < stalker_count; i++)
+            if (!strcmp(stalkers[i].name, "PouchPlayer")) him = stalkers[i].actor;
+    float pos[3];
+    int active = him && him != player && read_mem(him + ACTOR_POS, pos, sizeof pos) && valid_xyz(pos);
+    if (!active && !duel_watch && !duel_link.actor) return;
+    static const uint32_t w_delete[] = {0xa9bb7bfd, 0xf9000bf9, 0xa9025ff8, 0xa90357f6, 0xa9044ff4, 0x910003fd, 0xb9402408};
+    void (*remove_actor)(uintptr_t, int) = game_fn(0x63baa8, w_delete, 7);
+    if (!remove_actor) return;
+    if (active) pos[1] += 1.15f;   /* upper torso, including jumps */
+    const char *name = "Enemy_Drake_Attention";
+    if (!duel_watch && !duel_link.actor) {
+        void *mgr = (void *)read_ptr(survey_main + SPAWN_MGR), *pre = NULL;
+        if (!mgr || !survey_spawn_create || (duel_requested && frame - duel_requested < 120)) return;
+        struct spawn_create_arg arg = {0};
+        memcpy(arg.position, pos, sizeof pos);
+        arg.rotation[0] = arg.rotation[4] = arg.rotation[8] = 1;
+        arg.scale[0] = arg.scale[1] = arg.scale[2] = 1;
+        arg.name = "";
+        arg.transform_flags = 7;
+        duel_requested = frame;
+        if (survey_spawn_create(mgr, &name, &arg, NULL, 1, NULL, NULL, NULL, 0, NULL, &pre))
+            duel_watch = (uintptr_t)pre;
+        return;
+    }
+    char actual[64];
+    if (duel_watch) {
+        uintptr_t ready = read_ptr(duel_watch + 0x20);
+        if (!ready || read_ptr(ready + 0x370) != duel_watch || !actor_name_at(ready, actual) ||
+            strcmp(actual, name) || !read_mem(ready + 0x10, &duel_link.id, 4)) {
+            if (frame - duel_requested > SPAWN_WATCH_FRAMES) duel_watch = 0;
+            return;
+        }
+        duel_link.actor = ready;
+        duel_link.pre = duel_watch;
+        duel_watch = 0;
+    }
+    uintptr_t target = duel_link.actor, pre = read_ptr(target + 0x370);
+    uint32_t id, state;
+    if (pre && duel_link.pre == pre && read_ptr(pre + 0x20) == target &&
+        read_mem(target + 0x10, &id, 4) && id == duel_link.id && actor_name_at(target, actual) &&
+        !strcmp(actual, name) && read_mem(target + 0x24, &state, 4) && state < 7) {
+        if (active) {
+            if (state != 4) return;
+            duel_framing(pre, 1);
+            float matrix[12] = {1,0,0,pos[0], 0,1,0,pos[1], 0,0,1,pos[2]};
+            survey_force((void *)target, matrix, 1);
+            return;
+        }
+        duel_framing(pre, 0);
+        remove_actor(target, 2);
+        duel_requested = 0;
+    }
+    duel_link.actor = 0;
+}
+#endif
+
 void runtime_survey_cancel_user(void) {
     if (!atomic_load_explicit(&runtime_survey_pending, memory_order_relaxed)) return;
     pthread_mutex_lock(&survey_lock);
     request.kind = 0; hold_left = 0; atomic_store(&runtime_survey_pending, 0);
 #ifdef SURVEY_SPAWN
     /* a spawn in flight keeps being watched (gifts, body pieces): you're playing, not cancelling it */
+#if defined(TOTK_GAME_V143)
+    if (duel_watch || duel_link.actor) atomic_store(&runtime_survey_pending, 1);
+#endif
     if (stalk_left || spawn_left || pouch_idle_left || drop_request[0] || dress_left || dress_watch || lonk_respawn_left || stalker_count) atomic_store(&runtime_survey_pending, 1);
 #endif
     fprintf(stderr, "[survey] cancelled: user input\n");
@@ -501,6 +642,8 @@ void runtime_survey_tick(uint64_t frame) {
     }
     if (dress_left && actor && !--dress_left) dress_run();
     if (sheathe_request && actor) { sheathe_request = 0; lonk_sheathe(); }
+    duel_target(actor, frame);
+    duel_camera(actor, duel_link.actor, frame);
     if (actor && stalker_count && !lonk_paused) arrow_update(actor,frame);
     int recording = !rec_off && stalker_count;
     if (actor && (body_once || body_every || lonk_climb || sneak_release > 0 || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
@@ -569,6 +712,9 @@ void runtime_survey_tick(uint64_t frame) {
 done:
     atomic_store_explicit(&runtime_survey_pending, request.kind || hold_left || spawn_left || stalk_left || pouch_request || height_request || peek_request[0] ||
                           pouch_anim_name[0] || pouch_place_request || anim_info_request || drop_request[0] || pouch_idle_left ||
+#if defined(TOTK_GAME_V143)
+                          duel_watch || duel_link.actor ||
+#endif
                           dress_left || dress_watch || lonk_respawn_left || stalker_count,
                           memory_order_release);
 #else
