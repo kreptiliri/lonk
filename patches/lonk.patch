@@ -26,7 +26,7 @@ index 9179e3c..95d94aa 100644
  #endif
  #ifndef GAME_NAME
 diff --git a/games/totk/runtime/world_survey.c b/games/totk/runtime/world_survey.c
-index c05d6c3..e15f9a6 100644
+index c05d6c3..c0817ca 100644
 --- a/games/totk/runtime/world_survey.c
 +++ b/games/totk/runtime/world_survey.c
 @@ -5,7 +5,10 @@
@@ -169,7 +169,7 @@ index c05d6c3..e15f9a6 100644
 +static float step_age, sneak_release, sneak_fit;
 +static uint64_t sneak_fit_frame;
 +static unsigned test_sneak, test_step, test_lock, test_combo;
-+static int test_dodge, test_guard_sword, test_blunt, test_jump_cut;
++static int test_dodge, test_guard_sword, test_blunt, test_jump_cut, test_charge;
 +static float lonk_test_land;   /* one vertical test hop, consumed on the game thread */
 +static KEEP int lonk_emote, lonk_emoted;   /* a one-off emote (its gait: GAIT_LOOK, GAIT_EAT...) he's doing instead of moving, once per mood */
 +static KEEP unsigned lonk_emote_left, lonk_emote_late;   /* frames left; frames it's waited to start (those don't count, up to a second) */
@@ -360,7 +360,7 @@ index c05d6c3..e15f9a6 100644
      survey_enabled = 1;
      fprintf(stderr, "[survey] enabled: test profile, game frame-end commands, original forceSetMatrix\n");
  }
-@@ -282,66 +553,6985 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
+@@ -282,66 +553,7091 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
                  tag, status, (unsigned long long)frame, (unsigned long long)actor, xyz[0], xyz[1], xyz[2]);
      else fprintf(stderr, "[survey] tag=%s status=%s frame=%llu actor=0\n", tag, status, (unsigned long long)frame);
  }
@@ -2560,12 +2560,36 @@ index c05d6c3..e15f9a6 100644
 +       GAIT_FALL, GAIT_SULK, GAIT_LOOKUP, GAIT_EQUIP, GAIT_SWIM, GAIT_TREAD, GAIT_CLIMB, GAIT_GLIDE, GAIT_SWING, GAIT_SWIMDASH, GAIT_LOW, GAIT_CREEP, GAIT_SCURRY, GAIT_STEP,
 +       GAIT_LOCK, GAIT_ADVANCE, GAIT_RETREAT, GAIT_LEFT, GAIT_RIGHT, GAIT_HOP_L, GAIT_HOP_R, GAIT_FLIP, GAIT_FLIP_LAND, GAIT_HOP_F,
 +       GAIT_CUT1, GAIT_CUT2, GAIT_CUT3, GAIT_FINISH, GAIT_DASH_CUT, GAIT_JUMP_CUT, GAIT_CUT_LAND,
-+       GAIT_WINDUP, GAIT_WINDUP_L, GAIT_WINDUP_3, GAITS };
++       GAIT_WINDUP, GAIT_WINDUP_L, GAIT_WINDUP_3, GAIT_CHARGE, GAIT_CHARGE_L, GAIT_SPIN, GAIT_SPIN_L,
++       GAIT_CHARGE_FWD, GAIT_CHARGE_BACK, GAIT_CHARGE_LEFT, GAIT_CHARGE_RIGHT,
++       GAIT_CHARGE_L_FWD, GAIT_CHARGE_L_BACK, GAIT_CHARGE_L_LEFT, GAIT_CHARGE_L_RIGHT,
++       GAIT_HEAVY_WIND, GAIT_HEAVY_SPIN, GAIT_HEAVY_SLAM, GAIT_HEAVY_CUT, GAIT_HEAVY_FINISH,
++       GAIT_HEAVY_DASH, GAIT_HEAVY_JUMP, GAIT_HEAVY_DROP, GAIT_HEAVY_LAND, GAITS };
 +static const char *const gait_names[GAITS] = {"idle", "walk", "run", "dash", "party", "look around", "surprise", "eat", "meal", "yuck",
 +                                              "jump", "fall", "sulk", "look up", "draw", "swim", "tread water", "climb", "glide", "swing", "fast swim", "crouch", "sneak walk", "sneak run", "sneak hop",
 +                                              "lock", "advance", "retreat", "strafe left", "strafe right", "hop left", "hop right", "flip", "flip land", "hop forward",
 +                                              "cut 1", "cut 2", "cut 3", "finisher", "dash cut", "jump cut", "cut landing",
-+                                              "wind up", "wind up left", "wind up third"};
++                                              "wind up", "wind up left", "wind up third", "charge", "charge left", "spin", "spin left",
++                                              "charge advance", "charge retreat", "charge step left", "charge step right",
++                                              "left charge advance", "left charge retreat", "left charge step left", "left charge step right",
++                                              "heavy wind", "heavy spin", "heavy slam", "heavy cut", "heavy finish",
++                                              "heavy dash", "heavy jump", "heavy drop", "heavy land"};
++
++/* The first two seconds of ChargeLSwordSpin are the draw-back and
++   acceleration. The actor supplies the turn, even during the short loop. */
++static int heavy_cut(const char *all, float dt) {
++    static float held;
++    static const char *const names[] = {"ChargeAttack", "CutS1", "CutSF", "CutDash", "CutJumpSt", "CutJumpEd", "CutJumpLand"};
++    size_t len = strcspn(all, "|");
++    if (len == 16 && !strncmp(all, "ChargeLSwordSpin", len)) {
++        held += dt;
++        return held > 2.001f ? GAIT_HEAVY_SPIN : GAIT_HEAVY_WIND;
++    }
++    held = 0;
++    for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
++        if (strlen(names[i]) == len && !strncmp(all, names[i], len)) return GAIT_HEAVY_SLAM + i;
++    return 0;
++}
 +
 +/* ChargeWait is the backswing on a tap too. The second and last
 +   cuts draw back to the left, the third has its own preparation. */
@@ -2576,15 +2600,23 @@ index c05d6c3..e15f9a6 100644
 +    if (len == 10 && !strncmp(all, "ChargeWait", len)) {
 +        if (last == GAIT_CUT1 || last == GAIT_CUT3) last = GAIT_WINDUP_L;
 +        else if (last == GAIT_CUT2) last = GAIT_WINDUP_3;
-+        else if (last < GAIT_WINDUP) last = GAIT_WINDUP;
++        else if (last == GAIT_CHARGE_FWD || last == GAIT_CHARGE_L_FWD)
++            last = last == GAIT_CHARGE_FWD ? GAIT_CHARGE : GAIT_CHARGE_L;
++        else if (last < GAIT_WINDUP || last == GAIT_SPIN || last == GAIT_SPIN_L) last = GAIT_WINDUP;
 +        return last;
 +    }
++    int left = last == GAIT_WINDUP_L || last == GAIT_CHARGE_L || last == GAIT_CHARGE_L_FWD;
++    if (len == 10 && !strncmp(all, "ChargeMove", len))
++        return last = left ? GAIT_CHARGE_L_FWD : GAIT_CHARGE_FWD;
++    if (len == 12 && !strncmp(all, "ChargeAttack", len))
++        return last = (left || last == GAIT_SPIN_L) ? GAIT_SPIN_L : GAIT_SPIN;
 +    if (len == 9 && !strncmp(all, "CutJumpEd", len)) return last = GAIT_JUMP_CUT;
 +    for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
 +        if (strlen(names[i]) == len && !strncmp(all, names[i], len)) return last = GAIT_CUT1 + i;
 +    return last = 0;
 +}
 +
++static float lonk_winding, heavy_jump_rate;
 +static int lonk_body_emote;   /* his body slot is playing the UseItem command (an emote, his take-off) */
 +static KEEP int lonk_pose = -1, lonk_cling;   /* "survey lonk pose <swim|fastswim|tread|climb|cling|climbdown|climbleft|climbright|glide|swing|off>": play that loop where he stands (cling: 1 hanging still, 2 to 4 down, left, right) */
 +static int lonk_pose_left;   /* (frames the pose has left) */
@@ -2616,7 +2648,7 @@ index c05d6c3..e15f9a6 100644
 +       A flip uses its own arm motion through take-off and recovery. */
 +    if (gait >= GAIT_LOCK) {
 +        int guard = gait < GAIT_CUT1 && lonk_twin && lonk_shield && gait != GAIT_FLIP && gait != GAIT_FLIP_LAND;
-+        hold[gait] = guard ? (lonk_armed ? 17 : 16) : 14;
++        hold[gait] = gait >= GAIT_HEAVY_WIND ? 20 : gait >= GAIT_CHARGE_L_FWD ? 19 : gait >= GAIT_CHARGE_FWD ? 18 : guard ? (lonk_armed ? 17 : 16) : 14;
 +    }
 +    hold[GAIT_EQUIP] = lonk_equip_clip;   /* drawing or putting away: which clip (the mod's selector under UseItem, 21 to 25) */
 +    /* The emotes and his take-off are the UseItem command, played in his body slot, its string picking the clip (the mod
@@ -2708,6 +2740,8 @@ index c05d6c3..e15f9a6 100644
 +        if (on >= GAIT_LOW || on == GAIT_PARTY) {
 +            struct { const char *name; uint64_t zero; } key = {"Temperature", 0};
 +            float pose = on == GAIT_PARTY ? 0.f : 3000.f + on - GAIT_LOW;
++            if (on >= GAIT_HEAVY_WIND) pose = 3036.f + on - GAIT_HEAVY_WIND;
++            else if (on >= GAIT_CHARGE) pose = 3028.f + on - GAIT_CHARGE - (on >= GAIT_CHARGE_L_FWD ? 4 : 0);
 +            if (lonk_arm_blunt && on >= GAIT_CUT1 && on <= GAIT_FINISH)
 +                pose = 3024.f + on - GAIT_CUT1;
 +            ((void (*)(uintptr_t, const void *, float))set_float)(bb, &key, pose);
@@ -2716,7 +2750,8 @@ index c05d6c3..e15f9a6 100644
 +                   the strike, so restart the hit via Lift without it. */
 +                /* The finisher starts low and turns before impact.
 +                   Blend into that crouch instead of snapping down. */
-+                int strike = (on >= GAIT_CUT1 && on <= GAIT_CUT3) || on == GAIT_DASH_CUT;
++                int strike = (on >= GAIT_CUT1 && on <= GAIT_CUT3) || on == GAIT_DASH_CUT ||
++                             on == GAIT_HEAVY_CUT || on == GAIT_HEAVY_DASH || on == GAIT_HEAVY_SPIN;
 +                anim_command(actor, strike ? "Lift" : "UseItem", body_slot);
 +                anim_command(actor, "PauseMenuWait", body_slot);
 +            }
@@ -2766,8 +2801,9 @@ index c05d6c3..e15f9a6 100644
 +            static int was_dive;
 +            /* Guard poses already anchor the root. Nesting them under the
 +               standing blender brings back a metre of travel per stride. */
-+            int guarded = hold[on] == 16 || hold[on] == 17;
-+            ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, dives || fire_now || on == GAIT_FLIP || on == GAIT_FINISH || on == GAIT_CUT_LAND || guarded);
++            int guarded = hold[on] >= 16 && hold[on] <= 19;
++            ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, dives || fire_now || on == GAIT_FLIP || on == GAIT_FINISH || on == GAIT_CUT_LAND || on >= GAIT_CHARGE ||
++                (on >= GAIT_WINDUP && on < GAIT_CHARGE && lonk_winding >= .18f) || guarded);
 +            if (dives && !was_dive && !emote_cmd) { anim_command(actor, "UseItem", body_slot); anim_command(actor, "PauseMenuWait", body_slot); }
 +            was_dive = dives;
 +        }
@@ -2790,11 +2826,14 @@ index c05d6c3..e15f9a6 100644
 +        /* Same clip, different clocks: in two paired dives his head passed waist
 +           height at 0.62 s, the player's at 0.34 s. Only accelerate the dive. */
 +        if (shown == GAIT_FLIP) rate = 1.6f;
-+        if (shown >= GAIT_WINDUP) rate = 2.f;
++        if (shown >= GAIT_WINDUP && shown < GAIT_CHARGE && lonk_winding < .16f) rate = 2.f;
++        if (shown >= GAIT_CHARGE_FWD && shown < GAIT_HEAVY_WIND) rate = fminf(1.6f, fmaxf(.65f, speed / 1.7f));
++        if (shown == GAIT_HEAVY_JUMP) rate = heavy_jump_rate;
 +        if (shown == GAIT_CUT1) rate = 1.15f;
 +        /* His first visible sample comes after two advances. Preserve
 +           the overhead pose before the fast downward sweep. */
-+        if (((shown >= GAIT_CUT1 && shown <= GAIT_FINISH) || shown == GAIT_DASH_CUT) && shown != lonk_gait) rate = .15f;
++        if (((shown >= GAIT_CUT1 && shown <= GAIT_FINISH) || shown == GAIT_DASH_CUT ||
++             shown == GAIT_HEAVY_CUT || shown == GAIT_HEAVY_DASH) && shown != lonk_gait) rate = .15f;
 +        /* At rate 1 the forward stride covers about 3.8 m/s. His shorter
 +           backward and sideways steps only cover about 2.2 m/s. */
 +        if (shown >= GAIT_ADVANCE && shown <= GAIT_RIGHT) {
@@ -2944,6 +2983,25 @@ index c05d6c3..e15f9a6 100644
 +static unsigned fuse_show(uintptr_t eu, uintptr_t world, bool quiet);
 +static void fuse_orphans_hide(uintptr_t eu, uintptr_t world);
 +static unsigned fuse_parts(uintptr_t eu, uintptr_t out[4], unsigned only);
++/* Nearby creation numbers can also identify the player's new weapon.
++   Only undo scene changes we made ourselves, even after an actor address is reused. */
++static struct { uintptr_t actor, model; uint32_t key; } fuse_shown[16];
++static unsigned fuse_next;
++static void fuse_remember(uintptr_t actor, uintptr_t model) {
++    uint32_t key = fuse_key(actor + 0x390);
++    unsigned i = 0;
++    while (i < 16 && fuse_shown[i].actor != actor) i++;
++    if (i == 16) i = fuse_next++ % 16;
++    fuse_shown[i].actor = actor;
++    fuse_shown[i].model = model;
++    fuse_shown[i].key = key;
++}
++static int fuse_was_shown(uintptr_t actor, uintptr_t model) {
++    for (unsigned i = 0; i < 16; i++)
++        if (fuse_shown[i].actor == actor && fuse_shown[i].model == model &&
++            fuse_shown[i].key == fuse_key(actor + 0x390)) return 1;
++    return 0;
++}
 +static unsigned fuse_hide_left;   /* out of twins: his weapons hide, so their fused parts go to the menu's scene too, a few times over 2 s */
 +static void fuse_hide_all(uintptr_t eu, uintptr_t world) {
 +    static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
@@ -2958,6 +3016,7 @@ index c05d6c3..e15f9a6 100644
 +        if (!model || read_ptr(model + 0x60) != world) continue;
 +        char text[64] = "?";
 +        actor_name_at(parts[i], text);
++        if (!fuse_was_shown(parts[i], model)) continue;
 +        bind(model, fuse_menu_scene);
 +        fprintf(stderr, "[survey] fuse: %s hidden with his weapons\n", text);
 +    }
@@ -3022,6 +3081,7 @@ index c05d6c3..e15f9a6 100644
 +    for (unsigned i = 0; i < n; i++) {
 +        uintptr_t model = get_model(parts[i]);
 +        if (!model || read_ptr(model + 0x60) != fuse_menu_scene) continue;
++        fuse_remember(parts[i], model);
 +        bind(model, world);
 +        set_mask(model, 0xffffffffu);
 +        moved++;
@@ -3062,6 +3122,7 @@ index c05d6c3..e15f9a6 100644
 +        uintptr_t model = get_model(orphan[i]);
 +        if (!model || read_ptr(model + 0x60) != world) continue;
 +        char text[64] = "?";
++        if (!fuse_was_shown(orphan[i], model)) continue;
 +        actor_name_at(orphan[i], text);
 +        bind(model, fuse_menu_scene);
 +        fprintf(stderr, "[survey] fuse: %s was left over from his old weapon, hidden\n", text);
@@ -3295,7 +3356,7 @@ index c05d6c3..e15f9a6 100644
 +    int yours = drawn(pe, 0), shield = drawn(pe, 4);
 +    if (test_lock && !yours && !drawn(pe, 3)) {
 +        shield = 1;
-+        if (test_guard_sword && !strcmp(lonk_arm_kind, "Sword")) yours = 1;
++        if (test_guard_sword && (!strcmp(lonk_arm_kind, "Sword") || (test_combo && !strcmp(lonk_arm_kind, "Lsword")))) yours = 1;
 +    }
 +    lonk_armed = yours;
 +    lonk_arm_blunt = yours && ((test_combo && test_blunt) || bb_bool(player, "WeaponBlunt") == 1);
@@ -4315,20 +4376,53 @@ index c05d6c3..e15f9a6 100644
 +        if (test_jump_cut) {
 +            if (elapsed >= 36 && elapsed < 48 && grounded_low && !lonk_emote_left && !lonk_jump)
 +                lonk_test_land = .64f;
-+            attack = elapsed < 48 ? "" : elapsed < 66 ? "CutJumpSt" :
++            attack = elapsed < 48 ? "" : elapsed < (!strcmp(lonk_arm_kind, "Lsword") ? 73 : 66) ? "CutJumpSt" :
 +                     elapsed < 84 ? "CutJumpEd" : elapsed < 120 ? "CutJumpLand" : "";
++        }
++        if (test_charge)
++            attack = elapsed < 36 ? "" : elapsed < 95 ? "ChargeWait" :
++                     elapsed < 144 ? "ChargeMove" : elapsed < 207 ? "ChargeAttack" : "";
++        if (!test_jump_cut && !strcmp(lonk_arm_kind, "Lsword")) {
++            if (test_charge) attack = elapsed < 12 ? "" : elapsed < 158 ? "ChargeLSwordSpin" : elapsed < 230 ? "ChargeAttack" : "";
++            else attack = elapsed < 24 ? "" : elapsed < 42 ? "ChargeLSwordSpin" : elapsed < 90 ? "CutS1" :
++                          elapsed < 165 ? "CutSF" : elapsed < 220 ? "CutDash" : "";
 +        }
 +        test_combo = tick_down(test_combo);
 +    }
 +    /* Sprint sheathes the sword. CutDash begins one frame before the
 +       drawn flag changes, with the weapon already high on the right. */
 +    int dash_start = !strncmp(attack, "CutDash", 7) && (!attack[7] || attack[7] == '|');
-+    int cut = sword_cut(follows_lock && lonk_twin && (lonk_armed || dash_start) && !strcmp(lonk_arm_kind, "Sword") &&
-+                        !lonk_sneak && !lonk_swim && !lonk_climb && !lonk_you_moved ? attack : "");
++    int mirror = follows_lock && lonk_twin && (lonk_armed || dash_start) &&
++                 !lonk_sneak && !lonk_swim && !lonk_climb && !lonk_you_moved;
++    int cut = sword_cut(mirror && !strcmp(lonk_arm_kind, "Sword") ? attack : "");
++    int heavy = heavy_cut(mirror && !strcmp(lonk_arm_kind, "Lsword") ? attack : "", lonk_dt);
++    /* CutJumpSt plays through frame 16 at 30 Hz. CutJumpEd resumes
++       the same swing at 17, using the falling loop only on long drops. */
++    static float raised, descending, landed;
++    if (heavy == GAIT_HEAVY_JUMP) raised += lonk_dt;
++    heavy_jump_rate = 1.f;
++    if (heavy == GAIT_HEAVY_DROP) {
++        if (!descending && raised > 0)
++            heavy_jump_rate += fmaxf(0, 17.f / 30 - raised) / lonk_dt;
++        descending += lonk_dt;
++        if (descending < .7f && raised > 0) heavy = GAIT_HEAVY_JUMP;
++    } else {
++        descending = 0;
++        if (heavy != GAIT_HEAVY_JUMP) raised = 0;
++        if (raised > 16.f / 30) heavy_jump_rate = 0;
++    }
++    landed = heavy == GAIT_HEAVY_LAND ? landed + lonk_dt : 0;
++    if (landed > 1.f) heavy = 0;
++    if (heavy) cut = heavy;
++    int airborne_cut = cut == GAIT_JUMP_CUT || cut == GAIT_HEAVY_JUMP || cut == GAIT_HEAVY_DROP;
++    /* Taps use the same preparation. Switch to the looping hold
++       once the blade reaches the back of the wind-up. */
++    lonk_winding = cut >= GAIT_WINDUP && cut <= GAIT_WINDUP_3 ? lonk_winding + lonk_dt : 0;
++    if (lonk_winding >= .65f) cut = cut == GAIT_WINDUP_L ? GAIT_CHARGE_L : GAIT_CHARGE;
 +    if (cut) {
 +        idle_frames = 0;
 +        if (lonk_emote == GAIT_EQUIP || lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP ||
-+            (cut == GAIT_JUMP_CUT && lonk_emote == GAIT_JUMP)) lonk_emote_left = 0;
++            (airborne_cut && lonk_emote == GAIT_JUMP)) lonk_emote_left = 0;
 +    }
 +    int targeting = !strncmp(all, "LockOn", 6) || step || !strncmp(all,"SideStepLand",12) ||
 +                    !strncmp(all,"BackFlipLand",12) || test_lock;
@@ -4880,7 +4974,8 @@ index c05d6c3..e15f9a6 100644
 +            if (len > .4f) { aim_x = tx/len; aim_z = tz/len; }
 +        }
 +    }
-+    if (locking && !dodge) {
++    int charge_walk = cut == GAIT_CHARGE_FWD || cut == GAIT_CHARGE_L_FWD;
++    if ((locking || charge_walk) && !dodge) {
 +        if (lonk_gait >= GAIT_HOP_L && moved < 2) { mv[0] = mx/lonk_dt; mv[1] = mz/lonk_dt; }
 +        float forward = mv[0]*aim_x + mv[1]*aim_z, right = mv[1]*aim_x - mv[0]*aim_z;
 +        static int stride, pending;
@@ -4888,11 +4983,15 @@ index c05d6c3..e15f9a6 100644
 +        int want = moved < .001f || moved > 2 || hypotf(forward,right) < .2f ? GAIT_LOCK :
 +                   fabsf(right) > fabsf(forward) ? (right > 0 ? GAIT_RIGHT : GAIT_LEFT) :
 +                   forward > 0 ? GAIT_ADVANCE : GAIT_RETREAT;
-+        if (lonk_gait < GAIT_LOCK || lonk_gait > GAIT_RIGHT || !stride) stride = want;
++        if (charge_walk && want == GAIT_LOCK)
++            want = lonk_gait >= GAIT_CHARGE_FWD && stride ? stride : GAIT_ADVANCE;
++        if (!stride || (charge_walk ? lonk_gait < GAIT_CHARGE_FWD :
++                        lonk_gait < GAIT_LOCK || lonk_gait > GAIT_RIGHT)) stride = want;
 +        held = want == stride ? 0 : (pending == want ? held : 0) + lonk_dt;
 +        pending = want;
 +        if (held >= .05f) stride = want;
-+        move_gait = stride;
++        if (charge_walk) cut += stride - GAIT_ADVANCE;
++        else move_gait = stride;
 +    }
 +    int falls = lonk_falling > (lonk_air ? 0 : 12) || lonk_dive;   /* (his dive at once: it shows only in his fall) */
 +    if (lonk_kind != LONK_PHOTO) lonk_photo_there = 0;
@@ -4919,13 +5018,13 @@ index c05d6c3..e15f9a6 100644
 +    /* CutJumpSt adds a second upward impulse even at the top of
 +       a stationary jump. Apply once, never on the descent command. */
 +    static int was_jump_cut;
-+    int jump_cut = cut == GAIT_JUMP_CUT && !strncmp(attack, "CutJumpSt", 9);
++    int jump_cut = airborne_cut && !strncmp(attack, "CutJumpSt", 9);
 +    /* On uneven ground he can touch down a frame before the
 +       attack arrives. Allow the same impulse from his own floor. */
 +    int lift_cut = jump_cut && !was_jump_cut && (lonk_air || grounded_low) && !dodge && !lonk_dive && !lonk_climb && !lonk_swim;
 +    was_jump_cut = jump_cut;
 +    if (cut && !dodge && !lonk_emote_left && !lonk_climb && !lonk_swim &&
-+        (cut == GAIT_JUMP_CUT || (!lonk_air && !lonk_jump && !falls))) special = cut;
++        (airborne_cut || (!lonk_air && !lonk_jump && !falls))) special = cut;
 +    pouch_gait(special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? (lonk_you_glide ? GAIT_GLIDE : GAIT_FALL) : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
 +               lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_v < 0.5f ? GAIT_SWING :
 +               move_gait,
@@ -4935,7 +5034,7 @@ index c05d6c3..e15f9a6 100644
 +                                     (moved <= 0.001f && !lonk_air && !lonk_climb && !lonk_swim));
 +    if (match_facing) { dx = fx; dz = fz; }   /* standing beside you: same way you face */
 +#if defined(TOTK_GAME_V143)
-+    if (locking || dodge) { face_player = 0; dx = aim_x; dz = aim_z; }
++    if (locking || dodge || cut >= GAIT_CHARGE) { face_player = 0; dx = aim_x; dz = aim_z; }
 +#endif
 +    if (lonk_kind != LONK_SPAR) lonk_sparring = 0;
 +    if (lonk_sparring) { face_player = 0; dx = lonk_enemy[0] - a[0]; dz = lonk_enemy[2] - a[2]; }   /* (facing what he swings at) */
@@ -4950,6 +5049,11 @@ index c05d6c3..e15f9a6 100644
 +        if (fabsf(turn) < least) turn = fabsf(d) < least ? d : copysignf(least, d);
 +        hx = cosf(now + turn); hz = sinf(now + turn);
 +    }
++#if defined(TOTK_GAME_V143)
++    /* At full speed the heavy blade turns over twice a second.
++       Normal follow smoothing loses most of a quarter turn. */
++    if (heavy && !test_lock) { hx = fx; hz = fz; }
++#endif
 +    face[0] = hx; face[1] = hz;
 +#if defined(TOTK_GAME_V143)
 +    /* on the wall: lonk_climb_gap off it (a ray 1.4 m up finds it each frame and follows its turns, eased in: he slides
@@ -6765,11 +6869,13 @@ index c05d6c3..e15f9a6 100644
 +    }
 +#endif
 +#if defined(TOTK_GAME_V143)
++    int charge_trial = (used = 0, sscanf(line, "survey lonk testcombo charge %n", &used)) == 0 && used && !line[used];
 +    int jump_trial = (used = 0, sscanf(line, "survey lonk testcombo jump %n", &used)) == 0 && used && !line[used];
 +    int blunt_trial = (used = 0, sscanf(line, "survey lonk testcombo blunt %n", &used)) == 0 && used && !line[used];
-+    if (!kind && (jump_trial || blunt_trial || ((used = 0, sscanf(line, "survey lonk testcombo %n", &used)) == 0 && used && !line[used]))) {
++    if (!kind && (charge_trial || jump_trial || blunt_trial || ((used = 0, sscanf(line, "survey lonk testcombo %n", &used)) == 0 && used && !line[used]))) {
 +        pthread_mutex_lock(&survey_lock);
 +        if (stalk_left && stalker_count) {
++            test_charge = charge_trial;
 +            test_jump_cut = jump_trial;
 +            test_blunt = blunt_trial;
 +            test_lock = test_combo = 240;

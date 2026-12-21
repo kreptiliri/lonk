@@ -511,6 +511,61 @@ def main():
             body[key] = still['Body'][key]
         body['Child Nodes'] = [arm, 178]
         root['Body']['Child Nodes'].insert(-1, {'Condition': case, 'Node Index': blend})
+    # Keep the charged sword over directional steps. Share the same
+    # stationary charge with the full-body hold and the upper-body layer.
+    # The guard edits above freed four old menu frame controllers.
+    taken = reached(doc)
+    charge = (310, 166, 209, 249, 211, 213, 278, 280)
+    clips = ('Sword_Charge_Wait', 'Sword_Charge_Wait_L', 'Sword_Attack_Charge', 'Sword_Attack_Charge_L',
+             'Charge_Move_F', 'Charge_Move_B', 'Charge_Move_L', 'Charge_Move_R')
+    for i, name in zip(charge, clips):
+        if i in taken:
+            sys.exit(f'no spare node for {name}')
+        leaf = nodes[i]
+        leaf.pop('Sync Controls', None)
+        leaf['Node Type'] = 'SkeletalAnimation'
+        leaf['Body'] = dict(nodes[266]['Body'], Animation=name)
+        t = 3000.0 + len(choices)
+        choices.append({'Condition Min': t - 0.5, 'Condition Max': t + 0.5, 'Node Index': i})
+    # Two-handed attacks share the selector but have a longer wind-up.
+    # The first strike picks up nine animation frames into its clip.
+    heavy = (246, 262, 264, 267, 269, 293, 295, 298, 300)
+    if any(i in taken or nodes[i]['Node Type'] != 'FrameController' for i in (*heavy, 309, 311)):
+        sys.exit('no spare nodes for heavy attacks')
+    clips = ('Charge', 'Charge_Wait', 'Attack_Charge', 'Attack_S1', 'Attack_SF',
+             'Attack_Dash', 'Attack_Jump', 'Attack_Jump_Loop', 'Attack_Jump_Land')
+    for i, suffix in zip(heavy, clips):
+        leaf = nodes[i]
+        leaf.pop('Sync Controls', None)
+        leaf['Node Type'] = 'SkeletalAnimation'
+        leaf['Body'] = dict(nodes[266]['Body'], Animation='Lsword_' + suffix)
+        if suffix == 'Attack_S1':
+            nodes[311]['Body'].update({'Start Frame': 9.0, 'End Frame': -1.0, 'Loop Flags': 0})
+            leaf['Body']['Frame Controls'] = [311]
+        t = 3000.0 + len(choices)
+        choices.append({'Condition Min': t - 0.5, 'Condition Max': t + 0.5, 'Node Index': i})
+    squat['Body']['Child Nodes'] = choices + [squat['Body']['Child Nodes'][-1]]
+    # Strip translation from the spin while retaining its rotating skeleton.
+    for blend, spin in ((208, 209), (231, 249)):
+        if blend in taken or nodes[blend]['Node Type'] != 'BoneBlender':
+            sys.exit('no free spin blend')
+        nodes[blend]['Body'] = dict(holds[0]['Body'], **{'Child Nodes': [standing['Node Index'], spin]})
+        next(c for c in choices if c['Node Index'] == spin)['Node Index'] = blend
+    # Follow the player's yaw and travel, keeping the heavy weapon's
+    # hip motion. Removing Skl_Root too flattens the swing and slam.
+    nodes[309]['Node Type'] = 'BoneBlender'
+    nodes[309]['Body'] = dict(holds[0]['Body'], **{'Child Nodes': [standing['Node Index'], 178]})
+    root['Body']['Child Nodes'].insert(-1, {'Condition': 20, 'Node Index': 309})
+    # Guard only weights the arms fully. A charge needs the whole torso.
+    torso = next(g for g in doc['Bone Groups'] if g['Name'] == 'ArmLR')
+    bones = [dict(b, Unknown=1.0) if b['Name'] in ('Spine_1', 'Spine_2', 'Head', 'Neck') else b.copy()
+             for b in torso['Bones']]
+    doc['Bone Groups'].append(dict(torso, Name='Charge', Bones=bones))
+    for case, blend, arm in ((18, 224, 310), (19, 232, 166)):
+        if blend in taken or nodes[blend]['Node Type'] != 'BoneBlender':
+            sys.exit('no free charge blend')
+        nodes[blend]['Body'] = dict(nodes[222]['Body'], **{'Bone Group Name': 'Charge', 'Child Nodes': [arm, 178]})
+        root['Body']['Child Nodes'].insert(-1, {'Condition': case, 'Node Index': blend})
     # every clip his tree names must be one of Link's (a missing one plays nothing: he freezes in his last pose)
     anims = b''.join(zstandard.ZstdDecompressor(dict_data=zs).decompress(read(f'Model/{f}.anim.bfres.zs'), max_output_size=1 << 28)
                      for f in ('Player_Animation', 'Player_Demo_Animation'))
