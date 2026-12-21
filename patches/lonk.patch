@@ -26,7 +26,7 @@ index 9179e3c..95d94aa 100644
  #endif
  #ifndef GAME_NAME
 diff --git a/games/totk/runtime/world_survey.c b/games/totk/runtime/world_survey.c
-index c05d6c3..c0817ca 100644
+index c05d6c3..3aefd56 100644
 --- a/games/totk/runtime/world_survey.c
 +++ b/games/totk/runtime/world_survey.c
 @@ -5,7 +5,10 @@
@@ -360,7 +360,7 @@ index c05d6c3..c0817ca 100644
      survey_enabled = 1;
      fprintf(stderr, "[survey] enabled: test profile, game frame-end commands, original forceSetMatrix\n");
  }
-@@ -282,66 +553,7091 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
+@@ -282,66 +553,7231 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
                  tag, status, (unsigned long long)frame, (unsigned long long)actor, xyz[0], xyz[1], xyz[2]);
      else fprintf(stderr, "[survey] tag=%s status=%s frame=%llu actor=0\n", tag, status, (unsigned long long)frame);
  }
@@ -1271,7 +1271,7 @@ index c05d6c3..c0817ca 100644
 +        float hl = sqrtf(nn[0] * nn[0] + nn[2] * nn[2]);
 +        nn[0] = nn[0] / hl * 0.5f; nn[2] = nn[2] / hl * 0.5f; nn[1] = 0.866f;
 +    }
-+    if (drawn_contact.lean > 0) {
++    if (drawn_contact.lean != 0) {
 +        up[0] = sinf(drawn_contact.lean)*drawn_contact.fx; up[1] = cosf(drawn_contact.lean);
 +        up[2] = sinf(drawn_contact.lean)*drawn_contact.fz;
 +    }
@@ -2564,7 +2564,9 @@ index c05d6c3..c0817ca 100644
 +       GAIT_CHARGE_FWD, GAIT_CHARGE_BACK, GAIT_CHARGE_LEFT, GAIT_CHARGE_RIGHT,
 +       GAIT_CHARGE_L_FWD, GAIT_CHARGE_L_BACK, GAIT_CHARGE_L_LEFT, GAIT_CHARGE_L_RIGHT,
 +       GAIT_HEAVY_WIND, GAIT_HEAVY_SPIN, GAIT_HEAVY_SLAM, GAIT_HEAVY_CUT, GAIT_HEAVY_FINISH,
-+       GAIT_HEAVY_DASH, GAIT_HEAVY_JUMP, GAIT_HEAVY_DROP, GAIT_HEAVY_LAND, GAITS };
++       GAIT_HEAVY_DASH, GAIT_HEAVY_JUMP, GAIT_HEAVY_DROP, GAIT_HEAVY_LAND,
++       GAIT_BOW_CARRY, GAIT_BOW_READY, GAIT_BOW_LOAD, GAIT_BOW_AIM, GAIT_BOW_SHOOT,
++       GAIT_BOW_AIR_LOAD, GAIT_BOW_AIR_AIM, GAIT_BOW_AIR_SHOOT, GAITS };
 +static const char *const gait_names[GAITS] = {"idle", "walk", "run", "dash", "party", "look around", "surprise", "eat", "meal", "yuck",
 +                                              "jump", "fall", "sulk", "look up", "draw", "swim", "tread water", "climb", "glide", "swing", "fast swim", "crouch", "sneak walk", "sneak run", "sneak hop",
 +                                              "lock", "advance", "retreat", "strafe left", "strafe right", "hop left", "hop right", "flip", "flip land", "hop forward",
@@ -2573,7 +2575,22 @@ index c05d6c3..c0817ca 100644
 +                                              "charge advance", "charge retreat", "charge step left", "charge step right",
 +                                              "left charge advance", "left charge retreat", "left charge step left", "left charge step right",
 +                                              "heavy wind", "heavy spin", "heavy slam", "heavy cut", "heavy finish",
-+                                              "heavy dash", "heavy jump", "heavy drop", "heavy land"};
++                                              "heavy dash", "heavy jump", "heavy drop", "heavy land",
++                                              "bow carry", "bow ready", "bow load", "bow aim", "bow shoot",
++                                              "air bow load", "air bow aim", "air bow shoot"};
++static int lonk_bow, bow_legs;
++static float bow_clock_scale = 1.f;
++
++static int bow_pose(const char *commands, int air) {
++    const char *upper = strchr(commands, '|');
++    if (!upper) return 0;
++    upper++;
++    size_t n = strcspn(upper, "|");
++    int pose = n == 9 && !strncmp(upper, "BowReLoad", n) ? GAIT_BOW_LOAD :
++               n == 9 && !strncmp(upper, "BowCharge", n) ? GAIT_BOW_AIM :
++               n == 8 && !strncmp(upper, "BowShoot", n) ? GAIT_BOW_SHOOT : 0;
++    return pose && air ? pose + GAIT_BOW_AIR_LOAD - GAIT_BOW_LOAD : pose;
++}
 +
 +/* The first two seconds of ChargeLSwordSpin are the draw-back and
 +   acceleration. The actor supplies the turn, even during the short loop. */
@@ -2618,7 +2635,7 @@ index c05d6c3..c0817ca 100644
 +
 +static float lonk_winding, heavy_jump_rate;
 +static int lonk_body_emote;   /* his body slot is playing the UseItem command (an emote, his take-off) */
-+static KEEP int lonk_pose = -1, lonk_cling;   /* "survey lonk pose <swim|fastswim|tread|climb|cling|climbdown|climbleft|climbright|glide|swing|off>": play that loop where he stands (cling: 1 hanging still, 2 to 4 down, left, right) */
++static KEEP int lonk_pose = -1, lonk_cling;   /* "survey lonk pose <swim|fastswim|tread|climb|cling|climbdown|climbleft|climbright|glide|swing|bowwalk|bowair|off>": play that loop where he stands (cling: 1 hanging still, 2 to 4 down, left, right) */
 +static int lonk_pose_left;   /* (frames the pose has left) */
 +static int lonk_you_glide;   /* your body plays a glide (the paraglider) */
 +static int lonk_equip_clip;   /* the mod's draw/put away clip: 21 sword, 22 two-hander, 23 spear out; 24 two-hander, 25 spear, else sword away */
@@ -2648,8 +2665,15 @@ index c05d6c3..c0817ca 100644
 +       A flip uses its own arm motion through take-off and recovery. */
 +    if (gait >= GAIT_LOCK) {
 +        int guard = gait < GAIT_CUT1 && lonk_twin && lonk_shield && gait != GAIT_FLIP && gait != GAIT_FLIP_LAND;
-+        hold[gait] = gait >= GAIT_HEAVY_WIND ? 20 : gait >= GAIT_CHARGE_L_FWD ? 19 : gait >= GAIT_CHARGE_FWD ? 18 : guard ? (lonk_armed ? 17 : 16) : 14;
++        hold[gait] = gait >= GAIT_BOW_AIR_LOAD ? 29 + gait - GAIT_BOW_AIR_LOAD : gait >= GAIT_BOW_CARRY ? 27 + gait - GAIT_BOW_CARRY :
++                     gait >= GAIT_HEAVY_WIND ? 20 : gait >= GAIT_CHARGE_L_FWD ? 19 : gait >= GAIT_CHARGE_FWD ? 18 : guard ? (lonk_armed ? 17 : 16) : 14;
 +    }
++    /* The arm draw is a one-shot. Keep its progress through landing,
++       then change just the arm layer before the 24-frame clip wraps. */
++    static float draw_age;
++    int aiming = gait == GAIT_BOW_AIM || gait == GAIT_BOW_AIR_AIM;
++    draw_age = aiming ? draw_age + lonk_dt : 0;
++    if (draw_age >= .55f) hold[gait] = 32;
 +    hold[GAIT_EQUIP] = lonk_equip_clip;   /* drawing or putting away: which clip (the mod's selector under UseItem, 21 to 25) */
 +    /* The emotes and his take-off are the UseItem command, played in his body slot, its string picking the clip (the mod
 +       renamed some: look around, the take-off, a startle, a sulk, look up). They used to go through PauseMenuWait's case
@@ -2740,18 +2764,21 @@ index c05d6c3..c0817ca 100644
 +        if (on >= GAIT_LOW || on == GAIT_PARTY) {
 +            struct { const char *name; uint64_t zero; } key = {"Temperature", 0};
 +            float pose = on == GAIT_PARTY ? 0.f : 3000.f + on - GAIT_LOW;
-+            if (on >= GAIT_HEAVY_WIND) pose = 3036.f + on - GAIT_HEAVY_WIND;
++            if (on >= GAIT_BOW_AIR_LOAD) pose = 3047.f;
++            else if (on >= GAIT_BOW_CARRY) pose = bow_legs >= GAIT_LOCK ? 3004.f + bow_legs - GAIT_LOCK : 3048.f + bow_legs;
++            else if (on >= GAIT_HEAVY_WIND) pose = 3036.f + on - GAIT_HEAVY_WIND;
 +            else if (on >= GAIT_CHARGE) pose = 3028.f + on - GAIT_CHARGE - (on >= GAIT_CHARGE_L_FWD ? 4 : 0);
 +            if (lonk_arm_blunt && on >= GAIT_CUT1 && on <= GAIT_FINISH)
 +                pose = 3024.f + on - GAIT_CUT1;
 +            ((void (*)(uintptr_t, const void *, float))set_float)(bb, &key, pose);
-+            if ((on == GAIT_STEP || on >= GAIT_HOP_L) && lonk_gait != on && !emote_cmd) {
++            if ((on == GAIT_STEP || on >= GAIT_HOP_L) && lonk_gait != on && !emote_cmd &&
++                !(aiming && (lonk_gait == GAIT_BOW_AIR_AIM || lonk_gait == GAIT_BOW_AIM))) {
 +                /* Keep the fade into the backswing. It lasts longer than
 +                   the strike, so restart the hit via Lift without it. */
 +                /* The finisher starts low and turns before impact.
 +                   Blend into that crouch instead of snapping down. */
 +                int strike = (on >= GAIT_CUT1 && on <= GAIT_CUT3) || on == GAIT_DASH_CUT ||
-+                             on == GAIT_HEAVY_CUT || on == GAIT_HEAVY_DASH || on == GAIT_HEAVY_SPIN;
++                             on == GAIT_HEAVY_CUT || on == GAIT_HEAVY_DASH || on == GAIT_HEAVY_SPIN || on == GAIT_BOW_SHOOT || on == GAIT_BOW_AIR_SHOOT;
 +                anim_command(actor, strike ? "Lift" : "UseItem", body_slot);
 +                anim_command(actor, "PauseMenuWait", body_slot);
 +            }
@@ -2825,6 +2852,10 @@ index c05d6c3..c0817ca 100644
 +                     fminf(fmaxf(shown == GAIT_DASH ? 1.75f * speed / LONK_SPRINT : 1.5f * speed / LONK_RUN, 1.0f), 2.5f);   /* never slow motion */
 +        /* Same clip, different clocks: in two paired dives his head passed waist
 +           height at 0.62 s, the player's at 0.34 s. Only accelerate the dive. */
++        if (aiming && hold[gait] != 32) rate = 1.25f;
++        /* Bullet time slows his entire body slot, but the player's bow
++           still draws in real time. Correct only active air shots. */
++        if (shown >= GAIT_BOW_AIR_LOAD) rate *= bow_clock_scale;
 +        if (shown == GAIT_FLIP) rate = 1.6f;
 +        if (shown >= GAIT_WINDUP && shown < GAIT_CHARGE && lonk_winding < .16f) rate = 2.f;
 +        if (shown >= GAIT_CHARGE_FWD && shown < GAIT_HEAVY_WIND) rate = fminf(1.6f, fmaxf(.65f, speed / 1.7f));
@@ -2836,9 +2867,11 @@ index c05d6c3..c0817ca 100644
 +             shown == GAIT_HEAVY_CUT || shown == GAIT_HEAVY_DASH) && shown != lonk_gait) rate = .15f;
 +        /* At rate 1 the forward stride covers about 3.8 m/s. His shorter
 +           backward and sideways steps only cover about 2.2 m/s. */
-+        if (shown >= GAIT_ADVANCE && shown <= GAIT_RIGHT) {
-+            float stride_speed = shown == GAIT_ADVANCE ? 3.8f : shown == GAIT_RETREAT ? 2.3f : 2.2f;
++        int stride = shown == GAIT_BOW_AIM && hold[gait] == 32 ? bow_legs : shown;
++        if (stride >= GAIT_ADVANCE && stride <= GAIT_RIGHT) {
++            float stride_speed = stride == GAIT_ADVANCE ? 3.8f : stride == GAIT_RETREAT ? 2.3f : 2.2f;
 +            rate = fminf(1.85f, fmaxf(.45f, speed / stride_speed));
++            if (lonk_pose == GAIT_BOW_AIM && shown == GAIT_BOW_AIM) rate = 1.45f;
 +        }
 +        if (shown == GAIT_CREEP) rate = fminf(1.3f, fmaxf(0.5f, speed * 0.8f / 1.5f));
 +        if (shown == GAIT_SCURRY) rate = fminf(1.6f, fmaxf(0.7f, speed / 3.0f));
@@ -3358,6 +3391,7 @@ index c05d6c3..c0817ca 100644
 +        shield = 1;
 +        if (test_guard_sword && (!strcmp(lonk_arm_kind, "Sword") || (test_combo && !strcmp(lonk_arm_kind, "Lsword")))) yours = 1;
 +    }
++    lonk_bow = drawn(pe, 3) && !yours && !shield;
 +    lonk_armed = yours;
 +    lonk_arm_blunt = yours && ((test_combo && test_blunt) || bb_bool(player, "WeaponBlunt") == 1);
 +    if (yours) { int v = bb_bool(player, "IsAttachedWeapon"); if (v != -9) lonk_arm_fused = v == 1; }
@@ -3374,7 +3408,15 @@ index c05d6c3..c0817ca 100644
 +        if (!eu) continue;
 +        /* his bow never stays out without yours: the game draws it on him by itself (he's the pause menu's Link: right after
 +           you picked up arrows it came out and sat in his left hand 80 s, till you picked up a mushroom; measured) */
-+        if (drawn(eu, 3) && !drawn(pe, 3)) {
++        if (lonk_bow) {
++            reaching = 0;
++            if (drawn(eu, 0)) sheathe(eu, 0, 0);
++            if (drawn(eu, 4)) sheathe(eu, 4, 0);
++            lonk_shield = 0;
++            if (!drawn(eu, 3)) draw(eu, 3);
++            continue;
++        }
++        if (drawn(eu, 3)) {
 +            static unsigned times; static uint64_t said_at;
 +            sheathe(eu, 3, 0); times++;
 +            if (body_frame_now - said_at > 120) { lonk_say("[survey] lonk: his bow was out on its own, put away (%u)\n", times); said_at = body_frame_now; }
@@ -3833,6 +3875,7 @@ index c05d6c3..c0817ca 100644
 +        if (lonk_body) read_mem(lonk_body + 0x1ec, &clock, sizeof clock);
 +        if (lonk_body && lonk_body == last_body && last_clock >= 0 && clock > last_clock) {   /* (a new clip starts its clock over) */
 +            float anim = (clock - last_clock) / 30;
++            bow_clock_scale = anim > 0 && anim < wall * .4f ? fminf(24.f, wall / anim) : 1.f;
 +            if (anim > lonk_dt * 0.5f && anim < lonk_dt * 2) dt = anim;
 +        }
 +        /* The game is paused (the menu: his clip froze mid-stride while he ran on 6 m, and his arrival emote started in
@@ -3861,6 +3904,8 @@ index c05d6c3..c0817ca 100644
 +    if (!isfinite(flen) || flen < 0.1f) { fx = 0; fz = 1; } else { fx /= flen; fz /= flen; }
 +    /* the player's speed (m/s, smoothed), for walking beside him */
 +    static float last_p[3], player_speed;
++    float bow_dy = p[1] - last_p[1];
++    int bow_time = 0;
 +    float moved_p = hypotf(p[0] - last_p[0], p[2] - last_p[2]);
 +    /* you jumped 15 m in a frame: a respawn after dying (an autosave can be far off) or a load. He'd sprinted over from
 +       where you died (tested: pop next to me) */
@@ -4424,6 +4469,20 @@ index c05d6c3..c0817ca 100644
 +        if (lonk_emote == GAIT_EQUIP || lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP ||
 +            (airborne_cut && lonk_emote == GAIT_JUMP)) lonk_emote_left = 0;
 +    }
++    int bow = follows_lock && lonk_twin && lonk_bow && !lonk_sneak && !lonk_swim && !lonk_climb &&
++              !lonk_dive && !lonk_you_moved && !cut && !dodge;
++    int air_bow = bow && lonk_air && !strncmp(all, "Jump|", 5);
++    int shot = bow ? bow_pose(all, air_bow) : 0;
++    /* Between aerial shots the upper slot briefly clears. Keep following
++       the player's slowed travel until the bow goes away or we land. */
++    static int floating;
++    floating = air_bow && (shot || floating);
++    bow_time = floating;
++    if (bow) {
++        idle_frames = 0;
++        if (lonk_emote == GAIT_EQUIP || lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP ||
++            (air_bow && shot && lonk_emote == GAIT_JUMP)) lonk_emote_left = 0;
++    }
 +    int targeting = !strncmp(all, "LockOn", 6) || step || !strncmp(all,"SideStepLand",12) ||
 +                    !strncmp(all,"BackFlipLand",12) || test_lock;
 +    lock_left = !follows_lock || lonk_sneak || lonk_swim || lonk_climb || lonk_you_moved ? 0 :
@@ -4656,7 +4715,11 @@ index c05d6c3..c0817ca 100644
 +#if defined(TOTK_GAME_V143)
 +        if (!lonk_dive && v > 0.01f && isfinite(a[1]) && ray_blocked(a, lonk_air_vel[0] / v, lonk_air_vel[1] / v, 1.0f)) v = 0;
 +#endif
-+        if (v > 0) { a[0] += lonk_air_vel[0] * lonk_dt; a[2] += lonk_air_vel[1] * lonk_dt; }
++        if (v > 0) {
++            float dt = bow_time ? fminf(lonk_dt, moved_p / v) : lonk_dt;
++            a[0] += lonk_air_vel[0] * dt; a[2] += lonk_air_vel[1] * dt;
++            v *= dt / lonk_dt;
++        }
 +        lonk_v = v;   /* (he lands with it) */
 +        dist = 0;
 +    } else if (dist > 0.01f) {
@@ -5025,6 +5088,23 @@ index c05d6c3..c0817ca 100644
 +    was_jump_cut = jump_cut;
 +    if (cut && !dodge && !lonk_emote_left && !lonk_climb && !lonk_swim &&
 +        (airborne_cut || (!lonk_air && !lonk_jump && !falls))) special = cut;
++    if (bow && special < 0 && !lonk_emote_left && !dodge && !lonk_climb && !lonk_swim) {
++        if (air_bow && shot) special = shot;
++        else if (shot && !air_bow && !strncmp(all, "SideStepLand|", 13)) {
++            bow_legs = GAIT_LOCK;
++            special = shot;
++        }
++        else if (!lonk_air && !lonk_jump && !falls) {
++            bow_legs = move_gait >= GAIT_LOCK && move_gait <= GAIT_RIGHT ? move_gait :
++                       move_gait == GAIT_WALK || move_gait == GAIT_RUN ? move_gait : GAIT_IDLE;
++            special = shot ? shot : locking ? GAIT_BOW_READY : GAIT_BOW_CARRY;
++        }
++    }
++    if ((lonk_pose == GAIT_BOW_AIM || lonk_pose == GAIT_BOW_AIR_AIM) &&
++        (special < 0 || special == GAIT_BOW_CARRY) && grounded_low && !lonk_emote_left) {
++        special = lonk_pose;
++        bow_legs = lonk_pose_left > 150 ? GAIT_ADVANCE : GAIT_LEFT;
++    }
 +    pouch_gait(special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? (lonk_you_glide ? GAIT_GLIDE : GAIT_FALL) : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
 +               lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_v < 0.5f ? GAIT_SWING :
 +               move_gait,
@@ -5052,7 +5132,7 @@ index c05d6c3..c0817ca 100644
 +#if defined(TOTK_GAME_V143)
 +    /* At full speed the heavy blade turns over twice a second.
 +       Normal follow smoothing loses most of a quarter turn. */
-+    if (heavy && !test_lock) { hx = fx; hz = fz; }
++    if ((heavy || shot || bow_time) && !test_lock) { hx = fx; hz = fz; }
 +#endif
 +    face[0] = hx; face[1] = hz;
 +#if defined(TOTK_GAME_V143)
@@ -5452,6 +5532,7 @@ index c05d6c3..c0817ca 100644
 +                    ground_src = "back out";
 +                } else {
 +                vy -= LONK_GRAVITY * lonk_dt;
++                if (bow_time && isfinite(bow_dy)) vy = fmaxf(-20.f, fminf(8.f, bow_dy / lonk_dt));
 +                /* you're gliding: so is he (no paraglider of his own, his arms up anyway), sinking as fast as you do */
 +                if (lonk_you_glide && vy < 0) vy = fmaxf(vy, fminf(fmaxf(player_climb, -6.0f), -1.5f));
 +                feet = fmaxf(feet + vy * lonk_dt, h); ground_src = "falling"; if (feet == h) { vy = 0; ground_src = "ray"; } } }
@@ -5476,6 +5557,36 @@ index c05d6c3..c0817ca 100644
 +        int grounded = vy == 0 && (!strcmp(ground_src, "ray") || !strcmp(ground_src, "stairs") ||
 +                                  !strcmp(ground_src, "step up")) && up > 0.45f;
 +        contact_step(snap ? 0 : -incoming, speed_before, braking && !pushed_left, grounded && !lonk_sneak, hx, hz, frame, a);
++#if defined(TOTK_GAME_V143)
++        /* Once the string is taut, the line between the player's wrists
++           follows the shot. Pivot around his hips and use the existing
++           contact correction to keep both feet under the moving torso. */
++        static float bow_pitch;
++        int drawing = shot == GAIT_BOW_AIM || shot == GAIT_BOW_AIR_AIM;
++        int releasing = shot == GAIT_BOW_SHOOT || shot == GAIT_BOW_AIR_SHOOT;
++        float pitch = releasing ? bow_pitch : 0;
++        if (drawing) {
++            float cell[3], l[3], r[3];
++            int src;
++            for (int j = 0; j < 3; j++) cell[j] = 10 * floorf(p[j] / 10);
++            if (body_bone(0, 1, cell, frame, l, &src) && body_bone(0, 4, cell, frame, r, &src)) {
++                float span = hypotf(l[0]-r[0], l[2]-r[2]);
++                float height = r[1]-l[1], length = hypotf(span, height);
++                if (length > .68f && length < .92f && isfinite(span))
++                    pitch = fminf(.26f, fmaxf(-.22f, atan2f(height, span) - .025f));
++            } else pitch = bow_pitch;
++        }
++        bow_pitch += (pitch - bow_pitch) * ease(.23f);
++        if ((!shot && lonk_gait != GAIT_BOW_READY && lonk_gait != GAIT_BOW_CARRY) || lonk_swim || lonk_climb)
++            bow_pitch = 0;
++        if (fabsf(bow_pitch) > .004f && !foot_ik_off && contact.plant == 0) {
++            contact.lean += bow_pitch;
++            contact.back += .88f * sinf(bow_pitch);
++            contact.drop += .88f * (1 - cosf(bow_pitch));
++            contact.fx = hx;
++            contact.fz = hz;
++        }
++#endif
 +        ground = feet;
 +        /* lost for 3 s (5 m above or below you or 30 m away and not getting anywhere, 60 m away, stuck against something, or
 +           nothing under him): he's back behind you. Up a staircase or off on a run of his own is fine. */
@@ -5653,6 +5764,34 @@ index c05d6c3..c0817ca 100644
 +            squat_drop += fminf(limit, fmaxf(-limit, next-squat_drop));
 +            matrix[7] -= squat_drop * fminf(1, sneak_release/.10f);
 +        } else squat_drop = last_fit = hop_blend = 0;
++        /* The stationary bow root removes stride travel, including the
++           rise between footfalls. Follow his ankle separation, not the
++           arm clock, which loops independently once the string is taut. */
++        static float rise, sway, previous_split;
++        static uint64_t split_frame;
++        float up_step = 0, side_step = 0;
++        if (lonk_gait >= GAIT_BOW_CARRY && lonk_gait <= GAIT_BOW_SHOOT &&
++            (bow_legs == GAIT_WALK || bow_legs == GAIT_RUN ||
++             (bow_legs >= GAIT_ADVANCE && bow_legs <= GAIT_RIGHT)) && !lonk_air) {
++            float l[3], r[3], cell[3] = {0};
++            int src;
++            if (body_bone(1, 8, cell, frame, l, &src) && body_bone(1, 9, cell, frame, r, &src)) {
++                float split = l[1] - r[1];
++                float lead = frame == split_frame + 1 ? fminf(.10f, fmaxf(-.10f, split-previous_split)) : 0;
++                previous_split = split;
++                split_frame = frame;
++                int lateral = bow_legs == GAIT_LEFT || bow_legs == GAIT_RIGHT;
++                float phase = fminf(1, fmaxf(-1, (split + lead) / (lateral ? .185f : .405f)));
++                float weight = bow_legs == GAIT_WALK ? .45f : 1;
++                up_step = weight * (lateral ? .102f - .079f * phase * phase : .089f - .134f * phase * phase);
++                side_step = weight * .013f * phase;
++            }
++        }
++        rise += fminf(1.55f*lonk_dt, fmaxf(-1.55f*lonk_dt, up_step-rise));
++        sway += (side_step-sway)*ease(.55f);
++        matrix[7] += rise;
++        matrix[3] += hz*sway;
++        matrix[11] -= hx*sway;
 +        for (int r = 0; r < 3; r++) lonk_pop[r] *= 1 - ease(0.2f);
 +        /* forceSetMatrix's flags: with 0 the game takes every frame as a teleport and resets his cloth, so his ponytail hung
 +           still (tested: "mine bounces"); with 1 it moves with him. A real jump (over a metre in a frame: popping back
@@ -6982,11 +7121,12 @@ index c05d6c3..c0817ca 100644
 +    }
 +    if ((used = 0, sscanf(line, "survey lonk pose %15s %n", word, &used)) == 1 && used && !line[used]) {
 +        static const struct { const char *name; int gait, cling; } poses[] = {
-+            {"swim", GAIT_SWIM, 0}, {"tread", GAIT_TREAD, 0}, {"climb", GAIT_CLIMB, 0}, {"cling", GAIT_CLIMB, 1}, {"climbdown", GAIT_CLIMB, 2}, {"climbleft", GAIT_CLIMB, 3}, {"climbright", GAIT_CLIMB, 4}, {"glide", GAIT_GLIDE, 0}, {"swing", GAIT_SWING, 0}, {"fastswim", GAIT_SWIMDASH, 0}, {"off", -1, 0}};
++            {"swim", GAIT_SWIM, 0}, {"tread", GAIT_TREAD, 0}, {"climb", GAIT_CLIMB, 0}, {"cling", GAIT_CLIMB, 1}, {"climbdown", GAIT_CLIMB, 2}, {"climbleft", GAIT_CLIMB, 3}, {"climbright", GAIT_CLIMB, 4}, {"glide", GAIT_GLIDE, 0}, {"swing", GAIT_SWING, 0}, {"fastswim", GAIT_SWIMDASH, 0},
++            {"bowwalk", GAIT_BOW_AIM, 0}, {"bowair", GAIT_BOW_AIR_AIM, 0}, {"off", -1, 0}};
 +        int found = 0;
 +        for (unsigned k = 0; k < sizeof poses / sizeof *poses; k++)
 +            if (!strcmp(word, poses[k].name)) { lonk_pose = poses[k].gait; lonk_cling = poses[k].cling; lonk_pose_left = 300; found = 1; }
-+        fprintf(stderr, found ? "[survey] lonk: pose %s\n" : "[survey] rejected: lonk pose <swim|fastswim|tread|climb|cling|climbdown|climbleft|climbright|glide|swing|off> (%s)\n", word);
++        fprintf(stderr, found ? "[survey] lonk: pose %s\n" : "[survey] rejected: lonk pose <swim|fastswim|tread|climb|cling|climbdown|climbleft|climbright|glide|swing|bowwalk|bowair|off> (%s)\n", word);
 +        return 1;
 +    }
 +    unsigned every;

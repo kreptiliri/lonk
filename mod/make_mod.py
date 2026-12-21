@@ -566,6 +566,35 @@ def main():
             sys.exit('no free charge blend')
         nodes[blend]['Body'] = dict(nodes[222]['Body'], **{'Bone Group Name': 'Charge', 'Child Nodes': [arm, 178]})
         root['Body']['Child Nodes'].insert(-1, {'Condition': case, 'Node Index': blend})
+    # Event nodes are separate from child and frame-control links. Only
+    # recycle slots with no remaining users, including inactive branches.
+    arms = (9, 17, 25, 128, 168, 172)
+    layers = (180, 181, 194, 196, 350, 176)
+    slots = (*arms, *layers, 179, 351)
+    events = {e for n in nodes.values() for e in n.get('Body', {}).get('Events', [])}
+    taken = reached(doc)
+    if any(i in events or i in taken or nodes[i]['Node Type'] != 'Event' for i in slots):
+        sys.exit('no spare nodes for bow poses')
+    # Allow some stride motion through the spine while the hands hold
+    # the draw. Float_N is a tilted full-body pose without its parent.
+    archery = [dict(b, Unknown=0.82) if b['Name'] == 'Spine_1' else b.copy() for b in bones]
+    doc['Bone Groups'].append(dict(torso, Name='Bow', Bones=archery))
+    bow = ('Move_Run_Upper', 'Lockon_Wait', 'Attack_Load', 'Attack_Charge', 'Attack_Shoot', 'Attack_Charge')
+    for case, (arm, layer, name) in enumerate(zip(arms, layers, bow), 27):
+        nodes[arm]['Node Type'] = 'SkeletalAnimation'
+        nodes[arm]['Body'] = dict(nodes[266]['Body'], Animation='Bow_' + name)
+        nodes[layer]['Node Type'] = 'BoneBlender'
+        nodes[layer]['Body'] = dict(nodes[222]['Body'], **{'Bone Group Name': 'Bow', 'Child Nodes': [arm, 178]})
+        root['Body']['Child Nodes'].insert(-1, {'Condition': case, 'Node Index': layer})
+    # The draw lasts 24 frames. Loop only its settled end while the legs
+    # keep stepping, even when the movement selector changes direction.
+    nodes[179]['Node Type'] = 'FrameController'
+    nodes[179]['Body'] = dict(nodes[311]['Body'], **{'Start Frame': 22.0})
+    nodes[172]['Body']['Frame Controls'] = [179]
+    nodes[351]['Node Type'] = 'SkeletalAnimation'
+    nodes[351]['Body'] = dict(nodes[266]['Body'], Animation='Fall_Loop')
+    for t, i in enumerate((351, 247, 173, 177), 3047):
+        squat['Body']['Child Nodes'].insert(-1, {'Condition Min': t - 0.5, 'Condition Max': t + 0.5, 'Node Index': i})
     # every clip his tree names must be one of Link's (a missing one plays nothing: he freezes in his last pose)
     anims = b''.join(zstandard.ZstdDecompressor(dict_data=zs).decompress(read(f'Model/{f}.anim.bfres.zs'), max_output_size=1 << 28)
                      for f in ('Player_Animation', 'Player_Demo_Animation'))
