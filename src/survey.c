@@ -17,6 +17,23 @@ int runtime_survey_command(const char *line) {
     if (kind == 3) {
         for (const char *p = name; *p; ++p) if (!isalnum((unsigned char)*p) && *p != '_') kind = 0;
     }
+#if defined(TOTK_GAME_V143)
+    if (!strncmp(line,"survey lonk surf ",17)) {
+        char arg[64]={0}; sscanf(line+17,"%63[^\r\n]",arg);
+        int t, request=0;
+        used=0;
+        if (!strcmp(arg,"off")) request=-1;
+        else if (!strcmp(arg,"run")) request=1;
+        else if (sscanf(arg,"pose %d %n",&t,&used)==1 && used && !arg[used] && t>=BOARD_ON && t<=BOARD_HIT) request=t;
+        else if (strcmp(arg,"status")) { lonk_say("[survey] surf pose 3056..3069, run, off, status\n"); return 1; }
+        pthread_mutex_lock(&survey_lock);
+        if (request) surf.request=request;
+        lonk_say("[survey] surf pose=%d speed=%.2f up=%.3f gap=%.3f samples=%u socket=%u buffers=%u child=%u ik=%u\n",
+                 surf.pose,hypotf(surf.v[0],surf.v[2]),surf.up[1],surf.gap,surf.samples,surf.socket,surf.buffers,surf.children,surf.pose?fik_writes-surf.writes:0);
+        pthread_mutex_unlock(&survey_lock);
+        return 1;
+    }
+#endif
     unsigned frames = 0; float speed = 2.5f, stop = 1.5f; int fields = 0;
     if (!kind && ((used = 0, (fields = sscanf(line, "survey stalk %u %n", &frames, &used)) == 1 && used && !line[used]) ||
                   (used = 0, (fields = sscanf(line, "survey stalk %u %f %n", &frames, &speed, &used)) == 2 && used && !line[used]) ||
@@ -860,6 +877,7 @@ void runtime_survey_tick(uint64_t frame) {
     }
     if (dress_left && actor && !--dress_left) dress_run(actor);
     if (sheathe_request && actor) { sheathe_request = 0; lonk_sheathe(); }
+    if (surf.pose && (!stalk_left || !stalker_count || !actor || !lonk_twin)) surf=(struct surf_state){0};
     if (!stalk_left && rv.phase) rival_end();
     melee_update(actor, frame);
     vfx_update(actor, frame);
@@ -870,11 +888,18 @@ void runtime_survey_tick(uint64_t frame) {
     sound_update(actor,frame);
     if (!lonk_paused && actor) rv.cleanup=0;
     int recording = !rec_off && stalker_count;
-    if (actor && (body_once || body_every || lonk_climb || sneak_release > 0 || duel_bow || lonk_bow || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
+    if (actor && (body_once || body_every || surf.pose || surf.recover>0 || lonk_climb || sneak_release > 0 || duel_bow || lonk_bow || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
         static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
         uintptr_t gm = (uintptr_t)game_fn(0xba8854, w_model, 5);
         if (gm) body_track(actor, gm, frame);
-        if (gm && stalker_count) { uintptr_t him_ = 0; for (unsigned i = 0; i < stalker_count; i++) if (!strcmp(stalkers[i].name, "PouchPlayer")) him_ = stalkers[i].actor; foot_ik(him_, frame, lonk_pose >= 0); if (shake_on) shake_step(actor, him_, frame, gait_names[lonk_gait < 0 ? 0 : lonk_gait]); }
+        if (gm && stalker_count) {
+            uintptr_t him_ = 0;
+            for (unsigned i = 0; i < stalker_count; i++)
+                if (!strcmp(stalkers[i].name, "PouchPlayer")) him_ = stalkers[i].actor;
+            foot_ik(him_, frame, lonk_pose >= 0);
+            board_place(actor,him_,frame);
+            if (shake_on) shake_step(actor, him_, frame, gait_names[lonk_gait < 0 ? 0 : lonk_gait]);
+        }
         if (gm && (body_once ? !--body_once : body_every && frame % body_every == 0)) body_report(actor, frame);
         if (gm && recording) rec_take(actor, frame);
     }

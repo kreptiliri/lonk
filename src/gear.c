@@ -795,6 +795,18 @@ static void twin_draw(uintptr_t player) {
     bool (*drawn)(uintptr_t, uint32_t) = (bool (*)(uintptr_t, uint32_t))game_fn(0x3e322c, w_drawn, 6);
     uintptr_t pe = pouch_eu(player);
     if (!draw || !sheathe || !drawn || !pe || !companion_present()) { twin_reset(); return; }
+    if (surf.pose) {
+        lonk_armed=lonk_shield=lonk_bow=draw_reaching=0;
+        uintptr_t eu=0;
+        for (unsigned i=0;i<stalker_count;i++) if (stalkers[i].actor==surf.owner &&
+            !strcmp(stalkers[i].name,"PouchPlayer")) eu=pouch_eu(surf.owner);
+        if (eu && eu!=pe && eu_link_actor(eu,4)==surf.shield && fuse_key(surf.shield+0x390)==surf.shield_id)
+            for (unsigned k=0;k<3;k++) {
+                unsigned link=(unsigned[]){0,3,4}[k];
+                if (drawn(eu,link)) sheathe(eu,link,0);
+            }
+        return;
+    }
     /* Guarding with an empty sword hand still draws the shield. Keep the
        sword's reach animation and armed poses independent of that hand. */
     int yours = drawn(pe, 0), shield = drawn(pe, 4);
@@ -885,3 +897,213 @@ static void twin_draw(uintptr_t player) {
 /* Watch individual pouch slots independently of the slow repair and tree scan. */
 static int lonk_paused;   /* World clock or ownership check suspended companion writes. */
 static int lonk_recopy;   /* "survey lonk recopy": re-copy your weapons, bow and shield now (a test of the fuse re-copy) */
+
+/* No actor or buffer addresses survive here. Only undo an exact match on
+   the same live equipment generation, never overwrite a new engine pose. */
+struct board_copy {
+    uint32_t key;
+    float original[12], drawn[12];
+};
+static struct board_copy board_copies[2][2];
+static int board_restore(struct board_copy *copy,uint32_t key,uintptr_t at,const float *m) {
+    int same=key && key==copy->key && !memcmp(m,copy->drawn,sizeof copy->drawn);
+    copy->key=0;
+    return same && write_mem(at,copy->original,sizeof copy->original);
+}
+/* The equipment controller replaces actor transforms before drawing.
+   Move only a rigid palette matching the live attachment, once per buffer.
+   The next equipment update restores the original on dismount. */
+static int board_palette(uintptr_t model,const float *pos,const float *old,const float *rot,
+                         const float *mat,uint32_t key,int child) {
+    uintptr_t side=read_ptr(model+0x18),pal=read_ptr(read_ptr(side+0x200)+8);
+    uintptr_t res=read_ptr(read_ptr(side+0x120)+0x18);
+    uint16_t counts[3];
+    if (!key || !pal || !res || !read_mem(res+0x38,counts,sizeof counts) || counts[1] || counts[2] ||
+        !counts[0] || counts[0]>64) return 0;
+    int wrote=0;
+    for (int b=0;b<2;b++) {
+        float m[12],out[12]={0},offset[3],cell[3];
+        uintptr_t at=pal+b*0x100;
+        if (!read_mem(at,m,sizeof m)) continue;
+        struct board_copy *copy=&board_copies[child][b];
+        if (!mat) { board_restore(copy,key,at,m); continue; }
+        if (copy->key==key && !memcmp(m,copy->drawn,sizeof m)) continue;
+        copy->key=0;
+        int match=1;
+        for (int k=0;k<3;k++) {
+            cell[k]=10*floorf(pos[k]/10);
+            float v=m[4*k+3]+cell[k];
+            if (!isfinite(v) || fabsf(v-pos[k])>.03f) match=0;
+            offset[k]=v-old[k];
+        }
+        for (int k=0;k<12;k++) if (!isfinite(m[k])) match=0;
+        if (!match) continue;
+        for (int i=0;i<3;i++) {
+            out[4*i+3]=mat[4*i+3]-cell[i];
+            for (int k=0;k<3;k++) for (int a=0;a<3;a++) {
+                float delta=mat[4*i+a]*rot[3*k+a];
+                out[4*i+3]+=delta*offset[k];
+                for (int j=0;j<3;j++) out[4*i+j]+=delta*m[4*k+j];
+            }
+        }
+        for (int k=0;k<12;k++) if (!isfinite(out[k])) match=0;
+        if (!match || !write_mem(at,out,sizeof out)) continue;
+        copy->key=key;
+        memcpy(copy->original,m,sizeof m);
+        memcpy(copy->drawn,out,sizeof out);
+        wrote++;
+        if (!child && read_mem(at,m,sizeof m)) {
+            surf.buffers|=1u<<b;
+            /* Estimate each sole from the lower of its toe and heel, using
+               joint heights above level ground and the read-back grip plane. */
+            float clearance[2]={INFINITY,INFINITY};
+            for (int i=0;i<4;i++) {
+                float distance=i<2?-.035f:-.115f;
+                for (int k=0;k<3;k++) distance+=(surf.joints[i][k]-cell[k]-m[4*k+3])*m[4*k+1];
+                clearance[i%2]=fminf(clearance[i%2],distance);
+            }
+            surf.gap=fmaxf(fabsf(clearance[0]),fabsf(clearance[1]));
+        }
+    }
+    return wrote;
+}
+/* The slide leaves are single samples. Cross-fade only the freshly
+   drawn pose over the preceding buffer, in actor-relative coordinates.
+   Never include root travel, an old costume, or the player's palettes. */
+static void board_fade(uint64_t frame,const float *pos,const float *cell) {
+    static float prev[3];
+    static uint32_t owner;
+    static uint64_t seen;
+    int consecutive=owner==surf.owner_id && seen+1==frame;
+    owner=surf.owner_id;
+    seen=frame;
+    float shift[3];
+    for (int k=0;k<3;k++) {
+        shift[k]=pos[k]-cell[k]-prev[k];
+        prev[k]=pos[k]-cell[k];
+    }
+    if (!consecutive || surf.age>.18f) return;
+    float mix=fminf(1,lonk_dt/fmaxf(.01f,.17f-surf.age));
+    if (mix>=1) return;
+    for (int i=0;i<5;i++) {
+        struct body_model *m=&body_models[1][i];
+        if (!m->model || m->changed!=frame || frame<=m->appeared+1 || !m->matrices || m->matrices>m->count ||
+            m->matrices>300 || !m->copy) continue;
+        int shared=0;
+        for (int j=0;j<5;j++) if (body_models[0][j].palette==m->palette) shared=1;
+        if (shared) continue;
+        uintptr_t at=m->palette+(m->cur?m->copy:0),before=m->palette+(m->cur?0:m->copy);
+        float a[300*12],b[300*12];
+        size_t bytes=m->matrices*12*sizeof(float);
+        if (!read_mem(before,a,bytes) || !read_mem(at,b,bytes)) continue;
+        unsigned k=0;
+        for (;k<m->matrices*12;k++) {
+            float from=a[k]+(k%4==3?shift[k%12/4]:0);
+            if (!isfinite(from) || !isfinite(b[k]) || fabsf(from-b[k])>5) break;
+            b[k]=from+(b[k]-from)*mix;
+        }
+        if (k<m->matrices*12 || k<24 || !write_mem(at,b,bytes)) continue;
+        /* Don't let our own write win the next buffer change detection. */
+        float sum=0;
+        for (k=0;k<24;k++) sum+=b[k]*(float)(k+1);
+        if (m->cur) m->sum_b=sum; else m->sum=sum;
+    }
+}
+/* Link 4 stays equipped. Resolve it again before drawing, since a recopy
+   can retire the shield between the movement and attachment passes. */
+static void board_place(uintptr_t player,uintptr_t him,uint64_t frame) {
+    static uint32_t last_owner,last_shield;
+    int riding=surf.pose!=0;
+    if (!him || lonk_paused || !lonk_twin || (!riding && !last_shield)) return;
+    uintptr_t eu=pouch_eu(him),pe=pouch_eu(player),board=eu?eu_link_actor(eu,4):0;
+    uint32_t owner_id=fuse_key(him+0x390), key=board?fuse_key(board+0x390):0;
+    int restore=!riding && owner_id==last_owner && key==last_shield;
+    last_owner=last_shield=0;
+    if (!eu || !pe || eu==pe || !board || eu_link_actor(pe,4)==board ||
+        (!restore && (!riding || surf.owner!=him || surf.shield!=board ||
+                      surf.owner_id!=owner_id || surf.shield_id!=key))) return;
+    uintptr_t (*gm)(uintptr_t)=game_fn(0xba8854,(uint32_t[]){0xf9411408,0xb4000168,0xf9400500,0xb4000100,0xf9400008},5);
+    if (!gm) return;
+    uintptr_t model=gm(board);
+    float pos[3],cell[3],sole[3]={0},old[3],rot[9];
+    if (!model || !read_mem(him+ACTOR_POS,pos,sizeof pos) || !read_mem(board+ACTOR_POS,old,sizeof old) ||
+        !read_mem(board+ACTOR_ROT,rot,sizeof rot) || !valid_xyz(pos) || !valid_xyz(old)) return;
+    for (int k=0;k<3;k++) cell[k]=10*floorf(pos[k]/10);
+    float mat[12];
+    int wrote;
+    if (restore) goto apply;
+    last_owner=owner_id;
+    last_shield=key;
+    board_fade(frame,pos,cell);
+    float feet[2][3]={{0}},joints[4][3];
+    int src;
+    for (int i=6;i<10;i++) {
+        float b[3];
+        if (!body_bone(1,i,cell,frame,b,&src)) {
+            /* Static, one-frame poses stop changing the tracking checksum. */
+            if (!surf.samples) return;
+            memcpy(feet,surf.feet,sizeof feet);
+            memcpy(joints,surf.joints,sizeof joints);
+            break;
+        }
+        memcpy(joints[i-6],b,sizeof b);
+        for (int k=0;k<3;k++) feet[i%2][k]+=.5f*b[k];
+    }
+    for (int k=0;k<3;k++) sole[k]=.5f*(feet[0][k]+feet[1][k]);
+    /* A carve lifts one boot. Bank the deck toward the line through
+       both soles, limiting the correction during the flip. */
+    float n[3],span[3],length=0,dot=0;
+    for (int k=0;k<3;k++) {
+        span[k]=feet[1][k]-feet[0][k];
+        length+=span[k]*span[k];
+        dot+=surf.plane[k]*span[k];
+    }
+    float bank=dot/fmaxf(.04f,length);
+    if (fabsf(bank)*sqrtf(length)>.28f) bank=copysignf(.28f/sqrtf(length),bank);
+    for (int k=0;k<3;k++) n[k]=surf.plane[k]-bank*span[k];
+    float norm=hypotf(hypotf(n[0],n[2]),n[1]);
+    for (int k=0;k<3;k++) n[k]/=norm;
+    float x=sinf(surf.yaw),z=cosf(surf.yaw);
+    float y=-(n[0]*x+n[2]*z)/n[1],l=hypotf(1,y);
+    x/=l; y/=l; z/=l;
+    /* The shield's positive Y points into the grip, Z along the deck. */
+    memcpy(mat,(float[]){n[1]*z-n[2]*y,n[0],x,0, n[2]*x-n[0]*z,n[1],y,0, n[0]*y-n[1]*x,n[2],z,0},sizeof mat);
+    for (int k=0;k<3;k++) {
+        if (!isfinite(sole[k]) || fabsf(sole[k]-pos[k])>2.5f) return;
+        mat[4*k+3]=sole[k]-.075f*n[k];
+    }
+    /* Prefer the authored socket when the drawn model exposes it and
+       its pivot agrees with the boots. Armor can omit non-skinned bones. */
+    float socket[3];
+    if (body_bone(1,BODY_PARTS,cell,frame,socket,&src) &&
+        hypotf(hypotf(socket[0]-mat[3],socket[2]-mat[11]),socket[1]-mat[7])<.04f) {
+        for (int k=0;k<3;k++) mat[4*k+3]=socket[k];
+        surf.socket++;
+    }
+    memcpy(surf.feet,feet,sizeof feet);
+    memcpy(surf.joints,joints,sizeof joints);
+apply:
+    /* Candidate searches also find nearby sword fuses. Only an actual
+       link-4 promotion with the right owner, parent and part may ride. */
+    wrote=board_palette(model,old,old,rot,restore?NULL:mat,key,0);
+    if (!wrote && !restore) return;
+    surf.samples+=wrote;
+    const TwinItem *item=&twin_items[2].copied;
+    if (!item->detail || !item->part[0]) return;
+    for (int j=0;j<16;j++) {
+        ShownPart *part=&fuse_shown[j];
+        char name[ACTOR_NAME_CAP];
+        if (part->owner!=him || part->owner_id!=owner_id || part->retired || part->hidden ||
+            part->link!=4 || !fuse_attached(part,board) || !part->key ||
+            fuse_lookup(board+0x390,part->key)!=part->actor || fuse_foreign(part->actor,pe,eu) ||
+            !actor_name_at(part->actor,name) || strcmp(name,item->part) ||
+            gm(part->actor)!=part->model || read_ptr(part->model+0x60)!=read_ptr(model+0x60)) continue;
+        float child[3];
+        if (read_mem(part->actor+ACTOR_POS,child,sizeof child) && valid_xyz(child) &&
+            hypotf(hypotf(child[0]-old[0],child[2]-old[2]),child[1]-old[1])<3) {
+            surf.children+=board_palette(part->model,child,old,rot,restore?NULL:mat,part->key,1);
+            break;
+        }
+    }
+}
+static int board_step(uintptr_t,const char *,const float *,float,float,int);

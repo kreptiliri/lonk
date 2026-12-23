@@ -1036,7 +1036,17 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         ++i;
     }
     if (!stalker_count || !lonk_anchored) return;
+    static float face[2] = {0, 1};
 #if defined(TOTK_GAME_V143)
+    float travel_speed=hypotf(pvx,pvz);
+    int track=travel_speed>2 && travel_speed<40 && !surf.forced && !surf.request;
+    if (board_step(player,all,p,track?pvx/travel_speed:fx,track?pvz/travel_speed:fz,changed || moved_p>2 || fabsf(bow_dy)>2 || lonk_test_land>0 || escort || travel.sail || travel.ride ||
+                   rv.phase || ground_mode!=GROUND_TERRAIN)) {
+        face[0]=sinf(surf.yaw);
+        face[1]=cosf(surf.yaw);
+        lonk_v=lonk_speed=mv[0]=mv[1]=0;
+        return;
+    }
     rival_tick(player,p,lonk_anchor,frame);
 #endif
     /* PouchPlayer puts itself at 0,0,0: an anchor taken from there (or left far behind) starts 4 m in front of the player */
@@ -1823,7 +1833,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         speed=0;
     }
 #endif
-    static float face[2] = {0, 1};
     int companion_clip=0;
     /* standing about with you for a while (buddy, both still), now and then he looks up or around, or has a snack */
     static unsigned idle_frames;
@@ -2572,6 +2581,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             else speed = fminf(speed, 3.8f);
         }
 #endif
+        /* Give the dismount a planted step before he accelerates back to the lane. */
+        if (surf.recover>0) speed=fminf(speed,1.5f+fmaxf(0,.13f-surf.recover)*25);
         room = fmaxf(dist - stop, 0.0f);
         want_v = fminf(speed, sqrtf(2 * LONK_BRAKE * room));
         lonk_v = want_v > lonk_v ? fminf(want_v, lonk_v + LONK_ACCEL * lonk_dt) : fmaxf(want_v, lonk_v - LONK_BRAKE * lonk_dt);
@@ -3026,6 +3037,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         special = lonk_pose;
         bow_legs = lonk_pose == GAIT_BOW_CARRY ? GAIT_IDLE : lonk_pose_left > 150 ? GAIT_ADVANCE : GAIT_LEFT;
     }
+    if (surf.recover>0) {
+        surf.recover=fmaxf(0,surf.recover-lonk_dt);
+        if (grounded_low && special<0 && !lonk_sneak)
+            move_gait=lonk_v<.3f?GAIT_IDLE:GAIT_WALK;
+    }
     if (wl.low && special<0 && !pushed_left && !lonk_emote_left && grounded_low && !lonk_sneak) move_gait=GAIT_LOW;
     /* A selector change reaches the drawn feet two updates later. Lead only
        the pose, leaving contact, velocity and IK on the actual crossing. */
@@ -3064,6 +3080,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         face[0]=hx=cosf(angle); face[1]=hz=sinf(angle);
     }
     float hl = hypotf(hx, hz);
+    if (surf.recover>0 && hl>=.01f && !relocated) {
+        float now=atan2f(face[1],face[0]);
+        float d=remainderf(atan2f(hz,hx)-now,6.2831853f);
+        float aim=now+fmaxf(-.65f,fminf(.65f,d));
+        hx=cosf(aim); hz=sinf(aim); hl=1;
+    }
     if (hl < 0.01f) { hx = face[0]; hz = face[1]; hl = 1; }   /* nowhere to look: on as he was (it was "your way back", a spin) */
     hx /= hl; hz /= hl;
     /* turn toward that over a few frames instead of snapping; a teleport (behind) snaps */
@@ -3788,3 +3810,208 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                 p[1], rh, th, a[0], a[2]);
     }
 }
+
+#if defined(TOTK_GAME_V143)
+/* Board motion uses the same world casts as walking. Keep the last tangent
+   across a crest, then reacquire the floor only on a descending crossing. */
+static int board_floor(const float *a, float *h, float *n) {
+    float from[]={a[0],a[1]+.65f,a[2]}, to[]={a[0],a[1]-3,a[2]}, hit[3];
+    if (!ray_cast(from,to,hit,n)) return 0;
+    *h=hit[1];
+    return 1;
+}
+static int board_move(struct surf_state *s,float *a,float dt,float turn) {
+    int steps=(int)ceilf(dt*100);
+    if (steps<=0) return 0;
+    float d=dt/steps;
+    for (int j=0;j<steps;j++) {
+        float *v=s->v,*n=s->up;
+        if (!s->airborne) {
+            float dot=v[0]*n[0]+v[1]*n[1]+v[2]*n[2];
+            for (int k=0;k<3;k++) v[k]+=(9.81f*d*n[1]-dot)*n[k];
+            v[1]-=9.81f*d;
+            float speed=hypotf(hypotf(v[0],v[2]),v[1]);
+            float scale=fminf(24,fmaxf(0,speed-d*(1+.015f*speed*speed)))/fmaxf(speed,.001f);
+            float c=cosf(turn*d),b=sinf(turn*d),x=v[0];
+            v[0]=scale*(x*c+v[2]*b);
+            v[2]=scale*(v[2]*c-x*b);
+            v[1]*=scale;
+        } else v[1]-=18*d;
+        float q[]={a[0]+d*v[0],a[1]+d*v[1],a[2]+d*v[2]}, hit[3], normal[3], h, water;
+        for (int k=0;k<2;k++) {
+            float from[]={a[0],a[1]+.48f+.8f*k,a[2]},to[]={q[0],q[1]+.48f+.8f*k,q[2]};
+            if (ray_cast(from,to,hit,normal)) return BOARD_HIT;
+        }
+        float probe[]={q[0],a[1],q[2]};
+        int found=board_floor(probe,&h,normal);
+        if (water_surface(q[0],q[2],a[1]+.6f,q[1]-1,&water) && water>q[1]-.05f && (!found || water>h+.1f)) return -1;
+        if (found && (!s->airborne || (v[1]<=0 && q[1]<=h))) {
+            float rise=h-q[1];
+            if (normal[1]<.55f || rise>.41f) return BOARD_HIT;
+            if (rise>.14f && !s->airborne) {
+                s->airborne=1;
+                v[1]=4.2f;
+                return BOARD_JUMP;
+            }
+            if (rise<-.09f || (!s->airborne && v[0]*normal[0]+v[1]*normal[1]+v[2]*normal[2]>2))
+                s->airborne=1;
+            else {
+                int landed=s->airborne;
+                s->airborne=0;
+                memcpy(n,normal,3*sizeof(float));
+                q[1]=h;
+                if (landed) { memcpy(a,q,sizeof q); return BOARD_LAND; }
+            }
+        } else s->airborne=1;
+        memcpy(a,q,sizeof q);
+    }
+    return 0;
+}
+static int board_owned(const struct surf_state *s,uintptr_t owner,uintptr_t shield,uintptr_t player_shield) {
+    return owner && shield && player_shield && shield!=player_shield &&
+           (!s->pose || (s->owner==owner && s->shield==shield));
+}
+static int board_command(const char *all) {
+    int cmd=0;
+    for (int i=0;i<4 && all;i++) {
+        if (!cmd && (slot_is(all,"SurfingOn") || slot_is(all,"SurfingOnFall") || slot_is(all,"SurfingSlide"))) cmd=BOARD_GO;
+        if (slot_is(all,"SurfingJump")) cmd=BOARD_JUMP;
+        if (slot_is(all,"CutShieldRide")) cmd=BOARD_SPIN;
+        if (!cmd && (slot_is(all,"SurfingAir") || slot_is(all,"SurfingLand"))) cmd=BOARD_LOOP;
+        if (slot_is(all,"SurfingOff") || slot_is(all,"SurfingNG")) cmd=BOARD_OFF;
+        if (slot_is(all,"SurfingStagger") || slot_is(all,"SurfingSlippingDown") ||
+            slot_is(all,"SurfingGroundStagger")) cmd=BOARD_HIT;
+        if (cmd==BOARD_HIT || cmd==BOARD_OFF) break;
+        all=strchr(all,'|');
+        if (all) all++;
+    }
+    return cmd;
+}
+static int board_step(uintptr_t player,const char *all,const float *p,float fx,float fz,int cancel) {
+    int request=surf.request;
+    surf.request=0;
+    int cmd=board_command(all);
+    if (!cmd) surf.blocked=0;
+    /* An ordinary player jump can precede SurfingOn. Let Lonk finish
+       his own arc, then pick up a continued slide on the ground. */
+    if (!surf.pose && lonk_air && !request) return 0;
+    if (!surf.pose && request<=0 && (cmd!=BOARD_GO || surf.blocked)) return 0;
+    float *a=lonk_anchor;
+    uintptr_t him=0;
+    for (unsigned i=0;i<stalker_count;i++) if (!strcmp(stalkers[i].name,"PouchPlayer")) him=stalkers[i].actor;
+    uintptr_t eu=him?pouch_eu(him):0,pe=pouch_eu(player);
+    uintptr_t shield=eu?eu_link_actor(eu,4):0;
+    if (request<0 && surf.pose && !surf.airborne) {
+        surf.forced=0;
+        cmd=BOARD_OFF;
+        request=0;
+    }
+    uintptr_t yours=pe?eu_link_actor(pe,4):0;
+    uint32_t owner_id=him?fuse_key(him+0x390):0, shield_id=shield?fuse_key(shield+0x390):0;
+    uint32_t player_id=yours?fuse_key(yours+0x390):0;
+    if (request<0 || cancel || him==player || eu==pe || !isfinite(a[1]) || !lonk_twin || !survey_force || lonk_kind!=LONK_BUDDY ||
+        lonk_swim || lonk_climb || lonk_air || lonk_pose>=0 || !pe ||
+        !board_owned(&surf,him,shield,yours) || !owner_id || !shield_id || !player_id ||
+        (surf.pose && (surf.owner_id!=owner_id || surf.shield_id!=shield_id || surf.player_id!=player_id)) ||
+        twin_absent(4) || twin_items[2].waiting || coop_active ||
+        hypotf(a[0]-p[0],a[2]-p[2])>50) goto stop;
+    if (!surf.pose || request>0) {
+        float h,n[3];
+        if (!board_floor(a,&h,n) || n[1]<.55f || fabsf(a[1]-h)>.6f) goto stop;
+        a[1]=h;
+        float speed=request>=BOARD_ON?0:request?4.f:fminf(20,fmaxf(7,fmaxf(lonk_v,lonk_pace)));
+        surf=(struct surf_state){.pose=request>=BOARD_ON?request:lonk_v<.1f?BOARD_ON:BOARD_MOVING,.forced=request,
+            .owner=him,.shield=shield,.owner_id=owner_id,.shield_id=shield_id,.player_id=player_id,
+            .yaw=atan2f(fx,fz),.up={n[0],n[1],n[2]},.plane={n[0],n[1],n[2]},
+            .v={fx*speed,0,fz*speed},.writes=fik_writes,.gap=NAN};
+        lonk_emote_left=0;
+        lonk_jump=0;
+        contact=drawn_contact=(struct contact_pose){0};
+    }
+    float dt=lonk_dt;
+    surf.time+=dt;
+    surf.age+=dt;
+    surf.missing=cmd?0:surf.missing+dt;
+    int pose=surf.pose;
+    if (surf.forced>=BOARD_ON) {
+        if (surf.time>45) { surf.forced=0; pose=BOARD_OFF; }
+    } else if (pose==BOARD_OFF || pose==BOARD_HIT) {
+        if (surf.age>(pose==BOARD_OFF?.48f:.65f)) goto stop;
+    } else {
+        float dx=p[0]+fx*3+fz*2.5f*lonk_buddy_side-a[0],dz=p[2]+fz*3-fx*2.5f*lonk_buddy_side-a[2];
+        float lead=dx*fx+dz*fz;
+        if (!surf.forced && lead<0 && !surf.airborne) {
+            float brake=fmaxf(0,1-dt*fminf(3,-lead));
+            for (int k=0;k<3;k++) surf.v[k]*=brake;
+            dx-=fx*lead;
+            dz-=fz*lead;
+        }
+        float turn=surf.forced?0:remainderf(atan2f(dx,dz)-surf.yaw,6.2831853f);
+        turn=fmaxf(-1.7f,fminf(1.7f,turn*2));
+        surf.lean+=(turn-surf.lean)*fminf(1,dt*7);
+        if (cmd==BOARD_JUMP && cmd!=surf.previous && !surf.airborne) {
+            surf.v[1]=5;
+            surf.airborne=1;
+            pose=BOARD_JUMP;
+        }
+        int event=board_move(&surf,a,dt,turn);
+        float speed=hypotf(surf.v[0],surf.v[2]);
+        if (speed>.1f) surf.yaw=atan2f(surf.v[0],surf.v[2]);
+        surf.stall=speed<1?surf.stall+dt:0;
+        if (event<0 || a[1]<p[1]-20) goto stop;
+        if (event==BOARD_HIT || (!surf.forced && cmd==BOARD_HIT)) pose=BOARD_HIT;
+        else if (surf.stall>.6f || (surf.forced?surf.time>5:cmd==BOARD_OFF || surf.missing>.2f)) pose=BOARD_OFF;
+        else if (event) pose=event;
+        else if (cmd==BOARD_SPIN && surf.previous!=cmd) pose=BOARD_SPIN;
+        else if (pose==surf.pose && surf.age>=(pose==BOARD_ON || pose==BOARD_MOVING?.52f:pose==BOARD_SPIN?1.7f:
+                 pose==BOARD_JUMP?.32f:pose==BOARD_LAND?.35f:pose==BOARD_FALL?.3f:.1f)) {
+            if (surf.airborne) pose=pose==BOARD_LOOP || pose==BOARD_FALL?BOARD_LOOP:BOARD_FALL;
+            else if (!surf.forced && lead<-1) pose=BOARD_BRAKE;
+            else {
+                float threshold=pose==BOARD_LEFT || pose==BOARD_RIGHT?.40f:.65f;
+                if (fabsf(surf.lean)>threshold) pose=surf.lean>0?BOARD_RIGHT:BOARD_LEFT;
+                else pose=speed>(pose==BOARD_GO?2.8f:3.2f)?BOARD_GO:BOARD_WAIT;
+            }
+        }
+    }
+    if (surf.airborne && (pose==BOARD_OFF || pose==BOARD_HIT)) goto stop;
+    surf.previous=cmd;
+    if (pose!=surf.pose) surf.age=0;
+    surf.pose=pose;
+    pouch_gait(GAIT_SURF,0);
+    /* Smooth the support frame independently of collision impulses. */
+    float *n=surf.plane;
+    for (int k=0;k<3;k++) n[k]+=(surf.up[k]-n[k])*fminf(1,dt*12);
+    float mag=hypotf(n[1],hypotf(n[0],n[2]));
+    for (int k=0;k<3;k++) n[k]/=mag;
+    float x=sinf(surf.yaw),z=cosf(surf.yaw);
+    float y=-(x*n[0]+z*n[2])/n[1],len=hypotf(1,y);
+    x/=len; y/=len; z/=len;
+    /* The stock extreme curves expect the rider rolled around his
+       direction of travel. Bring the soles back over the running edge. */
+    float tilt=pose==BOARD_RIGHT?.54f:pose==BOARD_LEFT?-.48f:0;
+    surf.roll+=(tilt-surf.roll)*fminf(1,dt*16);
+    float lift=(.12f+.16f*fabsf(surf.roll))*fminf(1,surf.time/.24f);
+    /* The OFF clip begins crouched, 23 cm lower than Wait. Its first
+       sample is visible two updates after the selector switch. */
+    if (pose==BOARD_OFF) {
+        lift*=fmaxf(0,1-surf.age/.48f);
+        if (surf.age>0) lift+=.14f*fmaxf(0,1-(surf.age-dt)/.16f);
+    }
+    float mat[]={n[1]*z-n[2]*y,n[0],x,a[0], n[2]*x-n[0]*z,n[1],y,a[1]+lift, n[0]*y-n[1]*x,n[2],z,a[2]};
+    float c=cosf(surf.roll),b=sinf(surf.roll);
+    for (int k=0;k<3;k++) {
+        float r=mat[4*k];
+        mat[4*k]=c*r+b*n[k];
+        mat[4*k+1]=c*n[k]-b*r;
+    }
+    survey_force((void *)him,mat,1);
+    return 1;
+stop:
+    if (surf.pose && surf.airborne && !cancel) {
+        lonk_air=1; vy=surf.v[1]; lonk_air_vel[0]=surf.v[0]; lonk_air_vel[1]=surf.v[2];
+    }
+    surf=(struct surf_state){.blocked=!!cmd,.recover=surf.pose && !cancel && !lonk_air?.25f:0};
+    return 0;
+}
+#endif

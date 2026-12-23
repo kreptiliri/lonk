@@ -670,7 +670,7 @@ enum { GAIT_IDLE, GAIT_WALK, GAIT_RUN, GAIT_DASH, GAIT_PARTY, GAIT_LOOK, GAIT_SU
        GAIT_HEAVY_DASH, GAIT_HEAVY_JUMP, GAIT_HEAVY_DROP, GAIT_HEAVY_LAND,
        GAIT_BOW_CARRY, GAIT_BOW_READY, GAIT_BOW_LOAD, GAIT_BOW_AIM, GAIT_BOW_SHOOT,
        GAIT_BOW_AIR_LOAD, GAIT_BOW_AIR_AIM, GAIT_BOW_AIR_SHOOT,
-       GAIT_BLOCK, GAIT_SHIELD_HIT, GAIT_PARRY, GAIT_HURT, GAIT_BREAK, GAITS };
+       GAIT_BLOCK, GAIT_SHIELD_HIT, GAIT_PARRY, GAIT_HURT, GAIT_BREAK, GAIT_SURF, GAITS };
 static const char *const gait_names[GAITS] = {"idle", "walk", "run", "dash", "party", "look around", "surprise", "eat", "meal", "yuck",
                                               "jump", "fall", "sulk", "look up", "draw", "swim", "tread water", "climb", "glide", "swing", "fast swim", "crouch", "sneak walk", "sneak run", "sneak hop",
                                               "lock", "advance", "retreat", "strafe left", "strafe right", "hop left", "hop right", "flip", "flip land", "hop forward",
@@ -681,7 +681,7 @@ static const char *const gait_names[GAITS] = {"idle", "walk", "run", "dash", "pa
                                               "heavy wind", "heavy spin", "heavy slam", "heavy cut", "heavy finish",
                                               "heavy dash", "heavy jump", "heavy drop", "heavy land",
                                               "bow carry", "bow ready", "bow load", "bow aim", "bow shoot",
-                                              "air bow load", "air bow aim", "air bow shoot", "block", "shield hit", "parry", "hurt", "guard break"};
+                                              "air bow load", "air bow aim", "air bow shoot", "block", "shield hit", "parry", "hurt", "guard break", "surf"};
 static int lonk_bow, bow_legs;
 static float bow_clock_scale = 1.f;
 
@@ -775,6 +775,8 @@ static void pouch_gait(int gait, float speed) {
     /* The running bow layer moves his root even if the legs are idle. */
     if (gait == GAIT_BOW_CARRY && bow_legs == GAIT_IDLE) hold[gait] = 33;
     hold[GAIT_EQUIP] = lonk_equip_clip;   /* drawing or putting away: which clip (the mod's selector under UseItem, 21 to 25) */
+    /* Only the spin needs the traveling root. */
+    hold[GAIT_SURF] = surf.pose!=BOARD_SPIN ? 20 : 14;
     /* The arm draw is a one-shot. Keep its progress through landing,
        then change just the arm layer before the 24-frame clip wraps. */
     static double draw_age;
@@ -870,7 +872,8 @@ static void pouch_gait(int gait, float speed) {
         if (on >= GAIT_LOW || on == GAIT_PARTY) {
             struct { const char *name; uint64_t zero; } key = {"Temperature", 0};
             float pose = on == GAIT_PARTY ? 0.f : 3000.f + on - GAIT_LOW;
-            if (on >= GAIT_BLOCK) pose = 3051.f + on - GAIT_BLOCK;
+            if (on == GAIT_SURF) pose = surf.pose;
+            else if (on >= GAIT_BLOCK) pose = 3051.f + on - GAIT_BLOCK;
             else if (on >= GAIT_BOW_AIR_LOAD) pose = 3047.f;
             else if (on >= GAIT_BOW_CARRY) pose = bow_legs >= GAIT_LOCK ? 3004.f + bow_legs - GAIT_LOCK : 3048.f + bow_legs;
             else if (on >= GAIT_HEAVY_WIND) pose = 3036.f + on - GAIT_HEAVY_WIND;
@@ -878,7 +881,10 @@ static void pouch_gait(int gait, float speed) {
             if (lonk_arm_blunt && on >= GAIT_CUT1 && on <= GAIT_FINISH)
                 pose = 3024.f + on - GAIT_CUT1;
             ((void (*)(uintptr_t, const void *, float))set_float)(bb, &key, pose);
-            if ((on == GAIT_STEP || on >= GAIT_HOP_L) && lonk_gait != on && !emote_cmd &&
+            static int last_board;
+            int fresh_board=on==GAIT_SURF && surf.pose!=last_board;
+            last_board=on==GAIT_SURF?surf.pose:0;
+            if ((on == GAIT_STEP || on >= GAIT_HOP_L) && (lonk_gait != on || fresh_board) && !emote_cmd &&
                 !(aiming && (lonk_gait == GAIT_BOW_AIR_AIM || lonk_gait == GAIT_BOW_AIM))) {
                 /* Keep the fade into the backswing. It lasts longer than
                    the strike, so restart the hit via Lift without it. */
@@ -904,6 +910,10 @@ static void pouch_gait(int gait, float speed) {
                 spar_end = 0;
             }
         } else spar_end = 0;
+        if (lonk_gait==GAIT_SURF && on<=GAIT_DASH && !emote_cmd) {
+            anim_command(actor,"UseItem",body_slot);
+            anim_command(actor,"PauseMenuWait",body_slot);
+        }
         int fire_now = 0;   /* (WeaponFire this frame: round the root's blender, lonkmod41 reads "Burning" for that, below) */
         /* Jump also selects case 15 under UseItem. Until his first real climb the menu's ShieldEquip
            could select a wall hang during an ordinary fall. Set all three selectors even for a plain fall. */
@@ -978,6 +988,9 @@ static void pouch_gait(int gait, float speed) {
         /* Bullet time slows his entire body slot, but the player's bow
            still draws in real time. Correct only active air shots. */
         if (shown >= GAIT_BOW_AIR_LOAD && shown < GAIT_BLOCK) rate *= bow_clock_scale;
+        if (shown == GAIT_SURF && (surf.pose==BOARD_ON || surf.pose==BOARD_MOVING)) rate=.65f;
+        /* Keep the hand sweep on dismount below the follow transition speed. */
+        if (shown == GAIT_SURF && surf.pose==BOARD_OFF) rate=.64f;
         if (shown == GAIT_FLIP) rate = 1.6f;
         if (shown >= GAIT_WINDUP && shown < GAIT_CHARGE && lonk_winding < .16f) rate = 2.f;
         if (shown >= GAIT_CHARGE_FWD && shown < GAIT_HEAVY_WIND) rate = fminf(1.6f, fmaxf(.65f, speed / 1.7f));

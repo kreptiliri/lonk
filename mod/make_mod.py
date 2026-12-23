@@ -824,6 +824,25 @@ def main():
         t = 3051 + i - 343
         squat['Body']['Child Nodes'].insert(-1, {'Condition Min': t - .5, 'Condition Max': t + .5, 'Node Index': i})
     # every clip his tree names must be one of Link's (a missing one plays nothing: he freezes in his last pose)
+    # Share identical event payloads before reusing their indices. Keep each
+    # command's event timing and the original node count.
+    shared = ((33, 131, 135, 137), (111, 125), (126, 127), (129, 130, 134, 136),
+              (193, 195), (197, 198, 199, 200), (341, 348, 349))
+    aliases = {i: first for first, *copies in shared for i in copies}
+    if aliases.keys() & reached(doc) or any(nodes[i]['Node Type'] != 'Event' or
+            nodes[i]['Body'] != nodes[first]['Body'] for i, first in aliases.items()):
+        sys.exit('unexpected event layout for shield surfing')
+    for node in nodes.values():
+        body = node.get('Body', {})
+        if 'Events' in body:
+            body['Events'] = [aliases.get(e, e) for e in body['Events']]
+    board = ('ON', 'ON_Ex', 'Wait', 'Go2', 'Go_Curve2_R', 'Go_Curve2_L', 'Brake',
+             'Attack', 'Jump', 'Fall', 'Fall_Loop', 'Land', 'OFF', 'Stagger_Slope_0')
+    for t, (i, suffix) in enumerate(zip(aliases, board), 3056):
+        nodes[i]['Node Type'] = 'SkeletalAnimation'
+        nodes[i]['Body'] = dict(nodes[266]['Body'], Animation='Shield_Board_' + suffix)
+        squat['Body']['Child Nodes'].insert(-1, {'Condition Min': t - .5, 'Condition Max': t + .5, 'Node Index': i})
+
     anims = b''.join(zstandard.ZstdDecompressor(dict_data=zs).decompress(read(f'Model/{f}.anim.bfres.zs'), max_output_size=1 << 28)
                      for f in ('Player_Animation', 'Player_Demo_Animation'))
     missing = sorted({n['Body']['Animation'] for n in doc['Nodes'] if n.get('Node Type') == 'SkeletalAnimation' and
@@ -834,6 +853,9 @@ def main():
     edited = (work / 'PouchPlayer.root.asb').read_bytes()
 
     allocations = actor_pack(read, dictionaries, out)
+    # v143 charges an aligned ASB plus a fixed header and per-node workspace.
+    workspace = ((len(edited) + 31) & ~31) + 40 * len(doc['Nodes']) + 552
+    allocations[ASB[:-3]] = (66088, max(66088, workspace))
     write_effects(read, zs, out, allocations)
     target = out / ASB
     target.parent.mkdir(parents=True, exist_ok=True)

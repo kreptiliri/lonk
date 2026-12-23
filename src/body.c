@@ -24,7 +24,7 @@ static int write_mem(uintptr_t address, const void *in, size_t size) {
 #define BODY_CHEST 14
 static unsigned body_every, body_once;   /* (frames between body lines, 0 off; frames to a line) */
 static uint64_t body_frame_now;   /* (the frame body_track last ran) */
-struct body_model { uintptr_t model, palette, inv_bind, bones, copy; unsigned count; float sum, sum_b; int cur; uint64_t changed; int16_t slot[BODY_PARTS][2]; int16_t leg[12]; float leg_mark[2][12]; };
+struct body_model { uintptr_t model, palette, inv_bind, bones, copy; unsigned count, matrices; float sum, sum_b; int cur; uint64_t changed, appeared; int16_t slot[BODY_PARTS+1][2]; int16_t leg[12]; float leg_mark[2][12]; };
 static struct body_model body_models[2][5];   /* (you, him: own body, head, upper, lower, arm) */
 static int body_model_get(uintptr_t model, struct body_model *m) {
     uintptr_t side = model ? read_ptr(model + 0x18) : 0, res = side ? read_ptr(read_ptr(side + 0x120) + 0x18) : 0;
@@ -34,7 +34,7 @@ static int body_model_get(uintptr_t model, struct body_model *m) {
     if (!palette || !inv) return 0;
     if (m->model != model || m->palette != palette) {   /* (a new one: its bones by name) */
         m->model = model; m->palette = palette; m->inv_bind = inv; m->bones = res + 0x40; m->count = counts[0]; m->sum = m->sum_b = NAN; m->cur = 0; m->changed = 0;
-        for (int p = 0; p < BODY_PARTS; p++) { m->slot[p][0] = m->slot[p][1] = -1; }
+        for (int p = 0; p <= BODY_PARTS; p++) { m->slot[p][0] = m->slot[p][1] = -1; }
         for (int j = 0; j < 12; j++) m->leg[j] = -1;
         for (int j = 0; j < 12; j++) m->leg_mark[0][j] = m->leg_mark[1][j] = NAN;
         int top = -1;
@@ -47,8 +47,14 @@ static int body_model_get(uintptr_t model, struct body_model *m) {
             if (idx[3] > top) top = idx[3];
             if (!name || !read_mem(name + 2, text, sizeof text - 1)) continue;
             for (int p = 0; p < BODY_PARTS; p++) if (!strcmp(text, body_parts[p])) { m->slot[p][0] = idx[2]; m->slot[p][1] = idx[3]; }
+            if (!strcmp(text,"Weapon_Root")) {
+                m->slot[BODY_PARTS][0]=idx[2];
+                m->slot[BODY_PARTS][1]=idx[3];
+            }
             for (int j = 0; j < 12; j++) if (!strcmp(text, leg_bones[j])) m->leg[j] = idx[2];
         }
+        m->appeared=body_frame_now;
+        m->matrices=top+1;
         m->copy = ((uintptr_t)(top + 1) * 0x30 + 0xff) & ~(uintptr_t)0xff;   /* (the second buffer: "survey peek palbuf") */
 
     }
@@ -323,8 +329,27 @@ static void shore_support(int wet, int supported) {
         dry_weight = fminf(1, dry_weight + lonk_dt/.12f);
     }
 }
+/* The deck owns both feet until dismount. No retained actor pointers across reloads. */
+enum { BOARD_ON=3056, BOARD_MOVING, BOARD_WAIT, BOARD_GO, BOARD_RIGHT, BOARD_LEFT,
+       BOARD_BRAKE, BOARD_SPIN, BOARD_JUMP, BOARD_FALL, BOARD_LOOP, BOARD_LAND, BOARD_OFF, BOARD_HIT };
+static struct surf_state {
+    int pose, request, airborne, previous, blocked, forced;
+    uintptr_t owner, shield;
+    uint32_t owner_id, shield_id, player_id;
+    float v[3], up[3], feet[2][3], joints[4][3], yaw, lean, age, time, missing, stall, gap, recover, plane[3], roll;
+    unsigned writes, samples, socket, children, buffers;
+} surf;
 static void foot_ik(uintptr_t him, uint64_t frame, int posing) {   /* (posing: a loop played where he stands) */
     float pos[3];
+    if (surf.pose) {
+        fik_drop=fik_dy[0]=fik_dy[1]=0;
+        for (int i=0;i<2;i++) {
+            fik_n[i][0]=fik_n[i][2]=0;
+            fik_n[i][1]=1;
+        }
+        drawn_contact.drop=0;
+        return;
+    }
     if (lonk_swim || !dry_weight || !him || !read_mem(him + ACTOR_POS, pos, sizeof pos)) return;
     float cell[3];
     for (int r = 0; r < 3; r++) cell[r] = 10 * floorf(pos[r] / 10);
