@@ -118,7 +118,10 @@ final class Panel: NSObject, NSApplicationDelegate {
             button("Stop") { send(["survey lonk stop"]) },
         ])
         let picks = line([
-            menu("Mood", [("brain (he picks)", ["survey lonk brain \(forever)"])] + moods.map { m in (m, ["survey lonk \(m) \(forever)"]) }),
+            menu("Mood", [("brain (he picks)", ["survey lonk brain \(forever)"]),
+                          ("Nemesis on", ["survey lonk nemesis on"]),
+                          ("Nemesis off", ["survey lonk nemesis off"]),
+                          ("Nemesis status", ["survey lonk nemesis status"])] + moods.map { m in (m, ["survey lonk \(m) \(forever)"]) }),
             menu("Emote", emotes.map { e in (e, ["survey lonk emote \(e)"]) } + [("hit him", ["survey lonk hit"])]),
             menu("Looks", [("twin", ["survey lonk twin"]), ("naked", ["survey lonk naked"]), ("random outfit", ["survey lonk outfit random"])] +
                           outfits.map { o in (o, ["survey lonk outfit \(o)"]) }),

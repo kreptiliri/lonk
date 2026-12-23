@@ -315,7 +315,7 @@ static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
         arrow_state(slot) != 1 || !arrow_show(player, arrow)) return;
     survey_force((void *)arrow, m, 1);
     char selected[64], current[64];
-    if (lonk_kind == LONK_DUEL) selected[0] = 0;
+    if (lonk_kind == LONK_DUEL || coop_active) selected[0] = 0;
     else arrow_selection(player, selected);
     uintptr_t part = arrow_material(arrow_component(arrow));
     if (part && actor_name_at(part, current) && strcmp(current, selected)) {
@@ -425,7 +425,8 @@ static int rival_aim(float v[3], const float start[3], const float target[3], in
     return 1;
 }
 
-/* Own only the single plain arrow released by this duel. Restore its
+static float coop_aim[3];
+/* Own only the single plain arrow released by this combatant. Restore its
    Bullet layer before returning the slot to the shared companion pool. */
 static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
     /* v143 SensorHit name table: Weapon is 0, Bullet is 18. */
@@ -435,6 +436,8 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
         unsigned original;
         uint32_t id;
     } flight;
+    static int enemy_shot;
+    int ally = coop_active && lonk_kind != LONK_DUEL;
     if (!flight.slot && !release) return;
     uintptr_t him = 0, shooter = 0, source = 0;
     unsigned n = 0, count = 0;
@@ -448,7 +451,7 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
     uintptr_t (*body)(uintptr_t,unsigned) = game_fn(0x28d400,body_sig,5);
     void (*layer)(uintptr_t,unsigned,unsigned) = game_fn(0x1bf372c,layer_sig,5);
     if (!body || !layer) return;
-    int allowed = lonk_kind == LONK_DUEL && melee_friendly() && stalk_left && lonk_twin &&
+    int allowed = !rival_quiet() && (ally || (lonk_kind == LONK_DUEL && melee_friendly())) && stalk_left && lonk_twin &&
                   lonk_pose < 0 && !test_combo && !test_impact && !lonk_fake_enemy && other;
     if (flight.slot) {
         uintptr_t slot = flight.slot;
@@ -456,8 +459,8 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
         if (shooter == flight.shooter && slot >= pool && slot < pool+count*0xf8 &&
             eu_link_actor(slot,0) == flight.arrow && read_mem(flight.arrow+0x10,&id,4) && id == flight.id &&
             read_ptr(flight.sensor+0x18) == flight.arrow) {
-            if (allowed && arrow_state(slot) == 2) {
-                layer(flight.sensor,BULLET,14);
+            if (allowed && ally == enemy_shot && arrow_state(slot) == 2) {
+                layer(flight.sensor,BULLET,enemy_shot ? 9 : 14);
                 return;
             }
             layer(flight.sensor,BULLET,flight.original);
@@ -478,19 +481,25 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
             !read_mem(arrow+ACTOR_POS,start,12) || !valid_xyz(start) ||
             !read_mem(player+ACTOR_POS,target,12) || !valid_xyz(target) ||
             arrow_distance(start,lonk_anchor) > 2.5f) return;
+        float you[3];
+        memcpy(you,target,sizeof you);
+        if (ally) memcpy(target,coop_aim,sizeof target);
         target[1] += 1;
-        if (!rival_aim(v,start,target,allowed)) return;
+        if (!valid_xyz(target) || !rival_aim(v,start,target,allowed)) return;
+        if (ally && !arrow_clear(start,v,you)) return;
         uintptr_t table = read_ptr(arrow+0x228), sh = table ? read_ptr(table+0x428) : 0;
         if (!sh || read_ptr(sh) != survey_main+0x367c398 || read_ptr(sh+0x18) != arrow || !read_ptr(sh+0x68)) return;
         uintptr_t rb = body(sh,BULLET), filter = rb ? read_ptr(rb+0x148) : 0;
         if (!filter) return;
         unsigned original = read_ptr(filter+8)&63;
+        if (ally && original != 9) return;
         const float stats[] = {40,-.1f,3,-.2f,1,-9.8f};
         if (arrow_request(shooter,count,i,start,v,stats,1) != (int)i) return;
         flight.shooter = shooter; flight.slot = slot; flight.arrow = arrow;
         flight.sensor = sh; flight.original = original; flight.id = id;
-        layer(sh,BULLET,14);
-        fprintf(stderr,"[survey] duel: arrow frame=%llu layer=%u\n",(unsigned long long)frame,original);
+        enemy_shot = ally;
+        layer(sh,BULLET,ally ? 9 : 14);
+        fprintf(stderr,"[survey] %s: arrow frame=%llu layer=%u\n",ally ? "coop" : "duel",(unsigned long long)frame,ally ? 9u : 14u);
         return;
     }
 }
@@ -499,13 +508,19 @@ static void arrow_update(uintptr_t player, uint64_t frame) {
     bool drawing = lonk_gait == GAIT_BOW_AIM || lonk_gait == GAIT_BOW_AIR_AIM;
     /* Consume the release before cancelling any unused nock. */
     static int aimed;
-    int duel = lonk_kind == LONK_DUEL;
-    int release = aimed && duel && lonk_gait == GAIT_BOW_SHOOT;
-    if (release) lonk_say("[survey] duel: release frame=%llu\n",(unsigned long long)frame);
+    if (rival_quiet()) {
+        aimed = 0;
+        rival_arrow(player,frame,0);
+        arrow_nock(player,frame,0);
+        return;
+    }
+    int duel = lonk_kind == LONK_DUEL ? 1 : coop_active ? 2 : 0;
+    int release = aimed && aimed == duel && lonk_gait == GAIT_BOW_SHOOT;
+    if (release) lonk_say("[survey] %s: release frame=%llu\n",duel == 2 ? "coop" : "duel",(unsigned long long)frame);
     rival_arrow(player,frame,release);
-    aimed = duel && drawing && duel_bow == GAIT_BOW_AIM && melee_friendly();
+    aimed = drawing && duel_bow == GAIT_BOW_AIM && (duel == 2 || melee_friendly()) ? duel : 0;
     if (!duel) arrow_step(player, frame, drawing);
-    else drawing = aimed;
+    else drawing = aimed != 0;
     arrow_nock(player, frame, lonk_twin && drawing);
 }
 
@@ -667,7 +682,7 @@ static void twin_watch(uintptr_t player) {
        player's equipment name. Repair just that slot, with a grace
        period for asynchronous equipment swaps and a bounded retry rate. */
     static int missing_weapon;
-    if (changed || lonk_paused || (lonk_kind != LONK_DUEL && lonk_kind != LONK_SPAR) ||
+    if (changed || lonk_paused || (!coop_active && lonk_kind != LONK_DUEL && lonk_kind != LONK_SPAR) ||
         !eu_link_actor(pe,0)) missing_weapon = 0;
     else for (unsigned i = 0; i < stalker_count; i++) {
         if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
@@ -824,21 +839,30 @@ static int lonk_flee_from_set;
 #if defined(TOTK_GAME_V143)
 /* Any enemy around him? 16 chest-high rays out to 18 m (turned half a step every other look, so they cover the gaps),
    with characters included (bit 1 of the low word), and the nearest hit actor named Enemy_* within 6 m of his height. */
-static uintptr_t melee_enemy;   /* last sighting, read-only for the recorder */
-static int lonk_look_enemy(const float a[3], uint64_t frame, float out[3], char name[64]) {
+static uintptr_t melee_enemy;
+static uint32_t enemy_id;
+static int melee_life(uintptr_t actor);
+static int lonk_look_enemy(const float a[3], const float p[3], float fx, float fz, int focus, uint64_t frame, float out[3], char name[64]) {
     uint64_t keep = ray_layers;
     float best = 1e9f;
     ray_layers = 0xfffcffff00000003ull;
-    for (int k = 0; k < 16; k++) {
+    for (int k = focus ? -5 : 0; k < 16; k++) {
         float r = (k + (frame / 15 % 2) * 0.5f) * 6.2832f / 16, dx = cosf(r), dz = sinf(r), hit[3], pos[3];
         float st[3] = {a[0] + dx * 0.5f, a[1] + 1.0f, a[2] + dz * 0.5f}, en[3] = {a[0] + dx * 18, a[1] + 1.0f, a[2] + dz * 18};
+        if (k < 0) {
+            float slope = (k+3)*.16f;
+            st[0]=p[0]+fx*.45f; st[1]=p[1]+.9f; st[2]=p[2]+fz*.45f;
+            en[0]=p[0]+fx*34; en[1]=st[1]+34*slope; en[2]=p[2]+fz*34;
+        }
         if (!ray_cast(st, en, hit, NULL)) continue;
         uintptr_t who = ray_hit_actor();
         char text[64] = {0};
         if (!who || !read_mem(read_ptr(who + GAME_ACTOR_NAME), text, sizeof text - 1) || strncmp(text, "Enemy_", 6) ||
             !read_mem(who + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos) || fabsf(pos[1] - a[1]) > 6) continue;
         float d = hypotf(pos[0] - a[0], pos[2] - a[2]);
-        if (d < best) { melee_enemy = who; best = d; memcpy(out, pos, sizeof pos); snprintf(name, 64, "%s", text); }
+        uint32_t id;
+        if (k < 0) d -= 40;
+        if (d < best && melee_life(who) > 0 && read_mem(who+0x10,&id,4)) { enemy_id = id; melee_enemy = who; best = d; memcpy(out, pos, sizeof pos); snprintf(name, 64, "%s", text); }
     }
     ray_layers = keep;
     return best < 1e8f;
@@ -1129,7 +1153,7 @@ static void melee_update(uintptr_t player, uint64_t frame) {
        the same spar pass. Stop the sensor but retain the consumed ID. */
     int correcting = lonk_kind == LONK_SPAR && melee_gait == GAIT_SWING && g <= GAIT_DASH;
     if ((!swing || g != melee_gait) && !correcting) melee_gait = 0;
-    int window = swing && player && stalk_left && !lonk_paused && lonk_twin && lonk_armed &&
+    int window = !rival_quiet() && swing && player && stalk_left && !lonk_paused && lonk_twin && lonk_armed &&
                  !test_impact && !test_combo && !lonk_fake_enemy && lonk_pose < 0 && lonk_body &&
                  read_mem(lonk_body + 0x1ec, &clock, sizeof clock) && isfinite(clock);
     /* Spar loops can restart without resetting the body clock. Use the

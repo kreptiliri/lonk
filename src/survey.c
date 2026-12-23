@@ -25,6 +25,10 @@ int runtime_survey_command(const char *line) {
             fprintf(stderr, "[survey] rejected: stalk <0..36000 frames> [0..20 m/s [0..30 m]]\n"); return 1;
         }
         pthread_mutex_lock(&survey_lock);
+
+#if defined(TOTK_GAME_V143)
+        rival_end();
+#endif
         stalk_left = survey_enabled ? frames : 0; stalk_speed = speed; stalk_stop = stop; lonk_brain = 0; lonk_enter(LONK_STALK, 0);
         fprintf(stderr, "[survey] stalk: %u frames, %.2f m/s, stop at %.2f m, %u stalkers\n", stalk_left, speed, stop, stalker_count);
         if (stalk_left) atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
@@ -63,6 +67,7 @@ int runtime_survey_command(const char *line) {
                              ((used = 0, sscanf(line, "survey equip %d %63[A-Za-z0-9_-] %d %n", &slot, anim, &dye, &used)) == 3 && used && !line[used])) &&
                             slot >= 0 && slot < 20 && dye >= -1 && dye < 64))) {
         pthread_mutex_lock(&survey_lock);
+        rival_end();
         dress_dye = dye;
         dress_slot = dress ? -1 : slot; snprintf(dress_name, sizeof dress_name, "%s", dress || !strcmp(anim, "-") ? "" : anim); dress_left = 1;
         atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
@@ -148,6 +153,7 @@ int runtime_survey_command(const char *line) {
         for (int k = 0; k < MAD_KINDS; k++) if (!strcmp(mad, mad_names[k])) m = k;
         if (!hit && m < 0) { fprintf(stderr, "[survey] lonk hit: unknown %s\n", mad); return 1; }
         pthread_mutex_lock(&survey_lock);
+        rival_end();
         lonk_mad_force = m; lonk_enter(LONK_MAD, 600); lonk_emote_start(GAIT_SURPRISE);
         pthread_mutex_unlock(&survey_lock);
         return 1;
@@ -163,6 +169,7 @@ int runtime_survey_command(const char *line) {
         for (unsigned k = 0; k < count; k++) if (!strcmp(outfit, sets[k].name) || (!strcmp(outfit, "random") && k == pick)) { n = sets[k].n; snprintf(outfit, sizeof outfit, "%s", sets[k].name); }
         if (!n) { fprintf(stderr, "[survey] lonk outfit: unknown set\n"); return 1; }
         pthread_mutex_lock(&survey_lock);
+        rival_end();
         lonk_outfit = n; lonk_twin = 1; dress_slot = -1; dress_left = 1;   /* (his clothes only: he keeps your weapons. Out of twins his
                                                                                  weapons hid and their fused parts floated on alone, seen) */
         lonk_say("[survey] lonk: puts on the %s set\n", outfit);
@@ -321,6 +328,7 @@ int runtime_survey_command(const char *line) {
     int twin = (used = 0, sscanf(line, "survey lonk twin %n", &used)) == 0 && used && !line[used];
     if (!kind && (twin || ((used = 0, sscanf(line, "survey lonk naked %n", &used)) == 0 && used && !line[used]))) {
         pthread_mutex_lock(&survey_lock);
+        rival_end();
         lonk_twin = twin; lonk_outfit = 0; dress_slot = -1; dress_left = 1;
         lonk_say("[survey] lonk: %s\n", twin ? "twins! he dresses like you" : "back in his underwear");
         atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
@@ -362,6 +370,10 @@ int runtime_survey_command(const char *line) {
         }
         pthread_mutex_lock(&survey_lock);
         lonk_goto[0] = go[0]; lonk_goto[1] = go[1]; lonk_goto_speed = go[2]; lonk_goto_set = 1;
+
+#if defined(TOTK_GAME_V143)
+        rival_end();
+#endif
         stalk_left = survey_enabled ? 36000 : 0; lonk_brain = 0; lonk_enter(LONK_WANDER, 36000);
         if (stalk_left) atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
         pthread_mutex_unlock(&survey_lock);
@@ -379,6 +391,23 @@ int runtime_survey_command(const char *line) {
         return 1;
     }
 #if defined(TOTK_GAME_V143)
+    int toggle = (used=0, sscanf(line,"survey lonk nemesis %n",&used)) == 0 && used && !line[used];
+    if (!kind && (toggle || ((used=0, sscanf(line,"survey lonk nemesis %15s %n",word,&used)) == 1 &&
+                            used && !line[used] && (!strcmp(word,"on") || !strcmp(word,"off") || !strcmp(word,"status"))))) {
+        pthread_mutex_lock(&survey_lock);
+        if (toggle ? rv.nemesis : !strcmp(word,"off")) {
+            if (rv.nemesis) rival_end();
+        } else if ((toggle || strcmp(word,"status")) && !rv.phase && !rv.cooldown &&
+                   stalk_left && stalker_count && !coop_active && !lonk_enemy_left && !dress_left) {
+            rival_begin(RV_HIDE);
+            atomic_store_explicit(&runtime_survey_pending,1,memory_order_release);
+        }
+        lonk_say("[survey] lonk: nemesis: %s phase=%s hp=%d/%d apples=%d cooldown=%.1f ff=%d\n",
+                 rv.nemesis ? "on" : "off",rv_names[rv.phase],rv.health.hp,rv.health.max,
+                 rv.health.apples,rv.cooldown,melee_friendly());
+        pthread_mutex_unlock(&survey_lock);
+        return 1;
+    }
     if (!kind && (!strcmp(line, "survey lonk ff") ||
         ((used = 0, sscanf(line, "survey lonk ff %15s %n", word, &used)) == 1 && used && !line[used]))) {
         pthread_mutex_lock(&survey_lock);
@@ -413,6 +442,13 @@ int runtime_survey_command(const char *line) {
         pthread_mutex_lock(&survey_lock);
         int busy = !survey_enabled || request.kind || hold_left || spawn_left, there = 0;
         for (unsigned i = 0; i < stalker_count; i++) if (!strcmp(stalkers[i].name, "PouchPlayer")) there = 1;
+#if defined(TOTK_GAME_V143)
+        if (start_mood==LONK_DUEL && (rv.phase || rv.cooldown)) busy=1;
+        if (!busy) {
+            if (start_mood==LONK_DUEL) rival_begin(RV_ACTIVE);
+            else rival_end();
+        }
+#endif
         if (!busy) {
             /* (his body only once: started again, a second one stood inside him, and came out of him in a jump, seen) */
             if (!there) {
@@ -431,7 +467,12 @@ int runtime_survey_command(const char *line) {
         return 1;
     }
     if (!kind && (used = 0, sscanf(line, "survey lonk stop %n", &used)) == 0 && used && !line[used]) {
-        pthread_mutex_lock(&survey_lock); stalk_left = 0; lonk_brain = 0; pthread_mutex_unlock(&survey_lock);
+        pthread_mutex_lock(&survey_lock);
+#if defined(TOTK_GAME_V143)
+        rival_end();
+        rv.cooldown = 0;
+#endif
+        stalk_left = 0; lonk_brain = 0; pthread_mutex_unlock(&survey_lock);
         lonk_say("[survey] lonk: stopped\n");
         return 1;
     }
@@ -441,6 +482,16 @@ int runtime_survey_command(const char *line) {
         for (int k = 0; k < LONK_KINDS; k++) if (!strcmp(word, lonk_names[k])) which = k;
         if (which < 0 || frames > 216000000) { fprintf(stderr, "[survey] rejected: lonk <brain|stalk|block|behind|wander|gift|flee|party|buddy|duel> <1..216000000 frames>\n"); return 1; }
         pthread_mutex_lock(&survey_lock);
+#if defined(TOTK_GAME_V143)
+        if (which==LONK_DUEL) {
+            if (rv.phase || rv.cooldown || !frames || !survey_enabled) {
+                lonk_say("[survey] lonk: rival: unavailable %s cooldown=%.1f\n",rv_names[rv.phase],rv.cooldown);
+                pthread_mutex_unlock(&survey_lock);
+                return 1;
+            }
+            rival_begin(RV_ACTIVE);
+        } else rival_end();
+#endif
         stalk_left = survey_enabled ? frames : 0; stalk_speed = 2.5f; stalk_stop = 1.5f;
         lonk_brain = which == LONK_KINDS;
         if (lonk_brain) lonk_phase_left = 0; else lonk_enter(which, frames);
@@ -508,6 +559,9 @@ static void duel_framing(uintptr_t pre, int enable) {
 /* ExecutePlayerCameraLockOn reads its boom limits from a 0xa8-byte
    PlayerCameraParamLockOn. Use a private copy only for our target. */
 static KEEP uintptr_t duel_node, duel_param, duel_zoom;
+/* Append retained match storage after the existing camera symbols. */
+static KEEP struct rival_session rival_v1;
+static struct rival_session *rival_state(void) { return &rival_v1; }
 static void duel_camera(uintptr_t player, uintptr_t target, uint64_t frame) {
     if (!duel_node && !target) return;
     if (target && !obs_cam_actor && player && !(frame % 120)) obs_cam_find(player);
@@ -550,7 +604,7 @@ static void duel_camera(uintptr_t player, uintptr_t target, uint64_t frame) {
 
 static void duel_target(uintptr_t player, uint64_t frame) {
     uintptr_t him = 0;
-    if (player && stalk_left && lonk_kind == LONK_DUEL && lonk_anchored && survey_force && melee_life(player) > 0)
+    if (!rival_quiet() && player && stalk_left && lonk_kind == LONK_DUEL && lonk_anchored && survey_force && melee_life(player) > 0)
         for (unsigned i = 0; i < stalker_count; i++)
             if (!strcmp(stalkers[i].name, "PouchPlayer")) him = stalkers[i].actor;
     float pos[3];
@@ -633,6 +687,10 @@ void runtime_survey_tick(uint64_t frame) {
         spawn_body = strcmp(request.tag, "prop") != 0; spawn_request(request.tag, request.name, request.off, frame, actor); request.kind = 0;
     }
     if (stalker_count) PART(1, stalkers_check());
+#if defined(TOTK_GAME_V143)
+    if (!rv.phase && stalk_left && !lonk_brain && lonk_kind==LONK_DUEL) rival_begin(RV_ACTIVE);
+    rival_validate(actor);
+#endif
     if (stalk_left && actor) { PART(0, lonk_step(frame, actor)); if (!--stalk_left) lonk_say("[survey] lonk: done\n"); }
     /* never gone for long: once the player stands somewhere real again (not the loading screen's origin), he respawns */
     if (lonk_respawn_left && actor && !spawn_left && !request.kind) {
@@ -661,10 +719,13 @@ void runtime_survey_tick(uint64_t frame) {
     }
     if (dress_left && actor && !--dress_left) dress_run();
     if (sheathe_request && actor) { sheathe_request = 0; lonk_sheathe(); }
+    if (!stalk_left && rv.phase) rival_end();
     melee_update(actor, frame);
     duel_target(actor, frame);
-    duel_camera(actor, duel_link.actor, frame);
+    duel_camera(actor, !rival_quiet() && lonk_kind==LONK_DUEL ? duel_link.actor : 0, frame);
     if (actor && stalker_count && !lonk_paused) arrow_update(actor,frame);
+    else if (rival_quiet()) rival_arrow(actor,frame,0);
+    if (!lonk_paused && actor) rv.cleanup=0;
     int recording = !rec_off && stalker_count;
     if (actor && (body_once || body_every || lonk_climb || sneak_release > 0 || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
         static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
