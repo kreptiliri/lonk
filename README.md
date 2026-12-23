@@ -98,10 +98,11 @@ This repo contains my runtime sources, an integration patch and tools. You suppl
 - `patches/lonk.patch`: the ordered includes in `world_survey.c` and address definitions in `game_version.h`.
 - `patches/BASE_COMMIT`: the MacNativeGames commit the patch applies to.
 - `apply.sh`: applies the patch and copies the modules into `games/totk/runtime/lonk/`.
-- [mod/make_mod.py](mod/make_mod.py) builds a [nine-file RomFS overlay](docs/how-it-works.md#picking-a-body)
+- [mod/make_mod.py](mod/make_mod.py) builds an [eight-file RomFS overlay](docs/how-it-works.md#picking-a-body)
   from your dump. Lonk gets his own actor (`zzLonkActor`), animations and shooter. The inventory keeps
   the stock `PouchPlayer` for equip previews. The [433-node tree](docs/how-it-works.md#room-for-more-animations)
   in `lonkmod63` includes spears (`3070–3086`) and riding pillion (`3090–3101`).
+  The `GuardJust` parry chime raises the pitch of the `M_Col_Static` shield clang to 1.36×.
 - `tools/plugin.sh`: builds his code as a hot-reload plugin (see below).
 - `tools/lonk_panel.swift`: a floating control panel (see below).
 - `tools/observatory/`: the readers for the whole-session recordings (`lens.py`, python 3, nothing to install).
@@ -329,7 +330,7 @@ runtime. If you reopened Terminal, set `port`, `tree` and `scratch` first.
 Add `--plugin "$scratch/lonk.dylib"` to the launcher or `--env "TOTK_LONK_PLUGIN=$scratch/lonk.dylib"`
 to the `open` command. The game checks for a new build every 30 game frames and on survey commands.
 The host waits for calls in progress before swapping builds. His position, mood and clothes carry
-over through [`KEEP_REG`](docs/how-it-works.md#how-the-nine-files-build). `survey reload` asks for a reload on the next tick.
+over through [`KEEP_REG`](docs/how-it-works.md#how-the-runtime-builds). `survey reload` asks for a reload on the next tick.
 Changes to the RomFS mod need a new mod build and a restart.
 
 ### Before a release

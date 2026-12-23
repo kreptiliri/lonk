@@ -893,7 +893,7 @@ struct pillion_state {
     uintptr_t mount;
     uint32_t mount_id;
     float mount_prev[3], mount_vel[3];
-    int has_prev;
+    int has_prev, miss, drop;
     float dismount_left;
 };
 static struct pillion_state pillion;
@@ -1055,7 +1055,7 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
         /* Case 14 also holds sneaking and lock-on poses. Reset the selector for a
            celebration even when he was crouching on the previous frame. */
         float spear_pose = spear_pose_temp(on);
-        if (on >= GAIT_LOW || on == GAIT_PARTY || spear_pose) {
+        if (!seated && (on >= GAIT_LOW || on == GAIT_PARTY || spear_pose)) {
             struct { const char *name; uint64_t zero; } key = {"Temperature", 0};
             float pose = on == GAIT_PARTY ? 0.f : 3000.f + on - GAIT_LOW;
             if (on == GAIT_SURF) pose = surf.pose;

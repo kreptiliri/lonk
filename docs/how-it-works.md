@@ -32,14 +32,14 @@ so the patch starts it itself, the way the game's own C++ callers do: a 0x30-byt
 
 I used to borrow the menu's equip poses for walking and running. Then you'd open `+`, try on a
 weapon and get one of his strides. Now I spawn only `zzLonkActor`. [make_mod.py](../mod/make_mod.py)
-builds him from your dump in nine RomFS files.
+builds him from your dump in eight RomFS files.
 
 - Three belong to him alone. His actor pack has its own shooter, his ASB has the edited animation
   tree and his BAEV is a copy of the original animation events under his name.
 - Two RSDB tables, `ActorInfo` and `GameActorInfo`, each get a copy of the inventory actor's row
   under the new name.
 - Both actors still use `PauseMenuPlayer`. I extend its effects in `ELink2` and sounds in `SLink2`,
-  add a sound bank to its list in `BarslistPack` and update the resource size table (`RESTBL`).
+  then update the resource size table (`RESTBL`).
 
 That leaves the stock `PouchPlayer` pack, tree and events untouched. The equip preview still uses
 all three. When I talk about changing a menu node below, it's in Lonk's copy.
@@ -741,8 +741,9 @@ play its own draw first and wait for a confirmed shot before release. Eating alr
 I added ten calls to `PauseMenuPlayer`, taking it from 650 to 660. The Player bank covers starting
 to swim, answering your whistle, the scrape of the shield and a surf jump. I've seen the scrape
 start and stop in play. I use `M_Col_Static` for melee and arrow blocks and the three landing
-sounds (metal, wood and stone). Even after I added `ReactionHit.bars` to his list, asking for
-`GuardJust` got me one request and zero starts. I leave that call off.
+sounds (metal, wood and stone). For the `GuardJust` parry chime (650), I reuse the same
+`Guard_Metal_Metal_00` clang as a normal block (651) at 1.36× pitch and full volume.
+Both are on by default. If they land on the same frame, the parry wins.
 
 I check the owner and generation before moving or stopping a sound. `survey lonk sfx on|off|status`
 controls these extra cues (on by default). In the [floating HUD](../README.md#floating-hud) they're
@@ -931,7 +932,7 @@ I don't keep individual slot edits. Give him 10 s before a rematch.
 I still want to see the whole sequence in play, from the second swing to the apple, and try the
 opening bow shot with someone ready to dodge.
 
-## How the nine files build
+## How the runtime builds
 
 I split the runtime up where I go looking for things. Both the app and the hot-reload plugin still compile
 one C file, `games/totk/runtime/world_survey.c`. It includes these in order from [src](../src/).

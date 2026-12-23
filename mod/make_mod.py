@@ -3,7 +3,7 @@
 
 The companion has a private copy of the inventory actor, shooter and animation tree.
 The stock menu keeps its original resources. Both actors use PauseMenuPlayer's
-extended ELink and SLink tables and sound bank list. Use an empty output directory.
+extended ELink and SLink tables. Use an empty output directory.
 
 usage: make_mod.py <MacNativeGames checkout> <extracted/v143/romfs folder> <dt-12345/asb checkout> <output mod folder>
 needs: pip install zstandard mmh3
@@ -27,7 +27,6 @@ ACTOR = 'Actor/PouchPlayer.engine__actor__ActorParam.bgyml'
 SHOOTER = 'Component/ShooterParam/PouchPlayer.game__component__ShooterParam.bgyml'
 ELINK = 'ELink2/elink2.Product.140.belnk.zs'
 SLINK = 'SLink2/slink2.Product.140.bslnk.zs'
-BARSLIST = 'Sound/ResourceListPack/BarslistPack.Product.140.byml.zs'
 SIZES = 'System/Resource/ResourceSizeTable.Product.143.Nin_NX_NVN.rsizetable.zs'
 ACTOR_INFO = 'RSDB/ActorInfo.Product.143.rstbl.byml.zs'
 GAME_INFO = 'RSDB/GameActorInfo.Product.143.rstbl.byml.zs'
@@ -439,6 +438,7 @@ def combat_sounds(blob):
         (0x4d9620, 'SurfLand_Shield_Stone', 'Fol_Mt_Land_Small_Soil_00'),
     )
     blocks, leaves = bytearray(), bytearray()
+    word_count, block_count = struct.unpack_from('<II', blob, 0x0c)
     assets, insert = 0x5628, u64(0x18)
     tail = b'Guard_Metal_Metal_00\0'.ljust(24, b'\0')
     for j, (at, name, runtime) in enumerate(sources):
@@ -451,17 +451,24 @@ def combat_sounds(blob):
                 or struct.unpack_from('<I', leaf, 24)[0] != zlib.crc32(key(leaf))
                 or params[1] >> 24 != 1 or string(params[1] & 0xffffff) != runtime.encode()):
             raise ValueError(f'unexpected sound leaf {name}')
-        # The menu user lacks the material and speed properties required by
-        # these two sources. Pin the clang and the scrape's volume/pitch.
-        if name in ('ガード', 'SurfBrake_01'):
-            if name == 'ガード':
-                del params[22]
-                mask &= ~(1 << 22)
-                params[1] = 0x01000000 | (len(blob) - pool)
-            else:
+        # Both guards use the resident metal clang. The menu user lacks
+        # the normal guard's material selector and the scrape's speed input.
+        if name in ('GuardJust', 'ガード', 'SurfBrake_01'):
+            if name == 'SurfBrake_01':
                 params[3], params[4] = 0x1b, 4
+            else:
+                params[1] = 0x01000000 | (len(blob) - pool)
+                if name == 'ガード':
+                    del params[22]
+                else:
+                    # v143 DVT: Volume 1.0, Pitch 1.36, default Lpf 0.0.
+                    # Explicit Lpf keeps the following sections 8-byte aligned.
+                    params[3], params[4], params[5] = 4, 0x178, 0
             struct.pack_into('<Q', leaf, 32, insert + len(blocks) - assets)
-            blocks.extend(struct.pack(f'<Q{len(params)}I', mask, *params.values()))
+            word_count += len(params)
+            block_count += 1
+            mask = sum(1 << bit for bit in params)
+            blocks.extend(struct.pack(f'<Q{len(params)}I', mask, *(params[k] for k in sorted(params))))
         struct.pack_into('<H', leaf, 8, 488 + j)
         struct.pack_into('<i', leaf, 16, -1)
         struct.pack_into('<Q', leaf, 40, 0xffffffff)
@@ -480,100 +487,10 @@ def combat_sounds(blob):
     for at in (0x18, 0x20, 0x40, 0x50, 0x58):
         struct.pack_into('<Q', edited, at, u64(at) + shift + (delta if at >= 0x50 else 0))
     struct.pack_into('<I', edited, 4, len(edited))
-    struct.pack_into('<II', edited, 0x0c, 0x1ad72, 0x403c)
+    struct.pack_into('<II', edited, 0x0c, word_count, block_count)
     struct.pack_into('<II', edited, target + shift + 8, 660, 498)
     struct.pack_into('<Q', edited, target + shift + 0x30, u64(target + 0x30) + delta)
     return bytes(edited)
-
-
-class BarsList:
-    """Big-endian BYML v4 dictionaries, string arrays and integer values.
-
-    Keep both string tables, shared containers and their physical order.
-    Growing a string array only changes that array and later offsets.
-    """
-    def __init__(self, blob):
-        if blob[:4] != b'BY\0\x04':
-            raise ValueError('expected big-endian BYML v4')
-        kt, st, root = struct.unpack_from('>3I', blob, 4)
-        self.prefix = blob[:root]
-
-        def strings(at):
-            kind, count = divmod(struct.unpack_from('>I', blob, at)[0], 1 << 24)
-            if kind != 0xc2:
-                raise ValueError('expected BYML string table')
-            offsets = struct.unpack_from(f'>{count+1}I', blob, at+4)
-            return [blob[at+i:at+j-1].decode() for i, j in zip(offsets, offsets[1:])]
-
-        keys, values = strings(kt), strings(st)
-        self.keys = {key: i for i, key in enumerate(keys)}
-        self.values = {value: i for i, value in enumerate(values)}
-        nodes = {}
-
-        def read(kind, at):
-            if kind == 0xa0:
-                return values[at]
-            if kind == 0xd1:
-                return at
-            if kind not in (0xc0, 0xc1) or blob[at] != kind:
-                raise ValueError('unexpected BarslistPack value')
-            if at not in nodes:
-                n = int.from_bytes(blob[at+1:at+4], 'big')
-                if kind == 0xc1:
-                    rows = struct.iter_unpack('>II', blob[at+4:at+4+8*n])
-                    nodes[at] = {keys[k >> 8]: read(k & 255, v) for k, v in rows}
-                else:
-                    if blob[at+4:at+4+n] != b'\xa0' * n:
-                        raise ValueError('expected BarslistPack string array')
-                    indices = struct.unpack_from(f'>{n}I', blob, at+4+((n+3) & ~3))
-                    nodes[at] = [values[i] for i in indices]
-            return nodes[at]
-
-        self.root = read(0xc1, root)
-        self.nodes = [nodes[at] for at in sorted(nodes)]
-
-    def serialize(self):
-        out = bytearray(self.prefix)
-        offsets = {}
-        for node in self.nodes:
-            offsets[id(node)] = len(out)
-            n = len(node)
-            if isinstance(node, list):
-                out.extend(struct.pack('>I', 0xc0000000 | n) + b'\xa0' * n + bytes(-n % 4))
-                out.extend(struct.pack(f'>{n}I', *(self.values[s] for s in node)))
-            else:
-                out.extend(struct.pack('>I', 0xc1000000 | n) + bytes(8*n))
-        for node in self.nodes:
-            if isinstance(node, dict):
-                at = offsets[id(node)] + 4
-                for key, value in node.items():
-                    if isinstance(value, str):
-                        kind, word = 0xa0, self.values[value]
-                    elif isinstance(value, int):
-                        kind, word = 0xd1, value
-                    else:
-                        kind, word = (0xc0 if isinstance(value, list) else 0xc1), offsets[id(value)]
-                    struct.pack_into('>II', out, at, self.keys[key] << 8 | kind, word)
-                    at += 8
-        return bytes(out)
-
-
-def combat_bars(blob):
-    """Let PauseMenuPlayer resolve GuardJust from the existing ReactionHit bank."""
-    if zlib.crc32(blob) != 0x2aa09956:
-        raise ValueError('unexpected v143 BarslistPack')
-    pack = BarsList(blob)
-    if pack.serialize() != blob:
-        raise ValueError('BarslistPack stock round trip failed')
-    bars = pack.root['BarslistTable']['PauseMenuPlayer']['Bars']
-    if bars != ['PauseMenuPlayer.bars', 'Player_Root.bars', 'Player_Voice.bars']:
-        raise ValueError('unexpected PauseMenuPlayer banks')
-    bars.append('ReactionHit.bars')
-    edited = pack.serialize()
-    check = BarsList(edited)
-    if check.root != pack.root or check.serialize() != edited:
-        raise ValueError('BarslistPack edited round trip failed')
-    return edited
 
 
 def clone_row(blob, path):
@@ -1180,8 +1097,7 @@ def main():
     payloads = {alias(ASB): edited, alias(PACK): pack,
                 ACTOR_INFO: clone_row(raw(ACTOR_INFO), ACTOR_INFO),
                 GAME_INFO: clone_row(raw(GAME_INFO), GAME_INFO),
-                ELINK: combat_effects(raw(ELINK)), SLINK: combat_sounds(raw(SLINK)),
-                BARSLIST: combat_bars(raw(BARSLIST))}
+                ELINK: combat_effects(raw(ELINK)), SLINK: combat_sounds(raw(SLINK))}
     # Keep the donor BAEV and shooter budgets. The ASB needs per-node workspace.
     additions = {alias(ASB)[:-3]: align32(len(edited)) + 40 * len(doc['Nodes']) + 8192,
                  alias(PACK)[:-3]: align32(len(pack)) + 384, alias(BAEV)[:-3]: 8576,
@@ -1189,15 +1105,12 @@ def main():
     budgets = {ACTOR_INFO: 4048544, GAME_INFO: 1013056, ELINK: 3056320, SLINK: 8463488}
     replacements = {path[:-3]: (old, align32(len(payloads[path])) + 256) for path, old in budgets.items()}
     table = zstandard.ZstdDecompressor().decompress(read(SIZES), max_output_size=1 << 25)
-    # The fourth bank fits in the original aligned allocation.
-    if align32(len(payloads[BARSLIST])) + 256 > 150432:
-        raise ValueError('BarslistPack exceeds its v143 resource allocation')
     payloads[SIZES] = resource_sizes(table, additions, replacements)
     frames = {alias(BAEV): read(BAEV)}
     for path, data in payloads.items():
         dictionary = None if path == SIZES else pack_dict if path == alias(PACK) else zs
         frames[path] = zstandard.ZstdCompressor(level=16, dict_data=dictionary).compress(data)
-    if len({zlib.crc32(p.encode()) for p in frames}) != 9:
+    if len({zlib.crc32(p.encode()) for p in frames}) != 8:
         raise ValueError('duplicate manifest path or CRC')
     for name, frame in frames.items():
         target = out / name

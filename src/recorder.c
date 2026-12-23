@@ -1028,7 +1028,6 @@ static void *obs_writer(void *unused) {
                 struct obs_slot *ring = obs_ring;
                 obs_ring = NULL;
                 close(fd);
-                obs_tries = 0;
                 atomic_store(&obs_thread_on, 0);
                 pthread_mutex_unlock(&survey_lock);
                 if (ring) munmap(ring, OBS_RING * sizeof *ring);
@@ -1169,7 +1168,6 @@ static void obs_push(const struct rec_frame *r, uintptr_t player) {   /* (the ga
     }
     if (!atomic_load(&obs_thread_on)) {
         if (obs_tries > 3) return;
-        obs_tries++;
         if (!obs_layout) obs_layout = ++obs_layout_seq;
         if (!obs_ring) {
             void *m = mmap(NULL, OBS_RING * sizeof *obs_ring, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1178,7 +1176,12 @@ static void obs_push(const struct rec_frame *r, uintptr_t player) {   /* (the ga
         }
         atomic_store(&obs_thread_on, 1);
         pthread_t t;
-        if (pthread_create(&t, NULL, obs_writer, NULL)) { atomic_store(&obs_thread_on, 0); return; }
+        if (pthread_create(&t, NULL, obs_writer, NULL)) {
+            obs_tries++;
+            atomic_store(&obs_thread_on, 0);
+            return;
+        }
+        obs_tries = 0;
         pthread_detach(t);
     }
     if (!obs_ring) return;

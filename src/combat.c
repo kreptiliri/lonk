@@ -2601,8 +2601,8 @@ static KEEP struct {
     float clock;
 } sfx;
 
-/* Player and M_Col_Static (651/652/657-659) are verified resident and clean
-   live; keep ReactionHit (650 GuardJust) gated after starts=0 in live probe. */
+/* Player and M_Col_Static are resident. GuardJust (650) uses the same
+   metal clang as a block (651), pitched up in the overlay. */
 enum { BANK_PLAYER=1, BANK_REACTION=2, BANK_MCOL=4 };
 enum { S_JUST=650, S_GUARD, S_ARROW_GUARD, S_SWIM, S_CALL, S_SCRAPE, S_HOP,
        S_METAL, S_WOOD, S_STONE, S_END };
@@ -2611,7 +2611,7 @@ typedef struct {
     unsigned id, bank, duration, cooldown, priority;
 } SoundSpec;
 static const SoundSpec sound_specs[]={
-    {"GuardJust",S_JUST,BANK_REACTION,110,12,7},
+    {"GuardJust",S_JUST,BANK_MCOL,110,12,7},
     {"ガード",S_GUARD,BANK_MCOL,60,10,6},
     {"ガード(矢)_00",S_ARROW_GUARD,BANK_MCOL,60,8,5},
     {"Swim_Start",S_SWIM,BANK_PLAYER,110,30,4},

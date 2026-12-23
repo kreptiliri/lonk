@@ -976,7 +976,7 @@ static unsigned pushed_left;   /* While being shoved, use actual speed for gait.
         unsigned sequence;
         uintptr_t owner, twin;
         uint32_t target_id, warned;
-        float guard_dir[2], riposte;
+        float guard_dir[2], riposte, parry_cd;
     } duel;
 
 /* These observations are local to a single encounter. Keep the blast axis
@@ -984,7 +984,9 @@ static unsigned pushed_left;   /* While being shoved, use actual speed for gait.
 static struct {
     float bow_hold, blast, origin[3], tx, tz;
     int released, spin, rescue, pincer, flanking, intercept, hold;
-    uint32_t rescued;
+    uint32_t rescued, flank_id;
+    uint64_t flank_frame;
+    unsigned flank_misses;
 } coop_plan;
 
 #if defined(TOTK_GAME_V143)
@@ -1158,7 +1160,7 @@ enum soul_event { SOUL_NONE, SOUL_CALL, SOUL_ACK, SOUL_MISHAP, SOUL_POKE, SOUL_W
 static struct {
     enum soul_event event;
     unsigned left, call_cd, mishap_cd, poke_cd, idle, snacks, wait;
-    int whistle, camera, photo, snack, hop;
+    int whistle, camera, photo, snack, hop, poke_stowed;
     float anchor[3];
 } soul;
 
@@ -1167,22 +1169,10 @@ static void soul_interrupt(void) {
     soul.left=soul.idle=0;
 }
 
-/* Sample through the actor layer. The ray link and actor generation must
-   still agree after reading the whole transform. Never follow a cached pointer. */
-static int pillion_sample(const struct step_ctx *ctx) {
+static int pillion_track(const struct step_ctx *ctx,uintptr_t mount,uint32_t id) {
     const float *p=ctx->p;
-    float from[]={p[0],p[1]+.4f,p[2]}, to[]={p[0],p[1]-2,p[2]}, hit[3];
-    uint64_t saved=ray_layers;
-    ray_layers=0xfffcffff00000003ull;
-    uintptr_t mount=ray_cast(from,to,hit,NULL) ? ray_hit_actor() : 0;
-    ray_layers=saved;
-    uint32_t id;
-    char name[64];
     float pos[3], rot[9], up[3], fwd[3];
-    if (!mount || mount==ctx->player || !read_mem(mount+0x10,&id,sizeof id) ||
-        (pillion.active && (mount!=pillion.mount || id!=pillion.mount_id)) ||
-        !actor_name_at(mount,name) || strncmp(name,"Horse_",6) ||
-        !read_mem(mount+ACTOR_POS,pos,sizeof pos) || !valid_xyz(pos) ||
+    if (!read_mem(mount+ACTOR_POS,pos,sizeof pos) || !valid_xyz(pos) ||
         wl_dist(pos,p)>2 || fabsf(pos[1]-p[1])>3 ||
         !read_mem(mount+ACTOR_ROT,rot,sizeof rot) || !pillion_basis(rot,up,fwd) ||
         !coop_id(mount,id)) return 0;
@@ -1199,8 +1189,30 @@ static int pillion_sample(const struct step_ctx *ctx) {
     pillion_saddle_pose(pos,rot,pillion.mount_vel,lonk_dt,.65f,.35f,lonk_anchor,&yaw);
     face[0]=sinf(yaw); face[1]=cosf(yaw);
     pillion.mount=mount; pillion.mount_id=id;
+    pillion.miss=0;
     pillion.has_prev=pillion.active=1;
     return 1;
+}
+
+/* Check the cached generation before reading the transform and again
+   after it. Even on the first frame past grace, try the direct read first. */
+enum { PILLION_GRACE=6 };
+static int pillion_sample(const struct step_ctx *ctx) {
+    if (pillion.active) {
+        if (pillion.mount!=ctx->player && coop_id(pillion.mount,pillion.mount_id) &&
+            pillion_track(ctx,pillion.mount,pillion.mount_id)) return 1;
+        if (pillion.miss<PILLION_GRACE) return 0;
+    }
+    const float *p=ctx->p;
+    float from[]={p[0],p[1]+.4f,p[2]}, to[]={p[0],p[1]-2,p[2]}, hit[3];
+    uint64_t saved=ray_layers;
+    ray_layers=0xfffcffff00000003ull;
+    uintptr_t mount=ray_cast(from,to,hit,NULL) ? ray_hit_actor() : 0;
+    ray_layers=saved;
+    uint32_t id;
+    char name[64];
+    return mount && mount!=ctx->player && read_mem(mount+0x10,&id,sizeof id) &&
+           actor_name_at(mount,name) && !strncmp(name,"Horse_",6) && pillion_track(ctx,mount,id);
 }
 
 static int pillion_step(const struct step_ctx *ctx,int allowed) {
@@ -1214,7 +1226,12 @@ static int pillion_step(const struct step_ctx *ctx,int allowed) {
         return 0;
     }
     int mounted=pillion.active;
-    if (!pillion.dismount && horse && lonk_pillion && pillion_sample(ctx)) {
+    int sample=!pillion.dismount && horse && lonk_pillion && pillion_sample(ctx);
+    if (!sample && mounted && horse && lonk_pillion && pillion.miss<PILLION_GRACE) {
+        /* Hold the last safe seat. A gap is not a single velocity sample. */
+        pillion.miss++;
+        pillion.has_prev=0;
+    } else if (sample) {
         if (!mounted) {
             lonk_reset_motion();
             if (lonk_twin && (lonk_armed || lonk_bow || lonk_shield)) sheathe_request=1;
@@ -1235,17 +1252,18 @@ static int pillion_step(const struct step_ctx *ctx,int allowed) {
            floor height. Never use the saddle itself as a landing site. */
         float origin[3];
         memcpy(origin,ctx->p,sizeof origin);
-        if (horse) ride_ground(ctx->p,face[0],face[1],2.8f,&origin[1]);
-        int side=3;
+        int dry=horse && ride_ground(ctx->p,face[0],face[1],2.8f,&origin[1]);
+        int side=3, drop=0;
         if (ride_return(origin,face[0],face[1],landing)) {
             float right=(landing[0]-origin[0])*(-face[1])+(landing[2]-origin[2])*face[0];
             side=right>0 ? 2 : 1;
         } else if (!ride_landing(origin,-2.8f*face[0],-2.8f*face[1],landing)) {
-            /* No dry exit. The ordinary parked trip guard owns reunion. */
-            memcpy(landing,lonk_anchor,sizeof landing);
-            ride.parked=1;
+            if (!dry) dry=dry_point(origin[0],origin[2],origin[1],2.8f,&origin[1]);
+            drop=!dry;
+            memcpy(landing,dry ? origin : lonk_anchor,sizeof landing);
+            ride.parked=0;
         }
-        pillion=(struct pillion_state){.dismount=side,.dismount_left=.45f};
+        pillion=(struct pillion_state){.dismount=side,.dismount_left=.45f,.drop=drop};
         lonk_reset_motion();
     } else if (!pillion.dismount) return 0;
 
@@ -1255,6 +1273,7 @@ static int pillion_step(const struct step_ctx *ctx,int allowed) {
         pillion.dismount_left-=lonk_dt;
         if (pillion.dismount_left<=0) {
             pillion.dismount=0;
+            if (pillion.drop) { lonk_air=1; vy=0; }
             if (!horse && !ride.parked) { trip_v1.kind=0; ride=(struct ride_state){0}; }
             return 0;
         }
@@ -1990,7 +2009,9 @@ static void step_choose_target(struct step_ctx *ctx) {
             (!duel.recovery || duel.reaction==GAIT_SHIELD_HIT) &&
             (duel.brace || lonk_gait==GAIT_SHIELD_HIT || (lonk_gait>=GAIT_LOCK && lonk_gait<=GAIT_RIGHT));
         struct pve_threat threat={0};
+        unsigned contact=pve.next;
         if (coop && !duel.health.retreat) {
+            duel.parry_cd=fmaxf(0,duel.parry_cd-lonk_dt);
             duel.guard_age=duel.brace ? duel.guard_age+lonk_dt : 0;
             threat=pve_incoming(a,face,guarding,frame);
             if (!threat.warning && !threat.hit) duel.warned=0;
@@ -2016,9 +2037,27 @@ static void step_choose_target(struct step_ctx *ctx) {
         if (!coop || pressure_delay || duel.recovery || duel.committed || !grounded || duel.riposte) alert=0;
         if (threat.hit) {
             int block=threat.hit==1;
-            int parry=block && !threat.arrow && duel.brace && duel.guard_age>0 && duel.guard_age<=.22f;
             if (!duel.chain) duel.hits=0;
+            int melee_guard=block && !threat.arrow && duel.brace && duel.guard_age>0;
+            int parry=melee_guard && duel.guard_age<=.22f;
+            /* A single melee contact has an unambiguous attacker and attack
+               serial in the dedup ring. Never guess on a simultaneous hit. */
+            if (melee_guard && !duel.hits && !duel.parry_cd && duel.guard_age>=.34999f &&
+                duel.guard_age<=.60001f && pve.next==contact+1 && !(pve.ring[contact%8].attack%3)) {
+                for (int i=0;i<8;i++) {
+                    const struct coop_track *t=&team.tracks[i];
+                    if (t->id!=pve.ring[contact%8].enemy) continue;
+                    float x=t->pos[0]-a[0], z=t->pos[2]-a[2];
+                    parry=x*face[0]+z*face[1]>.85f*hypotf(x,z);
+                    break;
+                }
+            }
             int broken=block && !parry && (threat.heavy || ++duel.hits>=3);
+            if (parry) {
+                duel.parry_cd=2.f;
+                sound_cue(S_JUST,frame);
+            }
+            /* The lower-priority clang covers a missing or cooling just cue. */
             if (block) sound_cue(threat.arrow ? S_ARROW_GUARD : S_GUARD,frame);
             else {
                 rival_damage(&duel.health,threat.damage);
@@ -2104,7 +2143,7 @@ static void step_choose_target(struct step_ctx *ctx) {
         }
         if (coop && coop_plan.pincer && !coop_plan.spin && !duel.committed) {
             float dot=(p[0]-foe[0])*(a[0]-foe[0])+(p[2]-foe[2])*(a[2]-foe[2]);
-            coop_plan.flanking=dot>-.8660254f*wl_dist(p,foe)*range_to_foe;
+            coop_plan.flanking=dot>-.707f*wl_dist(p,foe)*range_to_foe;
             if (coop_plan.flanking) lane=0;
         }
         if (coop && coop_plan.spin && off<3.8f) lane=0;
@@ -2119,8 +2158,16 @@ static void step_choose_target(struct step_ctx *ctx) {
         if (coop) {
             float ring=!profile->close ? profile->ring :
                        team.ranged && fabsf(a[1]-foe[1])>1.2f ? 9 : profile->close;
-            if (!coop_position(a,p,foe,ring,target)) {
-                coop_plan.flanking=0;
+            int positioned=coop_position(a,p,foe,ring,target);
+            if (positioned || !coop_plan.flanking) coop_plan.flank_misses=0;
+            else {
+                if (coop_plan.flank_id!=enemy_id || coop_plan.flank_frame+1!=frame)
+                    coop_plan.flank_misses=0;
+                coop_plan.flank_id=enemy_id;
+                coop_plan.flank_frame=frame;
+                if (++coop_plan.flank_misses>=6) coop_plan.flanking=0;
+            }
+            if (!positioned) {
                 coop_steer(a,p,foe,target,ring,0);
             }
             int blocked=range_to_foe>4 && hypotf(target[0]-a[0],target[2]-a[2])<.05f;
@@ -2764,7 +2811,22 @@ static int soul_idle(struct step_ctx *ctx,int available) {
 
 static void soul_start(enum soul_event event,unsigned ticks) {
     soul.event=event; soul.left=ticks; soul.wait=0;
+    soul.poke_stowed=0;
     soul.idle=0;
+}
+
+static void soul_victory_voice(uintptr_t player) {
+    if (!player || sfx.mute || lonk_paused || !sound_ready()) return;
+    uintptr_t owner=0;
+    for (unsigned i=0;i<stalker_count;i++) {
+        if (!is_lonk_name(stalkers[i].name)) continue;
+        if (owner || !stalker_live(i)) return;
+        owner=stalkers[i].actor;
+    }
+    if (!owner || owner==player) return;
+    /* A finisher can still have the voice on cooldown at camp clear. */
+    sfx.cooldown[S_VOICE]=0;
+    sound_tick(S_VOICE,player,owner,"PV001");
 }
 
 static void soul_tick(struct step_ctx *ctx,int companion,int available,int poke) {
@@ -2796,8 +2858,10 @@ static void soul_tick(struct step_ctx *ctx,int companion,int available,int poke)
         if (soul.event && !(soul.event==SOUL_WIN && lonk_gait!=GAIT_PARTY && soul.wait<60))
             soul.left=tick_down(soul.left);
         else if (soul.event==SOUL_WIN) soul.wait+=lonk_ticks;
-        if (ctx->victory) soul_start(ctx->victory,ctx->victory==SOUL_WIN ? 72 : 60);
-        else if (poke && !soul.poke_cd) {
+        if (ctx->victory) {
+            soul_start(ctx->victory,ctx->victory==SOUL_WIN ? 72 : 60);
+            if (ctx->victory==SOUL_WIN) soul_victory_voice(ctx->player);
+        } else if (poke && !soul.poke_cd) {
             soul_start(SOUL_POKE,75);
             soul.poke_cd=300;
             sound_cue(S_GUARD,ctx->frame);
@@ -2833,7 +2897,11 @@ static void soul_tick(struct step_ctx *ctx,int companion,int available,int poke)
     }
     if (wl.active) wl_stop();
     if (ctx->soul_gait && ctx->soul_gait!=GAIT_LOCK && ctx->soul_gait!=GAIT_SHIELD_HIT) {
-        if (lonk_twin && (lonk_armed || lonk_bow || lonk_shield)) sheathe_request=1;
+        if (lonk_twin && (lonk_armed || lonk_bow || lonk_shield) &&
+            (soul.event!=SOUL_POKE || !soul.poke_stowed)) {
+            if (!sheathe_request) sheathe_request=1;
+            if (soul.event==SOUL_POKE) soul.poke_stowed=1;
+        }
         ride_stowed=1;
     }
     lonk_emote_left=0;
