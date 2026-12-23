@@ -1,4 +1,295 @@
 #if defined(TOTK_GAME_V143)
+/* Traversal observations are body slots, never face/voice substrings. */
+enum { THROW_NONE, THROW_CHARGE, THROW_RELEASE, THROW_CATCH };
+struct travel_input {
+    int sail, ride, foot, quiet, air_bow, jump, empty_upper, throwing, whistle, missing;
+};
+static int slot_is(const char *s, const char *name) {
+    size_t n=strcspn(s,"|");
+    return strlen(name)==n && !memcmp(s,name,n);
+}
+static struct travel_input travel_read(const char *s) {
+    struct travel_input t={0};
+    t.missing=!*s || *s=='|';
+    t.sail=slot_is(s,"ParasailGlide");
+    t.foot=slot_is(s,"Wait") || slot_is(s,"Move");
+    t.jump=slot_is(s,"Jump");
+    t.air_bow=t.jump || slot_is(s,"BowGlideLower");
+    t.quiet=slot_is(s,"Crouch") || slot_is(s,"CrouchMove") || slot_is(s,"CrouchLockOnMove") ||
+            slot_is(s,"CrouchBowTurn") || slot_is(s,"CrouchBowWait") || slot_is(s,"FrontRoll");
+    for (int i=0;i<4 && s;i++) {
+        if (i==1) {
+            t.empty_upper=!*s || *s=='|';
+            t.quiet |= slot_is(s,"CrouchUpper") || slot_is(s,"CrouchMoveUpper");
+        }
+        if (slot_is(s,"HorseCall") || slot_is(s,"CallComeon")) t.whistle=1;
+        if (slot_is(s,"RideonWaitHorse") || slot_is(s,"RideonAboveHorse") || slot_is(s,"RideonRunHorse") ||
+            slot_is(s,"HorseWait") || slot_is(s,"HorseRun_Back") || slot_is(s,"HorseRun_Gear1") ||
+            slot_is(s,"HorseRun_Gear2") || slot_is(s,"HorseRun_Gear3") || slot_is(s,"HorseRun_Gear4")) t.ride=1;
+        if (slot_is(s,"VehicleRideon") || slot_is(s,"VehicleDrive")) t.ride=2;
+        if (i<2) {
+            if (slot_is(s,"WeaponThrowCatch") || slot_is(s,"WeaponThrowCatchLower")) t.throwing=THROW_CATCH;
+            else if (t.throwing<THROW_RELEASE && (slot_is(s,"WeaponThrow") || slot_is(s,"WeaponThrowLower")))
+                t.throwing=THROW_RELEASE;
+            else if (!t.throwing && (slot_is(s,"WeaponThrowCharge") || slot_is(s,"WeaponThrowChargeLower") ||
+                     slot_is(s,"WeaponThrowChargeLoop") || slot_is(s,"WeaponThrowChargeLowerLoop"))) t.throwing=THROW_CHARGE;
+        }
+        s=strchr(s,'|');
+        if (s) ++s;
+    }
+    return t;
+}
+struct throw_watch { int last, material; float left; };
+static int throw_watch(struct throw_watch *w,int phase,int material,int safe,float dt) {
+    int edge=phase==THROW_RELEASE && w->last!=phase;
+    w->last=phase;
+    w->left=fmaxf(0,w->left-dt);
+    if (phase==THROW_CHARGE || edge) w->material=material;
+    if (!safe || phase==THROW_CATCH || phase==THROW_CHARGE) w->left=0;
+    else if (edge) w->left=.35f;
+    return safe && (phase==THROW_CHARGE || w->left>0);
+}
+struct air_draw { int pose,tail; float gap; };
+static int air_pose(struct air_draw *d,int air,int shot,int blank,float dt) {
+    if (air && !shot && blank && d->pose && (d->gap+=dt)<=.100001f) return d->pose;
+    if (air && !shot && blank && d->tail) { --d->tail; return GAIT_BOW_AIR_SHOOT; }
+    d->tail=air && shot==GAIT_BOW_AIR_SHOOT ? 2 : 0;
+    d->pose=air && shot==GAIT_BOW_AIR_AIM ? shot : 0;
+    d->gap=0;
+    return shot;
+}
+
+/* Fit curvature in local coordinates. Orthogonalize t² against 1 and t
+   so a high world origin or a short sample window doesn't dominate. */
+struct ascent { double t[24], y[24]; int n; float age; };
+static float jump_fit(const struct ascent *s) {
+    int n=s->n;
+    if (n<4 || s->t[n-1]<.099999) return 0;
+    double mt=0, my=0, mt2=0, tt=0, ty=0, tt2=0, rr=0, ry=0;
+    for (int i=0;i<n;i++) {
+        double t=s->t[i], y=s->y[i]-s->y[0];
+        if (!isfinite(t+y) || (i && (t<=s->t[i-1] || s->y[i]<=s->y[i-1]))) return 0;
+        mt+=t/n; my+=y/n; mt2+=t*t/n;
+    }
+    for (int i=0;i<n;i++) {
+        double t=s->t[i], x=t-mt;
+        tt+=x*x; ty+=x*(s->y[i]-s->y[0]); tt2+=x*t*t;
+    }
+    if (tt<1e-9) return 0;
+    for (int i=0;i<n;i++) {
+        double t=s->t[i], r=t*t-mt2-(t-mt)*tt2/tt;
+        rr+=r*r; ry+=r*(s->y[i]-s->y[0]);
+    }
+    if (rr<1e-12) return 0;
+    double q=ry/rr,g=-2*q,b=(ty-q*tt2)/tt,c=my-b*mt-q*mt2;
+    int k=n-1;
+    double v0=(s->y[1]-s->y[0])/(s->t[1]-s->t[0]);
+    double v1=(s->y[k]-s->y[k-1])/(s->t[k]-s->t[k-1]);
+    double check=2*(v0-v1)/(s->t[k]+s->t[k-1]-s->t[1]-s->t[0]);
+    if (!(g>=5 && g<=13 && b>=3 && b<=11 && b>g*s->t[k] &&
+          fabs(check-g)<=2 && s->y[k]-s->y[0]>=.25)) return 0;
+    for (int i=0;i<n;i++) {
+        double t=s->t[i];
+        if (fabs(s->y[i]-s->y[0]-c-t*(b+t*q))>.003) return 0;
+    }
+    return (float)g;
+}
+struct jump_arc { double y; float gravity, age; };
+static float jump_height(struct jump_arc *j,float feet,float *v,float dt) {
+    if (j->gravity && (j->age+=dt)<=4) {
+        j->y+=dt*(*v-.5*j->gravity*dt);
+        *v-=j->gravity*dt;
+        return (float)j->y;
+    }
+    j->gravity=0;
+    *v-=LONK_GRAVITY*dt;
+    return feet+*v*dt;
+}
+struct flight {
+    float side, fx, fz, px, pz, vx, vz, lift, bank, missing;
+};
+static void cap_speed(float *x,float *z,float limit) {
+    float len=hypotf(*x,*z);
+    if (len>limit) { *x*=limit/len; *z*=limit/len; }
+}
+static void sail_move(struct flight *f,float x,float z,float px,float pz,float dt) {
+    float weight=1-expf(-dt/.15f);
+    f->px+=(px-f->px)*weight; f->pz+=(pz-f->pz)*weight;
+    float speed=hypotf(f->px,f->pz);
+    if (speed>.5f) { f->fx=f->px/speed; f->fz=f->pz/speed; }
+    if (!f->side) f->side=x*f->fz-z*f->fx<0 ? -1 : 1;
+    float dx=1.4f*(3.5f*f->side*f->fz-1.5f*f->fx-x);
+    float dz=1.4f*(-3.5f*f->side*f->fx-1.5f*f->fz-z);
+    cap_speed(&dx,&dz,4);
+    float r=hypotf(x,z), inward=dx*x+dz*z;
+    if (r>.01f && inward<0 && r+.4f*inward/r<2) {
+        dx-=inward*x/(r*r); dz-=inward*z/(r*r);
+    }
+    dx+=f->px; dz+=f->pz;
+    cap_speed(&dx,&dz,14);
+    dx-=f->vx; dz-=f->vz;
+    cap_speed(&dx,&dz,12*dt);
+    f->vx+=dx; f->vz+=dz;
+}
+static float sail_sink(struct flight *f,float v,float climb,float error,int fake,float dt) {
+    f->lift=climb>.5f ? f->lift+dt : 0;
+    float goal=fake ? -1.6f : fmaxf(-6,fminf(f->lift>=.15f ? 6 : -1.5f,climb+fmaxf(-2,fminf(2,.6f*error))));
+    v=fmaxf(-6,fminf(6,v));
+    return v+fmaxf(-18*dt,fminf(18*dt,goal-v));
+}
+static int sail_descent(struct flight *f,float feet,float floor,float v,float dt,float *y) {
+    *y=feet+v*dt;
+    if (*y>floor || v>0) return 0;
+    *y=floor;
+    *f=(struct flight){0};
+    return 1;
+}
+static float sail_turn(struct flight *f,float angle,float clearance,float dt) {
+    float rate=fmaxf(-2.094395f,fminf(2.094395f,angle/dt));
+    f->bank+=(rate*.1f*fminf(1,fmaxf(0,clearance-1))-f->bank)*(1-expf(-dt/.18f));
+    return rate*dt;
+}
+static void sail_roll(float m[12],float roll) {
+    float c=cosf(roll),s=sinf(roll);
+    for (int i=0;i<12;i+=4) {
+        float right=m[i],up=m[i+1];
+        m[i]=c*right+s*up;
+        m[i+1]=c*up-s*right;
+        m[i+3]+=.9f*(up-m[i+1]);
+    }
+}
+static int sail_floor(float x,float z,float feet,float *h) {
+    for (int k=0;k<4;k++) {
+        float top=feet+.7f-59*k,from[]={x,top,z},to[]={x,top-60,z},hit[3],n[3];
+        if (!ray_cast(from,to,hit,n)) continue;
+        if (!walkable_n(n) || hit[1]>top-.02f || hit[1]<to[1]-.01f) return 0;
+        *h=hit[1];
+        return 1;
+    }
+    return 0;
+}
+/* Shared footprint probes. Saddle and deck heights never enter either trail. */
+static int dry_point(float x,float z,float y,float depth,float *floor) {
+    float from[]={x,y+.65f,z},to[]={x,y-depth,z},hit[3],n[3],water;
+    if (!ray_cast(from,to,hit,n) || !walkable_n(n) || hit[1]>y+.6f || hit[1]<to[1] ||
+        ray_hit_actor() || (water_surface(x,z,y+.8f,hit[1]-.1f,&water) && water>=hit[1])) return 0;
+    *floor=hit[1];
+    return 1;
+}
+static int route_clear(const float a[3],float dx,float dz,int low) {
+    float d=hypotf(dx,dz), y=a[1];
+    if (!isfinite(d) || !isfinite(y)) return 0;
+    if (d<.0001f) return 1;
+    int count=(int)ceilf(d/(low ? .12f : .30f));
+    if (count>48) return 0;
+    for (int k=1;k<=count;k++) {
+        float centre=y;
+        for (int side=-1;side<=1;side++) {
+            float x=a[0]+dx*k/count+.24f*side*dz/d,z=a[2]+dz*k/count-.24f*side*dx/d,h;
+            if (!dry_point(x,z,y,low ? .31f : .6f,&h) || fabsf(h-y)>(low ? .30f : .6f)) return 0;
+            if (!side) centre=h;
+            for (int rail=0;rail<(low ? 2 : 3);rail++) {
+                float height=.60f+.48f*rail;
+                float from[]={x-dx/count,y+height,z-dz/count};
+                float to[]={x+.24f*dx/d,h+height,z+.24f*dz/d},hit[3];
+                if (ray_cast(from,to,hit,NULL)) return 0;
+            }
+        }
+        y=centre;
+    }
+    return 1;
+}
+struct ride_state {
+    int kind,parked;
+    float dry,unsafe,stable,check;
+    unsigned count,head;
+    float trail[96][3];
+};
+static int ride_tick(struct ride_state *r,int kind,int safe,int foot,float gap,float dt) {
+    if (kind) r->kind=kind;
+    if (!r->kind) return 0;
+    r->stable=!kind && foot ? r->stable+dt : 0;
+    r->dry=kind && safe ? r->dry+dt : 0;
+    r->unsafe=r->dry ? 0 : r->unsafe+dt;
+    if (gap>24 || r->unsafe>=.35f) r->parked=1;
+    r->check=fmaxf(0,r->check-dt);
+    if (r->stable>=.499999f && !r->check) { r->check=.25f; return 2; }
+    return !r->parked && r->dry>=.199999f;
+}
+static int ride_ground(const float p[3],float fx,float fz,float depth,float *h) {
+    float l,r;
+    /* Cast outside the mount. A rider-centred ray often hits the saddle. */
+    if (depth>1) {
+        if (!dry_point(p[0]+2*fz,p[2]-2*fx,p[1],depth,&l) ||
+            !dry_point(p[0]-2*fz,p[2]+2*fx,p[1],depth,&r) || fabsf(l-r)>.8f) return 0;
+        *h=(l+r)*.5f;
+        return 1;
+    }
+    return dry_point(p[0],p[2],p[1],depth,h) && fabsf(*h-p[1])<=depth &&
+           dry_point(p[0]+2*fz,p[2]-2*fx,*h,1,&l) && fabsf(l-*h)<.8f &&
+           dry_point(p[0]-2*fz,p[2]+2*fx,*h,1,&r) && fabsf(r-*h)<.8f;
+}
+static int ride_return(const float p[3],float fx,float fz,float out[3]) {
+    for (int side=-1;side<=1;side+=2) {
+        float dx=-2.8f*fx+1.6f*side*fz,dz=-2.8f*fz-1.6f*side*fx;
+        out[0]=p[0]+dx; out[2]=p[2]+dz;
+        if (!route_clear(p,dx,dz,0) || !dry_point(out[0],out[2],p[1],.6f,&out[1])) continue;
+        int ok=1;
+        for (int i=0;i<5;i++) {
+            float x=out[0]+(i==1 ? .3f : i==2 ? -.3f : 0),z=out[2]+(i==3 ? .3f : i==4 ? -.3f : 0),h;
+            if (!dry_point(x,z,out[1],.3f,&h) || fabsf(h-out[1])>.3f || low_roof((float[]){x,h,z},2)) ok=0;
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+static void ride_record(struct ride_state *r,const float p[3],float floor) {
+    float *q=r->trail[(r->head+95)%96];
+    if (r->count && hypotf(q[0]-p[0],q[2]-p[2])<.25f) return;
+    q=r->trail[r->head];
+    q[0]=p[0]; q[1]=floor; q[2]=p[2];
+    r->head=(r->head+1)%96;
+    if (r->count<96) ++r->count;
+}
+static float ride_move(const struct ride_state *r,float a[3],float pace,float speed,float dt) {
+    if (r->count<2 || !isfinite(a[1])) return 0;
+    float lag=3.5f+fminf(1.5f,.1f*pace);
+    const float *q=r->trail[(r->head+95)%96];
+    for (unsigned i=2;i<=r->count;i++) {
+        const float *b=r->trail[(r->head+96-i)%96];
+        float x=b[0]-q[0],z=b[2]-q[2],d=hypotf(x,z);
+        if (d>=lag && d>.001f) {
+            float dx=q[0]+x*lag/d-a[0],dz=q[2]+z*lag/d-a[2],dist=hypotf(dx,dz);
+            if (dist<.025f || (dist<.25f && pace<.3f)) return 0;
+            float goal=fminf(18,pace+1.8f*dist);
+            float step=fminf(.95f,fminf(dist,dt*fminf(goal,speed+60*dt)));
+            float look=fminf(dist,step+step*step/(90*dt*dt));
+            if (!route_clear(a,dx*look/dist,dz*look/dist,0)) return 0;
+            a[0]+=dx*step/dist; a[2]+=dz*step/dist;
+            return step/dt;
+        }
+        lag-=d; q=b;
+    }
+    return 0;
+}
+static float passage_move(float a[3],float dx,float dz,float remaining,float speed,float dt) {
+    float leg=hypotf(dx,dz),room=fminf(leg,fmaxf(0,remaining-1.45f));
+    if (room<.001f) return 0;
+    float step=fminf(room,dt*fminf(3.6f,fminf(speed+60*dt,sqrtf(90*(remaining-1.45f)))));
+    if (!route_clear(a,dx*step/leg,dz*step/leg,1)) return 0;
+    a[0]+=dx*step/leg; a[2]+=dz*step/leg;
+    return step/dt;
+}
+/* End traversal helpers. */
+static struct ride_state ride;
+/* Keep only the trip guard across reload. Rebuild the route from observations. */
+static KEEP struct { unsigned kind, owner; } trip_v1;
+static struct flight sail;
+static struct jump_arc arc;
+static struct ascent ascent;
+static struct air_draw draw;
+static struct throw_watch watching;
+
 /* Companion observations. Clocks use simulation ticks. No state survives a plugin reload. */
 enum { WL_NONE, WL_COOK, WL_ASCEND, WL_RECALL, WL_GATE, WL_BUILD, WL_SCOPE,
        WL_CAMP, WL_CLIMATE, WL_VIEW, WL_IDLE, WL_COUNT };
@@ -581,11 +872,16 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         float wall = last_ns && now_ns > last_ns ? (float)((now_ns - last_ns) / 1e9) : 1 / 60.0f, dt = wall, clock = -1;
         last_ns = now_ns;
         if (lonk_body) read_mem(lonk_body + 0x1ec, &clock, sizeof clock);
+        static int bridged;
         if (lonk_body && lonk_body == last_body && last_clock >= 0 && clock > last_clock) {   /* (a new clip starts its clock over) */
+            bridged=0;
             float anim = (clock - last_clock) / 30;
             bow_clock_scale = anim > 0 && anim < wall * .4f ? fminf(24.f, wall / anim) : 1.f;
             if (anim > lonk_dt * 0.5f && anim < lonk_dt * 2) dt = anim;
         }
+        else if (lonk_body && lonk_body==last_body && clock>=0 && wall<=1.f/15 &&
+                 lonk_gait==GAIT_BOW_AIR_AIM && !bridged) bridged=1;
+        else bow_clock_scale=1;
         last_clock = clock;
         last_body = lonk_body;
         lonk_dt = fminf(fmaxf(dt, 1 / 120.0f), 1 / 15.0f);   /* (a hitch doesn't fling him) */
@@ -608,6 +904,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     uint32_t id;
     if (!valid_xyz(p) || !read_mem(player + 0x10, &id, sizeof id)) return;
     static struct missed_swing miss;
+    int changed=resume_world || last_player!=player || last_id!=id;
     if (resume_world) memset(&miss,0,sizeof miss);
     if (resume_world || last_player != player || last_id != id) {
         resume_world = 0;
@@ -668,10 +965,66 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     float across = fx*(p[2]-last_p[2]) - fz*(p[0]-last_p[0]);
     float along = fx*(p[0]-last_p[0]) + fz*(p[2]-last_p[2]);
 #endif
+    char all[400];
+    anim_cmds(player,all,sizeof all);
+    struct travel_input travel=travel_read(all);
+    float pvx=(p[0]-last_p[0])/lonk_dt,pvz=(p[2]-last_p[2])/lonk_dt;
+    static uint64_t last_frame;
+    int discontinuity=changed || frame!=last_frame+1 || moved_p>2 || fabsf(bow_dy)>2 ||
+                      lonk_dt_wall>1.f/15 || !isfinite(lonk_dt_wall);
+    last_frame=frame;
     memcpy(last_p, p, sizeof last_p);
+    int escort=0,ride_run=0,passage=0;
+    static float stealth;
+    int crouch=travel.quiet || test_step || test_sneak;
+    if (lonk_brain && !rv.phase && (crouch || travel.ride) &&
+        (lonk_kind==LONK_FIGHT || lonk_kind==LONK_SPAR)) lonk_enter(LONK_BUDDY,120);
+    int follower=lonk_kind==LONK_BUDDY || lonk_kind==LONK_STALK || lonk_kind==LONK_BEHIND;
+    if (crouch) stealth=.30f;
+    else if (!travel.missing) stealth=fmaxf(0,stealth-lonk_dt);
+    if (discontinuity) {
+        ride.stable=ride.dry=0;
+        ascent=(struct ascent){0}; arc.gravity=0;
+        sail=(struct flight){0}; draw=(struct air_draw){0}; watching=(struct throw_watch){0};
+        ride.count=ride.head=0;
+        if (moved_p>2 || fabsf(bow_dy)>2) trail_count=0;
+    }
+    if (trip_v1.kind && trip_v1.owner!=id) {
+        ride=(struct ride_state){0};
+        trip_v1.kind=0;
+    }
+    if (ground_mode==GROUND_TERRAIN && follower && !rv.phase && !test_lock && !test_combo &&
+        (travel.ride || trip_v1.kind)) {
+        if (!ride.kind && trip_v1.kind) { ride.kind=trip_v1.kind; ride.parked=1; }
+        float h=0,gap=hypotf(lonk_anchor[0]-p[0],lonk_anchor[2]-p[2]);
+        int dry=!discontinuity && (travel.ride || travel.foot) &&
+                ride_ground(p,fx,fz,travel.ride ? 2.8f : .35f,&h);
+        int foot=dry && travel.foot && fabsf(bow_dy)<lonk_dt && player_speed<9;
+        int action=ride_tick(&ride,travel.ride,dry,foot,gap,lonk_dt);
+        trip_v1.kind=ride.kind; trip_v1.owner=id;
+        escort=1;
+        ride_run=action==1;
+        if (travel.ride && dry && !ride.parked) ride_record(&ride,p,h);
+        if (action==2 && !lonk_air && !lonk_climb && !lonk_swim) {
+            float site[3];
+            int close=gap<=12 && fabsf(lonk_anchor[1]-h)<1 &&
+                      route_clear(lonk_anchor,p[0]-lonk_anchor[0],p[2]-lonk_anchor[2],0);
+            if (close || ride_return(p,fx,fz,site)) {
+                lonk_reset_motion();
+                if (!close) memcpy(lonk_anchor,site,sizeof site);
+                ride=(struct ride_state){0}; trip_v1.kind=0;
+                trail_count=0; lonk_speed=mv[0]=mv[1]=0;
+                lonk_say("[survey] lonk: ride ended, %s\n",close ? "jog back" : "reunited");
+            }
+        }
+        lonk_jump_aimed=lonk_jump_tries=0;
+        if (!lonk_air) lonk_jump=lonk_emote_left=0;
+    } else if (!follower || ground_mode!=GROUND_TERRAIN) {
+        ride=(struct ride_state){0}; trip_v1.kind=0;
+    }
     /* footsteps: a new one every 25 cm the player moves */
     unsigned last = (trail_head + TRAIL_MAX - 1) % TRAIL_MAX;
-    if (!trail_count || hypotf(p[0] - trail[last][0], p[2] - trail[last][2]) > 0.25f) {
+    if (!escort && (!trail_count || hypotf(p[0] - trail[last][0], p[2] - trail[last][2]) > (crouch ? .12f : .25f))) {
         memcpy(trail[trail_head], p, sizeof p); trail_head = (trail_head + 1) % TRAIL_MAX;
         if (trail_count < TRAIL_MAX) trail_count++;
     }
@@ -687,18 +1040,24 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     rival_tick(player,p,lonk_anchor,frame);
 #endif
     /* PouchPlayer puts itself at 0,0,0: an anchor taken from there (or left far behind) starts 4 m in front of the player */
-    if (hypotf(lonk_anchor[0] - p[0], lonk_anchor[2] - p[2]) > 100) {
+    if (!escort && hypotf(lonk_anchor[0] - p[0], lonk_anchor[2] - p[2]) > 100) {
         lonk_reset_motion();
         lonk_anchor[0] = p[0] + fx * 4; lonk_anchor[1] = p[1]; lonk_anchor[2] = p[2] + fz * 4;
     }
-    if (lonk_brain && !lonk_phase_left) lonk_roll();
+    float low_target[3]={p[0],p[1],p[2]};
+    if (discontinuity || escort || !follower) sneak_path(p,lonk_anchor,-1,low_target);
+    if (!escort && follower && !lonk_air && !lonk_swim && !lonk_climb && !lonk_falling && !lonk_jump &&
+        ground_mode==GROUND_TERRAIN) passage=sneak_path(p,lonk_anchor,crouch,low_target);
+    int silent=escort || passage || stealth>0;
+    ride_stowed=escort;
+    int hold_mood=silent || (follower && travel.sail);
+    if (!hold_mood && lonk_brain && !lonk_phase_left) lonk_roll();
     /* (gift as your mood: 20 s with you between gifts, not a new one every 9 s piling up at your feet) */
-    else if (!lonk_brain && !lonk_phase_left && lonk_home == LONK_GIFT && lonk_kind == LONK_FLEE) lonk_enter(LONK_STALK, 1200);
-    else if (!lonk_brain && !lonk_phase_left && lonk_home >= 0 && lonk_kind != lonk_home && stalk_left > 1) lonk_enter(lonk_home, stalk_left - 1);
-    lonk_phase_left = tick_down(lonk_phase_left);
+    else if (!hold_mood && !lonk_brain && !lonk_phase_left && lonk_home == LONK_GIFT && lonk_kind == LONK_FLEE) lonk_enter(LONK_STALK, 1200);
+    else if (!hold_mood && !lonk_brain && !lonk_phase_left && lonk_home >= 0 && lonk_kind != lonk_home && stalk_left > 1) lonk_enter(lonk_home, stalk_left - 1);
+    if (!hold_mood) lonk_phase_left = tick_down(lonk_phase_left);
 #if defined(TOTK_GAME_V143)
-    char all[256];
-    anim_cmds(player, all, sizeof all);
+
     struct wl_input cues=wl_read(all);
     if (moved_p>2 || fabsf(bow_dy)>2) {
         wl_stop();
@@ -710,12 +1069,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     int camera=cues.camera;
     float lens[2] = {0};
     int lens_ok = 0;
-    int roll = !strncmp(all,"FrontRoll",9) || test_step;
-    int crouch = !strncmp(all,"Crouch",6) || roll || test_sneak;
-    float low_target[3]={p[0],p[1],p[2]};
-    int passage=(lonk_kind==LONK_BUDDY || lonk_kind==LONK_STALK || lonk_kind==LONK_BEHIND) &&
-                !lonk_air && !lonk_swim && !lonk_climb && !lonk_falling && !lonk_jump &&
-                ground_mode==GROUND_TERRAIN && sneak_path(p,lonk_anchor,crouch,low_target);
+    int roll = slot_is(all,"FrontRoll") || test_step;
     uintptr_t buddy=0;
     for (unsigned i=0;i<stalker_count;i++)
         if (!strcmp(stalkers[i].name,"PouchPlayer")) buddy=stalkers[i].actor;
@@ -740,6 +1094,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     medic = aid_left != 0;
     int combat_mood = !rv.phase && (lonk_kind == LONK_BUDDY || lonk_kind == LONK_SPAR || lonk_kind == LONK_FIGHT);
 
+    if (silent) aid_left=medic=0;
     int reset_team=player!=team.player || id!=team.player_id || buddy!=team.twin ||
                    moved_p>15 || fabsf(bow_dy)>15 || hp==0 || (last_mode==LONK_DUEL)!=(lonk_kind==LONK_DUEL);
     if (reset_team) {
@@ -753,8 +1108,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         last_life=hp;
     }
     last_mode=lonk_kind;
-    int recall=strstr(all,"HorseCall") || strstr(all,"CallComeon");
-    int quiet=crouch || passage || recall || lonk_kind==LONK_STAY || !buddy || hp<=0 ||
+    int recall=travel.whistle;
+    int quiet=silent || travel.sail || sail.side || recall || lonk_kind==LONK_STAY || !buddy || hp<=0 ||
               test_combo || test_lock || lonk_fake_enemy || lonk_swim || lonk_climb || lonk_you_moved;
     team.quiet=quiet ? (recall ? 2 : .5f) : fmaxf(0,team.quiet-lonk_dt);
     team.hurt=!team.quiet && hp>0 && last_life>hp && strstr(all,"Damage") ?
@@ -783,7 +1138,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     lonk_enemy_left = tick_down(lonk_enemy_left);
     if (lonk_fake_enemy) { lonk_fake_enemy = tick_down(lonk_fake_enemy); memcpy(lonk_enemy, lonk_fake_at, sizeof lonk_enemy); lonk_enemy_left = 180; }
     team.scan-=lonk_dt;
-    if (team.scan<=0 && !lonk_fake_enemy && ground_mode==GROUND_TERRAIN && isfinite(lonk_anchor[1])) {
+    if (!silent && !travel.sail && !sail.side && team.scan<=0 && !lonk_fake_enemy && ground_mode==GROUND_TERRAIN && isfinite(lonk_anchor[1])) {
         team.scan=fmaxf(0,team.scan+.25f);
         char seen[64];
         float e[3];
@@ -881,7 +1236,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     const float *foe = coop ? lonk_enemy : p;
     float range_to_foe = coop ? hypotf(foe[0]-a[0],foe[2]-a[2]) : off;
     if (!medic) lonk_entered = 1;
-    switch (medic ? -1 : coop ? LONK_DUEL : lonk_kind) {
+    switch (escort ? -2 : medic ? -1 : coop ? LONK_DUEL : lonk_kind) {
 #if defined(TOTK_GAME_V143)
     case -1: {
         speed = LONK_SPRINT;
@@ -1481,7 +1836,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
        at you; you start Ultrahand, look around or talk to someone, he looks around too */
     static char your_cmds[4][48];   /* body slots 0 to 3 (lower, upper, ...); 4 on is the face, skin, arm */
     char *cur = all;
-    int follows_low = !coop && !medic && (lonk_kind == LONK_BUDDY || lonk_kind == LONK_STALK || lonk_kind == LONK_BEHIND);
+    int follows_low = !escort && !coop && !medic && (lonk_kind == LONK_BUDDY || lonk_kind == LONK_STALK || lonk_kind == LONK_BEHIND);
     test_step = tick_down(test_step);
     test_sneak = tick_down(test_sneak);
     /* A dodge launches in the same tick it is selected. If a block or
@@ -1498,14 +1853,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     lonk_sneak = grounded_low && ((follows_low && crouch) || passage || test_sneak || test_step);
     /* FrontRoll is a low step. The feet lift inside the clip, while the
        player's ground point travels about 3.7 m without a ballistic jump. */
-    if (roll && lonk_sneak && low_roof(a, 1.40f)) roll = 0;
+    if (roll && lonk_sneak && (passage || roof_footprint(a,1.40f))) roll = 0;
     step_age = roll && lonk_sneak ? step_age + lonk_dt : 0;
     if (lonk_sneak) {
         if (lonk_emote != GAIT_JUMP) lonk_emote_left = 0;
         idle_frames = 0;
         if (passage) {
-            float gap = hypotf(target[0]-p[0], target[2]-p[2]);
-            stop = fmaxf(0.08f, 1.45f-gap);
+            stop=0;
             face_player = 0;
             buddy_face = hypotf(a[0]-p[0], a[2]-p[2]) < 1.65f;
             speed = 3.6f;
@@ -1520,8 +1874,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     int step = flip ? 2 : side_step;
     int dueling = coop || lonk_kind == LONK_DUEL;
     if (!dueling) duel_bow = 0;
-    if (dueling) step = 0;
-    int follows_lock = dueling || (follows_low && hypotf(p[0]-a[0],p[2]-a[2]) < 6) || test_lock;
+    if (dueling || silent) step = 0;
+    int follows_lock = dueling || (!silent && follows_low && hypotf(p[0]-a[0],p[2]-a[2]) < 6) || test_lock;
     if (!lonk_air || lonk_dive || lonk_swim || lonk_climb) dodge = 0;
     if (dodge) dodge_age += lonk_dt;
     recover = fmaxf(0, recover-lonk_dt);
@@ -1631,15 +1985,16 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (lonk_emote == GAIT_EQUIP || lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP ||
             (airborne_cut && lonk_emote == GAIT_JUMP)) lonk_emote_left = 0;
     }
-    int bow = follows_lock && lonk_twin && lonk_bow && !lonk_sneak && !lonk_swim && !lonk_climb &&
+    int bow_out=lonk_bow;
+    if (!dueling && follows_lock && lonk_twin && travel.air_bow && lonk_air) bow_out=player_bow_out(player);
+    int bow = follows_lock && lonk_twin && bow_out && !lonk_sneak && !lonk_swim && !lonk_climb &&
               !lonk_dive && !lonk_you_moved && !cut && !dodge;
-    int air_bow = bow && lonk_air && !strncmp(all, "Jump|", 5);
+    int air_bow = bow && !dueling && lonk_air && travel.air_bow;
     int shot = bow ? (dueling ? duel_bow : bow_pose(all, air_bow)) : 0;
     /* Between aerial shots the upper slot briefly clears. Keep following
        the player's slowed travel until the bow goes away or we land. */
-    static int floating;
-    floating = air_bow && (shot || floating);
-    bow_time = floating;
+    shot=air_pose(&draw,air_bow,shot,travel.empty_upper,fminf(lonk_dt_wall,1.f/15));
+    bow_time=air_bow && shot;
     if (bow) {
         idle_frames = 0;
         if (lonk_emote == GAIT_EQUIP || lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP ||
@@ -1709,13 +2064,17 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             lonk_say("[survey] lonk: test landing from %.1f m\n", height);
         } else lonk_say("[survey] lonk: test landing skipped (moving or no headroom)\n");
     }
-    lonk_you_glide = strstr(all, "Glide") != NULL || lonk_fake_glide;
+    sail.missing=travel.missing ? sail.missing+lonk_dt : 0;
+    lonk_you_glide = (travel.sail || lonk_fake_glide || (sail.side && travel.missing && sail.missing<=.1f)) &&
+                     !silent && !dueling && !shot && !cut && !dodge && !lonk_dive && !lonk_swim && !lonk_climb &&
+                     !lonk_you_moved && ground_mode==GROUND_TERRAIN && follows_low;
     lonk_fake_climb = tick_down(lonk_fake_climb);
     lonk_you_climb = strstr(all, "Climb") != NULL || lonk_fake_climb;
     lonk_fake_climbjump = tick_down(lonk_fake_climbjump);
     lonk_you_climbjump = strstr(all, "ClimbJump") != NULL || lonk_fake_climbjump;
+    if (lonk_you_glide && lonk_emote==GAIT_LOOKUP) lonk_emote_left=0;
     int companion=lonk_kind==LONK_BUDDY || (lonk_brain && lonk_kind==LONK_STALK && !lonk_no_buddy);
-    int safe=wl_allowed(rv.phase || dueling, coop_active || medic || lonk_enemy_left || cut || shot ||
+    int safe=!silent && wl_allowed(rv.phase || dueling, coop_active || medic || lonk_enemy_left || cut || shot ||
                         locking || dodge || focus || lonk_armed || hp<=0,
                         !grounded_low || lonk_you_climb || lonk_you_glide || cues.busy,
                         lonk_sneak || crouch || cues.low || passage || (sneak_release>0 && !wl.active),
@@ -1733,6 +2092,28 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
     whistle_left = tick_down(whistle_left);
     whistle_debounce = tick_down(whistle_debounce);
+    static unsigned match_serial;
+    static float match_g;
+    static int supported;
+    int ordinary=follows_low && !rv.phase && !lonk_enemy_left && !test_lock && !test_combo && grounded_low && !silent && !discontinuity && !locking && !shot && !cut &&
+                 !lonk_emote_left && !lonk_you_moved && !travel.throwing && off<20 && ground_mode==GROUND_TERRAIN;
+    int observe=ordinary && travel.jump && travel.empty_upper && !cues.hand && !cues.bits;
+    if (!observe) ascent=(struct ascent){0};
+    if (discontinuity || !lonk_jump || match_serial!=emote_serial || lonk_jump_aimed) match_g=0;
+    if (observe && supported && strcmp(your_cmds[0],"Jump")) ascent.age=lonk_dt;
+    supported=0;
+    if (ordinary && travel.foot && fabsf(bow_dy)<lonk_dt) {
+        float h,up;
+        supported=ray_floor(p[0],p[2],p[1]+.25f,p[1]-.18f,&h,&up) && up>.6f && fabsf(h-p[1])<.18f;
+    }
+    if (escort) {
+        for (int i=0;i<4 && cur;i++) {
+            size_t len=strcspn(cur,"|");
+            snprintf(your_cmds[i],sizeof your_cmds[i],"%.*s",(int)len,cur);
+            cur=cur[len] ? cur+len+1 : NULL;
+        }
+        cur=NULL;
+    }
     int whistle_consumed = 0;
     for (int slot = 0; slot < 4 && cur; slot++) {
         char *bar = strchr(cur, '|'), cmd[48];
@@ -1782,13 +2163,14 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         } else if (!strcmp(cmd, "UltraHandStart") || !strncmp(cmd, "LookAround", 10) || !strcmp(cmd, "Talk") || !strcmp(cmd, "TalkHello")) react = GAIT_LOOK;
         else if (!strncmp(cmd, "OpenTreasureBox", 15) || !strcmp(cmd, "Get") || !strcmp(cmd, "GetCookingVeryGood") || !strcmp(cmd, "GetCookingGood")) react = GAIT_JUMP;
         else if (!strcmp(cmd, "GetCookingBad")) react = GAIT_YUCK;
-        else if (!strncmp(cmd, "Climb", 5) || !strcmp(cmd, "Glide") || !strcmp(cmd, "ParasailGlide")) react = GAIT_LOOKUP;
+        else if (!strncmp(cmd, "Climb", 5) || !strcmp(cmd, "Glide")) react = GAIT_LOOKUP;
         if (companion && (!strcmp(cmd,"UltraHandStart") || !strncmp(cmd,"OpenTreasureBox",15) ||
             !strncmp(cmd,"GetCooking",10) || (!strcmp(cmd,"Get") && (wl.get || wl.gap || cues.bits)))) continue;
         if (companion && (react==GAIT_LOOK || !strcmp(cmd,"Get")) && (!safe || wl.gap || cues.bits || wl.active)) continue;
         int jumping = lonk_emote_left && lonk_emote == GAIT_JUMP;
         if (react == GAIT_JUMP && (jumping || lonk_jump > 0)) react = -1;   /* one jump per jump of yours: the slots report it more than once */
-        if (lonk_sneak && (react != GAIT_JUMP || low_roof(a, 2.7f))) react = -1;
+        if (lonk_sneak && (passage || react != GAIT_JUMP || roof_footprint(a,2.7f))) react = -1;
+        if (!strcmp(cmd,"Jump") && (ascent.age || (slot && travel.jump))) continue;
         if (lonk_air) react = -1;   /* in the air he's busy */
         if (react >= 0 && near && (!lonk_emote_left || react == GAIT_SURPRISE)) {
             lonk_say("[survey] lonk: you %s\n", cmd);
@@ -1799,7 +2181,31 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             }
         }
     }
-    int available=safe && companion && (lonk_kind==LONK_BUDDY || lonk_kind==LONK_STALK) &&
+    if (ascent.age) {
+        int n=ascent.n;
+        float slope=bow_dy/lonk_dt;
+        if (slope>2 && slope<12 && n<24) {
+            ascent.y[n]=p[1];
+            ascent.t[n]=n ? ascent.t[n-1]+lonk_dt : 0;
+            ++ascent.n;
+        }
+        if ((n && ascent.n==n) || ascent.age>=.179999f ||
+            (ascent.n>=4 && ascent.t[ascent.n-1]>=.099999)) {
+            if (ordinary && !lonk_jump && slope>0 && lonk_emote_start(GAIT_JUMP)) {
+                lonk_jump=LONK_JUMP;
+                match_serial=emote_serial;
+                match_g=jump_fit(&ascent);
+                lonk_say("[survey] jump: samples=%d delay=%.3f gravity=%.2f\n",ascent.n,ascent.age,match_g ? match_g : LONK_GRAVITY);
+            }
+            ascent=(struct ascent){0};
+        } else ascent.age+=lonk_dt;
+    }
+    int material=travel.throwing==THROW_CHARGE || travel.throwing==THROW_RELEASE ?
+                 bb_bool(player,"IsThrowMaterial") : -1;
+    int watch_throw=throw_watch(&watching,travel.throwing,material,
+                    (travel.throwing || watching.left) && safe && companion && off<6 && !lonk_emote_left && !lonk_jump && lonk_pose<0 &&
+                    !discontinuity && lonk_v<.3f && !low_roof(a,1.85f),lonk_dt);
+    int available=!watch_throw && safe && companion && (lonk_kind==LONK_BUDDY || lonk_kind==LONK_STALK) &&
                   !rv.phase && !camera && !whistle_consumed && player_speed<.3f && lonk_speed<.2f &&
                   !strstr(all,"Swim") && moved_p<.1f && fabsf(bow_dy)<.1f && !lonk_jump && !lonk_you_moved;
     wl_tick(player,a,p,fx,fz,cues,edges,available,
@@ -2016,10 +2422,16 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     float before[2] = {a[0], a[2]}, speed_before = lonk_v;
     int wanted = 0;   /* he's trying to get somewhere this frame */
     /* following you, you're below: he steps off ledges (and falls) instead of stopping at them */
-    int follows = lonk_kind == LONK_STALK || lonk_kind == LONK_BUDDY || lonk_kind == LONK_BLOCK || lonk_kind == LONK_BEHIND || lonk_kind == LONK_GIFT;
+    int follows = !escort && !passage && (lonk_kind == LONK_STALK || lonk_kind == LONK_BUDDY || lonk_kind == LONK_BLOCK || lonk_kind == LONK_BEHIND || lonk_kind == LONK_GIFT);
     lonk_drop_ok = follows && isfinite(a[1]) && p[1] < a[1] - 1.5f && p[1] > a[1] - 25;   /* (12 m: you went 19 m down off a ledge, he paced up there 13 s till "lost") */
     /* you're swimming below him: water's a soft landing, he goes in after you from any height (on a lily pad, you 1.5 m
        below in the water, he ran round its edge and never came down: the user) */
+    if (lonk_you_glide && travel.sail && p[1]<=a[1]-25 && !lonk_air) {
+        float x=target[0]-a[0],z=target[2]-a[2],d=hypotf(x,z),floor;
+        if (d>.1f && !ray_blocked(a,x/d,z/d,1.3f) &&
+            sail_floor(a[0]+x/d*.8f,a[2]+z/d*.8f,a[1],&floor) &&
+            sail_floor(a[0]+x/d*1.4f,a[2]+z/d*1.4f,a[1],&floor)) lonk_drop_ok=1;
+    }
     if (!lonk_swim) swim_burst = 0;
     int you_swim = follows && lonk_kind == LONK_BUDDY ? you_swimming(p) : 0;
     /* you're in the water (swimming, or standing in it on a lily pad your weight sinks) and not above him: water's no
@@ -2074,6 +2486,26 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         lonk_say("[survey] lonk: dives with you at %.2f m/s\n", hypotf(lonk_air_vel[0], lonk_air_vel[1]));
     }
 #endif
+    float floor_y=0,flight_y=0;
+    int flying=0,touchdown=0;
+    static int deep_fall;
+    if (!lonk_air || lonk_dive || lonk_swim || lonk_climb || relocated) deep_fall=0;
+    if (!discontinuity && lonk_you_glide && !diving && !plunge_time && !relocated && isfinite(a[1]) &&
+        (sail.side || (vy<0 && (lonk_air || lonk_falling>12))) &&
+        sail_floor(a[0],a[2],a[1],&floor_y) && (sail.side || a[1]-floor_y>.6f)) {
+        if (!sail.side) {
+            sail=(struct flight){.fx=fx,.fz=fz,.vx=mv[0],.vz=mv[1]};
+            cap_speed(&sail.vx,&sail.vz,14);
+            fik_drop=fik_dy[0]=fik_dy[1]=0;
+        }
+        deep_fall=flying=lonk_air=1;
+        lonk_emote_left=lonk_jump=0;
+        arc.gravity=0;
+    } else sail=(struct flight){0};
+    if (escort || passage || flying) {
+        brake_set=detour_left=blocked_run=watch_wanted=stuck_seconds=busy_seconds=0;
+        face_player=buddy_face=0;
+    }
     if (plunge_time > 0) {
         /* Drag slows the entry. Keep the takeoff direction instead of steering
            back toward a player who hasn't hit the water yet. */
@@ -2085,6 +2517,25 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         }
         dx = lonk_air_vel[0]; dz = lonk_air_vel[1]; face_player = buddy_face = 0;
         lonk_v = v*drag; dist = 0;
+    } else if (flying) {
+        if (!lonk_fake_glide) sail_move(&sail,a[0]-p[0],a[2]-p[2],pvx,pvz,lonk_dt);
+        else sail.side=1;
+        float v=hypotf(sail.vx,sail.vz),x=a[0]+sail.vx*lonk_dt,z=a[2]+sail.vz*lonk_dt,h;
+        if (v>.01f && !ray_blocked(a,sail.vx/v,sail.vz/v,v*lonk_dt+.35f) &&
+            sail_floor(x,z,a[1],&h) && h<=a[1]+.05f) {
+            a[0]=x; a[2]=z; floor_y=h;
+        } else sail.vx=sail.vz=v=0;
+        dx=lonk_air_vel[0]=sail.vx; dz=lonk_air_vel[1]=sail.vz;
+        lonk_v=v;
+        vy=sail_sink(&sail,vy,player_climb,p[1]-a[1],lonk_fake_glide,lonk_dt);
+        if (vy>0 && roof_footprint(a,1.85f+vy*lonk_dt)) vy=0;
+        touchdown=sail_descent(&sail,a[1],floor_y,vy,lonk_dt,&flight_y);
+    } else if (escort && !lonk_air) {
+        lonk_v=ride_run && !lonk_swim && !lonk_climb && !lonk_falling ?
+               ride_move(&ride,a,player_speed,lonk_v,lonk_dt) : 0;
+        if (!lonk_v) face_player=1;
+    } else if (passage) {
+        lonk_v=passage_move(a,dx,dz,low_remaining,lonk_v,lonk_dt);
     } else if (lonk_air) {   /* on his take-off's way, unless that's into a wall (a wall only: the ledge check stopped him dead
                          mid-air over any drop, and he came straight down) */
 #if defined(TOTK_GAME_V143)
@@ -2178,7 +2629,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     static float closest;   /* not getting any closer (sliding along the ledge's foot counts as stuck too) */
     unsigned no_gain = lonk_no_gain;
     if (gap < closest - 0.3f || gap > closest + 3 || gap < stop + 0.5f) { closest = gap; no_gain = 0; } else no_gain += lonk_ticks;
-    lonk_no_gain = follows ? no_gain : 0;
+    lonk_no_gain = follows && !sail.side ? no_gain : 0;
     jump_rest = tick_down(jump_rest);
 #if defined(TOTK_GAME_V143)
     {   /* how far off the wall Link climbs (at his chest and knees, as his are measured), once a second: his to match */
@@ -2353,7 +2804,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     pushed_left = tick_down(pushed_left);
     /* beside you he keeps 1.4 m: running round you in circles he cut in to 1.1 and it looked too close (tested) */
     float keep = lonk_kind == LONK_BUDDY ? 1.4f : 1.1f;
-    if (od < keep && !lonk_jump_aimed && !lonk_air && !lonk_climb) {   /* (not while jumping up a ledge: it pushed him back off; not on a wall: off it) */
+    if (!passage && !escort && od < keep && !lonk_jump_aimed && !lonk_air && !lonk_climb) {   /* (not while jumping up a ledge: it pushed him back off; not on a wall: off it) */
         if (od < 0.01f) { ox = -fx; oz = -fz; od = 1; }
         int pushable = 1;
 #if defined(TOTK_GAME_V143)
@@ -2515,6 +2966,10 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             if (deep && wet) water_at = wh;
         }
     }
+    if (lonk_swim || lonk_dive || lonk_climb || plunge_time) {
+        flying=touchdown=0;
+        sail=(struct flight){0};
+    }
     int falls = lonk_falling > (lonk_air ? 0 : 12) || lonk_dive;   /* (his dive at once: it shows only in his fall) */
     if (lonk_kind != LONK_PHOTO) lonk_photo_there = 0;
     /* a pose is a look at the loop, 5 s: it used to stay on till "off", and he walked about in his climb (seen) */
@@ -2572,7 +3027,10 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         bow_legs = lonk_pose == GAIT_BOW_CARRY ? GAIT_IDLE : lonk_pose_left > 150 ? GAIT_ADVANCE : GAIT_LEFT;
     }
     if (wl.low && special<0 && !pushed_left && !lonk_emote_left && grounded_low && !lonk_sneak) move_gait=GAIT_LOW;
-    pouch_gait(special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? (lonk_you_glide ? GAIT_GLIDE : GAIT_FALL) : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
+    /* A selector change reaches the drawn feet two updates later. Lead only
+       the pose, leaving contact, velocity and IK on the actual crossing. */
+    int feet_ready=touchdown || (flying && vy<0 && flight_y-floor_y<=-2*vy*lonk_dt);
+    pouch_gait(flying ? (feet_ready ? move_gait : GAIT_GLIDE) : special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? GAIT_FALL : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
                lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_armed && lonk_v < 0.5f ? GAIT_SWING :
                move_gait,
                pushed_left ? fmaxf(lonk_v, lonk_speed) : lonk_v);   /* (his legs go at the speed he's at, getting up to it too) */
@@ -2593,6 +3051,18 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         hx = lens[0] - a[0]; hz = lens[1] - a[2];
     }
 #endif
+    if (watch_throw) {
+        hx=fx; hz=fz;
+        /* Turn toward the hand during material selection, then follow the release. */
+        if (travel.throwing==THROW_CHARGE && watching.material==1) { hx=p[0]-a[0]; hz=p[2]-a[2]; }
+    }
+    if (feet_ready) sail.bank=0;
+    if (flying && !feet_ready) {
+        float now=atan2f(face[1],face[0]);
+        float d=lonk_v<.5f ? 0 : remainderf(atan2f(hz,hx)-now,6.2831853f);
+        float angle=now+sail_turn(&sail,d,a[1]-floor_y,lonk_dt);
+        face[0]=hx=cosf(angle); face[1]=hz=sinf(angle);
+    }
     float hl = hypotf(hx, hz);
     if (hl < 0.01f) { hx = face[0]; hz = face[1]; hl = 1; }   /* nowhere to look: on as he was (it was "your way back", a spin) */
     hx /= hl; hz /= hl;
@@ -2900,6 +3370,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         float feet = snap ? p[1] : a[1], h, up = 0;
         feet_mode = 1;
         float incoming = vy;
+        if (snap || !lonk_air || bow_time || lift_cut || lonk_dive || lonk_swim || lonk_climb || dodge || cut || escort)
+            arc.gravity=0;
         if (snap) vy = 0;
         else if (lift_cut) {
             float start[3] = {a[0], feet + 1.4f, a[2]}, end[3] = {a[0], feet + 2.75f, a[2]}, hit[3];
@@ -2926,6 +3398,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                 float gv = hypotf(lonk_air_vel[0], lonk_air_vel[1]);
                 vy = gv < 5.6f ? LONK_JUMP + (8.16f - LONK_JUMP) * gv / 5.6f : fminf(8.16f + (8.8f - 8.16f) * (gv - 5.6f) / 2.4f, 8.8f);
             }
+            if (match_g && match_serial==emote_serial && !lift_cut && !bow_time && !dodge && !lonk_jump_aimed &&
+                !roof_footprint(a,2.06f+vy*vy/(2*match_g))) {
+                arc=(struct jump_arc){.y=feet,.gravity=match_g};
+                unsigned ticks=(unsigned)ceilf(60*(2*vy/match_g+.4f));
+                if (ticks>lonk_emote_left) lonk_emote_left=ticks>240 ? 240 : ticks;
+            }
+            match_g=0;
             if (lonk_jump_aimed) {   /* up a ledge: straight over it, at a run */
                 float jx = lonk_jump_to[0] - a[0], jz = lonk_jump_to[1] - a[2], jl = fmaxf(hypotf(jx, jz), 0.01f);
                 lonk_air_vel[0] = jx / jl * LONK_RUN; lonk_air_vel[1] = jz / jl * LONK_RUN;
@@ -2962,11 +3441,21 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             if (sink != was_sink && fabsf(feet - (water_at - 1.4f - was_sink)) < 0.3f) feet -= sink - was_sink;
             was_sink = sink; lonk_swim_sink = sink;
             feet += (water_at - 1.4f - sink - feet) * ease(0.1f); vy = 0; lonk_air = 0; ground_src = "water"; h = feet; up = 1;
+        } else if (flying) {
+            h=floor_y; up=1;
+            feet=touchdown ? h : flight_y;
+            ground_src=touchdown ? "ray" : "falling";
+            if (touchdown) {
+                vy=0;
+                lonk_say("[survey] glide: touchdown %.2f m/s\n",-incoming);
+            }
         } else if (lonk_dive && vy > -55 && !ray_floor(a[0], a[2], feet + 0.7f, feet - 60, &h, &up)) {
             /* A deep lake may have no bottom in range. */
             vy -= LONK_GRAVITY * lonk_dt; feet += vy * lonk_dt;
             ground_src = "falling"; h = feet; up = 0;
-        } else if (ray_floor(a[0], a[2], feet + 0.7f, feet - 60, &h, &up)) {
+        } else if (((deep_fall || lonk_you_glide) && sail_floor(a[0],a[2],feet,&h) && (up=1)) ||
+                   ray_floor(a[0], a[2], feet + 0.7f, feet - 60, &h, &up)) {
+            if (up<=.6f) arc.gravity=0;
             ground_src = "ray";
             /* walking, he follows the floor's average over 80 cm along his way: up stairs, easing onto each step on its
                own, he went up in jerks (10 cm, then almost nothing, 7 times a second) and looked like he ran at a low
@@ -2991,7 +3480,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                 glide = ok && (rises || falls) && fabsf(hs - feet) < 0.5f && fabsf(h - feet) < 0.5f;
             }
             if (glide) { feet += (hs - feet) * ease(0.3f); vy = 0; ground_src = "stairs"; }
-            else if (h < feet - 0.05f || (lonk_air && vy > 0)) {   /* (going up, uphill, his feet are near the ground but he's flying) */
+            else if (arc.gravity || h < feet - 0.05f || (lonk_air && vy > 0)) {   /* (going up, uphill, his feet are near the ground but he's flying) */
                 /* is there a floor at his feet that the ray (from 0.7 m up) missed because it began inside the ground (he'd
                    walked into a steep face)? Then he doesn't fall through it: back to the last place he stood (he fell 6 m
                    into a hill that way, seen) */
@@ -3004,15 +3493,23 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                     lonk_reset_motion();
                     ground_src = "back out";
                 } else {
-                vy -= LONK_GRAVITY * lonk_dt;
-                if (bow_time && isfinite(bow_dy)) vy = fmaxf(-20.f, fminf(8.f, bow_dy / lonk_dt));
-                /* you're gliding: so is he (no paraglider of his own, his arms up anyway), sinking as fast as you do */
-                if (lonk_you_glide && vy < 0) vy = fmaxf(vy, fminf(fmaxf(player_climb, -6.0f), -1.5f));
-                feet = fmaxf(feet + vy * lonk_dt, h); ground_src = "falling"; if (feet == h) { vy = 0; ground_src = "ray"; } } }
+                    float next=jump_height(&arc,feet,&vy,lonk_dt);
+                    if (arc.gravity && next>feet && roof_footprint(a,1.85f+next-feet)) {
+                        next=feet; arc.y=feet; vy=0;
+                    }
+                    if (bow_time && isfinite(bow_dy)) {
+                        vy=fmaxf(-20.f,fminf(8.f,bow_dy/lonk_dt));
+                        next=feet+vy*lonk_dt;
+                    }
+                    feet=fmaxf(next,h); ground_src="falling";
+                    if (feet==h && (!arc.gravity || vy<=0)) { vy=0; ground_src="ray"; }
+                }
+            }
             else if (up < 0.6f) { ground_src = "steep"; vy = 0; }   /* a wall's face isn't a step: he doesn't climb it */
             else { feet += (h - feet) * ease(0.3f); vy = 0; }
         } else if (ray_floor(a[0], a[2], feet + 3, feet - 0.5f, &h, &up) && up > 0.6f) { feet = h; vy = 0; ground_src = "step up"; }   /* feet just under a mound */
         else { ground_src = "none"; vy = 0; }
+        if (strcmp(ground_src,"falling")) arc.gravity=0;
         shore_support(lonk_swim || shore_samples || out_wait || plunge_time > 0,
                       !lonk_air && !lonk_climb && !vy && up > .6f);
         if (!lonk_air && vy == 0 && up > 0.6f && (!strcmp(ground_src, "ray") || !strcmp(ground_src, "stairs") || !strcmp(ground_src, "step up"))) {
@@ -3020,7 +3517,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         }
         snprintf(lonk_src_now, sizeof lonk_src_now, "%s", ground_src);
         lonk_falling = !strcmp(ground_src, "falling") && vy < 0 ? lonk_falling + (lonk_ticks ? lonk_ticks : 1) : 0;   /* (counts at least 1: in the air, > 0 means past the top) */
-        if (plunge_time <= 0 && (lonk_climb || lonk_swim || lonk_you_glide || (vy == 0 && strcmp(ground_src, "falling")))) lonk_dive = 0;
+        if (plunge_time <= 0 && (lonk_climb || lonk_swim || (vy == 0 && strcmp(ground_src, "falling")))) lonk_dive = 0;
         /* landed: the jump's over, back to you. On the frame his feet touch (that frame used to count as still falling, so
            the next one went back to his take-off clip for a frame: "fall, jump, run" in the log after every jump) */
         if (lonk_air && plunge_time <= 0 && vy == 0 && strcmp(ground_src, "falling")) {
@@ -3076,6 +3573,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (inside_ticks > 30) { lost = 999; why = "inside something"; inside_ticks = 0; }
         if (lonk_you_moved && far > 10) { lost = 999; why = "you teleported"; }
         if (lonk_you_moved) lonk_you_moved--;
+        if (escort) lost=inside_ticks=0;
         if (lost > 180) {
             rival_end();
             lonk_say("[survey] lonk: lost (%s), back behind you\n", why);
@@ -3267,6 +3765,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         matrix[7] += rise;
         matrix[3] += hz*sway;
         matrix[11] -= hx*sway;
+        if (sail.bank && lonk_air) sail_roll(matrix,sail.bank);
         for (int r = 0; r < 3; r++) lonk_pop[r] *= 1 - ease(0.2f);
         /* forceSetMatrix's flags: with 0 the game takes every frame as a teleport and resets his cloth, so his ponytail hung
            still (tested: "mine bounces"); with 1 it moves with him. A real jump (over a metre in a frame: popping back

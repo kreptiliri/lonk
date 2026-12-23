@@ -144,6 +144,8 @@ static int arrow_ready(uintptr_t shooter, uintptr_t pool, unsigned count, const 
     return (unsigned)index < count ? index : -1;
 }
 
+static bool mirror_armed;
+
 /* The bow's material normally goes through inventory selection. Create
    a separate attachment with a private watcher instead. */
 static struct {
@@ -351,9 +353,14 @@ static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
 
     /* Snapshot on draw. Consume each change even if the shot is blocked,
        so a later frame, menu exit or warp can't replay it. */
-    bool fresh = last_owner == him && last_shooter == source && frame == last_frame + 1 &&
-                 seq && seq != last_seq && arrow_distance(pos, last_pos) < 2 &&
-                 arrow_distance(you, last_player) < 2;
+    static bool was_drawing;
+    bool continuous=last_owner==him && last_shooter==source && frame==last_frame+1 &&
+                    arrow_distance(pos,last_pos)<2 && arrow_distance(you,last_player)<2;
+    if (!continuous) mirror_armed=was_drawing=false;
+    if (drawing && !was_drawing) mirror_armed=true;
+    was_drawing=drawing;
+    bool fresh=mirror_armed && continuous && seq && seq!=last_seq;
+    if (fresh) mirror_armed=false;
     last_frame = frame;
     last_owner = him;
     last_shooter = source;
@@ -523,7 +530,10 @@ static void arrow_update(uintptr_t player, uint64_t frame) {
     if (release) lonk_say("[survey] %s: release frame=%llu\n",duel == 2 ? "coop" : "duel",(unsigned long long)frame);
     rival_arrow(player,frame,release);
     aimed = drawing && duel_bow == GAIT_BOW_AIM && (duel == 2 || melee_friendly()) ? duel : 0;
-    if (!duel) arrow_step(player, frame, drawing);
+    if (!duel) {
+        arrow_step(player,frame,drawing);
+        drawing=drawing && mirror_armed;
+    }
     else drawing = aimed != 0;
     arrow_nock(player, frame, lonk_twin && drawing);
 }
@@ -1472,41 +1482,69 @@ static int low_roof(const float at[3], float height) {
     float lo[3] = {at[0], at[1]+0.45f, at[2]}, hi[3] = {at[0], at[1]+height, at[2]}, hit[3], n[3];
     return ray_cast(lo, hi, hit, n) && n[1] < -0.25f;
 }
+static float low_remaining;
+static int roof_footprint(const float a[3],float height) {
+    for (int i=0;i<5;i++) {
+        float q[]={a[0]+(i==1 ? .25f : i==2 ? -.25f : 0),a[1],
+                   a[2]+(i==3 ? .25f : i==4 ? -.25f : 0)};
+        if (low_roof(q,height)) return 1;
+    }
+    return 0;
+}
 static int sneak_path(const float p[3], const float a[3], int crouch, float target[3]) {
-    static unsigned next, left, check, clear, recent;
+    static unsigned next, left, check, clear, recent, head, pending;
+    low_remaining=0;
     static int tunnel;
-    if (lonk_you_moved || !trail_count || !isfinite(a[1])) {
-        tunnel = left = check = clear = recent = 0;
+    if (crouch<0 || lonk_you_moved || !trail_count || !isfinite(a[1])) {
+        tunnel = left = check = clear = recent = pending = 0;
+        head=trail_head;
         return 0;
     }
+    if (tunnel) {
+        pending+=(trail_head+TRAIL_MAX-head)%TRAIL_MAX;
+        if (pending>trail_count) tunnel=0;
+    }
+    head=trail_head;
     recent = crouch ? 30 : tick_down(recent);
     check = tick_down(check);
     if (!check && (recent || tunnel || left)) {
         check = 4;
-        int under = recent && low_roof(p, 1.85f);
-        if (under && !tunnel) {
+        int under = (recent && roof_footprint(p,1.85f)) || roof_footprint(a,1.85f);
+        if ((under || left) && !tunnel) {
             /* Start just outside the entrance, at the closest recent footstep. */
             float best = 36;
             for (unsigned k = 0; k < trail_count && k < 24; k++) {
                 unsigned i = (trail_head + TRAIL_MAX - 1 - k) % TRAIL_MAX;
                 float d = hypotf(trail[i][0]-a[0], trail[i][2]-a[2]);
-                if (fabsf(trail[i][1]-a[1]) < 1.5f && d < best) { best = d; next = i; tunnel = 1; }
+                if (fabsf(trail[i][1]-a[1]) < 1.5f && d < best) { best = d; next = i; pending=k+1; tunnel = 1; }
             }
         }
-        if (under || low_roof(a, 1.85f)) { left = 300; clear = 0; }
-        else if (++clear >= 4 && (!tunnel || hypotf(a[0]-p[0], a[2]-p[2]) < 2.2f)) left = 0;
+        if (under) { left=1; clear=15; }
     }
-    left = tick_down(left);
-    if (!left) tunnel = 0;
-    if (!tunnel) return left != 0;
-    for (unsigned k = 0; k < trail_count && next != trail_head; k++) {
-        float *q = trail[next];
-        float d = hypotf(q[0]-a[0], q[2]-a[2]);
-        if (d > 6 || fabsf(q[1]-a[1]) > 2) { tunnel = 0; return 0; }
-        if (d > 0.45f) { target[0] = q[0]; target[2] = q[2]; return 1; }
-        next = (next+1) % TRAIL_MAX;
+    if (!left) return 0;
+    if (!tunnel) { target[0]=a[0]; target[2]=a[2]; return 1; }
+    while (pending) {
+        float *q=trail[next];
+        float d=hypotf(q[0]-a[0],q[2]-a[2]);
+        if (d>6 || fabsf(q[1]-a[1])>2) {
+            tunnel=check=clear=0;
+            target[0]=a[0]; target[2]=a[2];
+            return 1;
+        }
+        if (d>.012f) break;
+        next=(next+1)%TRAIL_MAX;
+        --pending;
     }
-    target[0] = p[0]; target[2] = p[2];
+    const float *goal=pending ? trail[next] : p;
+    target[0]=goal[0]; target[2]=goal[2];
+    const float *prev=a;
+    for (unsigned k=0;k<=pending;k++) {
+        const float *q=k==pending ? p : trail[(next+k)%TRAIL_MAX];
+        low_remaining+=hypotf(q[0]-prev[0],q[2]-prev[2]);
+        prev=q;
+    }
+    if (crouch || low_remaining>2.2f || roof_footprint(a,1.85f) || roof_footprint(goal,1.85f)) clear=15;
+    else if (!(clear=tick_down(clear))) { left=tunnel=0; return 0; }
     return 1;
 }
 #endif

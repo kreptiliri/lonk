@@ -774,13 +774,13 @@ static void pouch_gait(int gait, float speed) {
     }
     /* The running bow layer moves his root even if the legs are idle. */
     if (gait == GAIT_BOW_CARRY && bow_legs == GAIT_IDLE) hold[gait] = 33;
+    hold[GAIT_EQUIP] = lonk_equip_clip;   /* drawing or putting away: which clip (the mod's selector under UseItem, 21 to 25) */
     /* The arm draw is a one-shot. Keep its progress through landing,
        then change just the arm layer before the 24-frame clip wraps. */
-    static float draw_age;
+    static double draw_age;
     int aiming = gait == GAIT_BOW_AIM || gait == GAIT_BOW_AIR_AIM;
-    draw_age = aiming ? draw_age + lonk_dt : 0;
+    draw_age = aiming ? draw_age + fminf(lonk_dt_wall,1.f/15) : 0;
     if (draw_age >= .55f) hold[gait] = 32;
-    hold[GAIT_EQUIP] = lonk_equip_clip;   /* drawing or putting away: which clip (the mod's selector under UseItem, 21 to 25) */
     /* The emotes and his take-off are the UseItem command, played in his body slot, its string picking the clip (the mod
        renamed some: look around, the take-off, a startle, a sulk, look up). They used to go through PauseMenuWait's case
        1, where the root's sync (which makes run and sprint flow into each other) started them wherever his loop was: an

@@ -769,6 +769,12 @@ static KEEP float lonk_draw_at = 0.12f, lonk_put_at = 0.15f;   /* how far into t
 static int duel_bow, coop_active;
 static int rival_quiet(void);
 static int melee_friendly(void);
+static int player_bow_out(uintptr_t player) {
+    static const uint32_t words[]={0xd101c3ff, 0xa9017bfd, 0xf90013fb, 0xa90367fa, 0xa9045ff8, 0xa90557f6};
+    bool (*drawn)(uintptr_t,uint32_t)=game_fn(0x3e322c,words,6);
+    uintptr_t pe=pouch_eu(player);
+    return drawn && pe && drawn(pe,3) && !drawn(pe,0) && !drawn(pe,4);
+}
 static int draw_was, draw_reaching, draw_fresh;
 static unsigned draw_settle;
 static void twin_reset(void) {
@@ -778,7 +784,7 @@ static void twin_reset(void) {
     lonk_winding = 0;
     if (lonk_emote == GAIT_EQUIP) lonk_emote_left = 0;
 }
-static int player_drawn;
+static int player_drawn, ride_stowed;
 static void twin_draw(uintptr_t player) {
     player_drawn=0;
     static const uint32_t w_draw[] = {0xd102c3ff, 0xa9067bfd, 0xa90767fa, 0xa9085ff8, 0xa90957f6, 0xa90a4ff4};
@@ -814,7 +820,7 @@ static void twin_draw(uintptr_t player) {
         }
         if (!available) yours = 0;
     }
-    if (rival_quiet()) yours = shield = lonk_bow = 0;
+    if (ride_stowed || rival_quiet()) yours = shield = lonk_bow = 0;
     lonk_armed = yours;
     lonk_arm_blunt = yours && ((test_combo && test_blunt) || bb_bool(player, "WeaponBlunt") == 1);
     if (yours) { int v = bb_bool(player, "IsAttachedWeapon"); if (v == 0 || v == 1) lonk_arm_fused = v == 1; }

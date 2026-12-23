@@ -820,6 +820,23 @@ void runtime_survey_tick(uint64_t frame) {
     if (lonk_respawn_left && actor && !spawn_left && !request.kind) {
         float pp[3];
         int real = read_mem(actor + ACTOR_POS, pp, sizeof pp) && valid_xyz(pp) && (fabsf(pp[0]) > 1 || fabsf(pp[2]) > 1);
+#if defined(TOTK_GAME_V143)
+        /* Body loss cannot turn a parked trip into a spawn over a void. */
+        if (real) {
+            char commands[400];
+            anim_cmds(actor,commands,sizeof commands);
+            struct travel_input t=travel_read(commands);
+            if (t.ride) {
+                trip_v1.kind=t.ride;
+                read_mem(actor+0x10,&trip_v1.owner,sizeof trip_v1.owner);
+            }
+            if (trip_v1.kind) {
+                float h;
+                real=t.foot && !t.ride && ride_ground(pp,0,1,.35f,&h);
+                if (real && lonk_respawn_left==1) { trip_v1.kind=0; ride=(struct ride_state){0}; }
+            }
+        }
+#endif
         if (!real) lonk_respawn_left = 120;
         else if (!--lonk_respawn_left) {
             float off[3] = {4, 0, 0};
