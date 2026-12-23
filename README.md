@@ -1,70 +1,73 @@
 # Lonk
 
-A second Link for *Tears of the Kingdom*. He follows you around, fights monsters beside you, rides
-pillion behind your saddle, surfs slopes, brings you a cooked meal when you're hurt, and turns into
-a full rival if you swing at him twice.
+**Hyrule's a little less lonely when there are two of you.**
 
-[Trying it](#trying-it) takes an Apple silicon Mac, a source build of [MacNativeGames](https://github.com/ly05010419/MacNativeGames),
-your own dump of 1.4.3 and a copy of your profile. Single player. The [floating HUD](#floating-hud) is optional.
+Lonk is an AI second Link for *Tears of the Kingdom*. He sprints, climbs, swims, and shield-surfs
+beside you, hops onto the back of your horse, fights packs with swords, spears, and bows, drops you
+a hot seared steak when you're down to your last hearts, photobombs your selfies — and if you swing
+at him twice, puts on the Yiga set and hunts you down.
 
-## What he does
+> Single-player companion & rival mod built for Apple silicon Macs on top of [MacNativeGames](https://github.com/ly05010419/MacNativeGames) (you supply your own 1.4.3 dump). Jump to [Trying it](#trying-it) or read [how he works](docs/how-it-works.md).
 
-- **His own body & gear.** Cloned from the inventory Link (`zzLonkActor`), leaving stock `PouchPlayer`
-  untouched so `+` equip previews still work. Mirrors your armor, dyes, weapons, bows, shields and
-  physical fuses, or wears any independent armor set while still copying your weapons.
-- **Traversal & riding.** Runs, sprints, climbs walls, swims, glides in formation, crouches through
-  low passages, matches sky low-gravity jumps, and [shield surfs](docs/how-it-works.md#shield-surfing)
-  downhill with air-roll entries and carving. On horseback he hops right behind your saddle
-  (`survey lonk pillion off` returns to trailing on foot); on Zonai builds he follows on dry ground.
-- **Co-op PvE & Spears.** Fights with 1H swords, 2H heavy weapons, spears (`lonkmod63`) and an
-  independent 6-arrow pool. Reads real enemy swings and arrows to block, dodge, parry (with a pitched
-  1.36× shield chime) and guard-break. Plays off you: peels rushers while you aim a bow, flanks bosses
-  opposite your ZL lock, clears space during 2H spins and holds clear of thrown Bomb Flowers.
-- **Gourmet Medic.** Drop to four hearts or less and he breaks off to deliver one of eight roasted
-  meals on flat, dry ground — saving the best feasts for under a heart and a half.
-- **Duels, Nemesis & Soul.** Hold ZL in a duel to lock on, block and parry (both Links can take
-  lethal damage on Auto; use `survey lonk ff off` for practice). Swing at him twice in 4 s to trigger
-  **Nemesis**; whistle to call truce. Outside combat he whistles back, blocks friendly pokes, chills
-  by campfires, celebrates final blows and photobombs selfies.
-- **Native VFX & audio.** Weapon slash trails, charged spin arcs, slam sparks, opt-in dragon elemental
-  effects, and game-supplied voice, combat, surf and shield cues via `SLink2`.
+## What he actually does
 
-With **Brain** on he picks moods on his own — sticking close on the move and goofing off at rest.
+- **Your twin — without breaking your `+` menu.** Cloned into his own actor (`zzLonkActor`) so the
+  inventory Link stays stock. Mirrors your armor, dyes, weapons, bows, shields, and physical fuses —
+  or wears any of 24 outfits of his own while still matching your gear.
+- **Goes everywhere you go.** Runs, sprints, climbs cliffs, swims, glides in formation, ducks through
+  low passages, matches sky low-gravity jumps, and [shield-surfs](docs/how-it-works.md#shield-surfing)
+  downhill with mid-air flip entries. Hop on a horse and he climbs right behind your saddle
+  (`survey lonk pillion off` sends him back on foot).
+- **Fights like he means it.** Wields 1H swords, 2H heavy weapons, spears (`lonkmod63`), and an
+  independent 6-arrow pool with weapon trails, sparks, and `SLink2` audio (including a pitched 1.36×
+  parry chime). Reads real enemy swings and arrows to block, dodge, parry, and guard-break.
+- **Plays *off* you in co-op.** Draw your bow and he peels rushers off you; ZL-lock a boss and he
+  flanks behind it; charge a 2H spin or throw a Bomb Flower and he gives you room while covering with
+  arrows.
+- **Battlefield Medic.** Drop to four hearts or less and he breaks off combat to bring you one of
+  eight roasted meals on flat, dry ground — saving the best feasts for emergencies.
+- **Rivalries, duels & personality.** Hold ZL in a duel to lock on, block, and parry (lethal on
+  Auto; use `survey lonk ff off` to spar). Provoke him twice in 4 s for **Nemesis**, or whistle to
+  call truce. Outside combat he whistles back, blocks friendly pokes with an unimpressed stare,
+  chills by campfires, celebrates final blows, and cycles three poses for your camera.
+
+Turn **Brain** on and he improvises — sticking with you on the road and messing around when you stop.
 
 | Mood | What he does |
 |---|---|
-| `buddy` | stays beside you, fights nearby enemies (18 m scan / 24 m leash) and rejoins after |
+| `buddy` | sticks beside you, fights nearby monsters (18 m scan / 24 m leash), rejoins after |
 | `fight` | hunts monsters farther afield (32 m scan / 54 m leash) and keeps looking after kills |
 | `stay` | holds position and watches you |
-| `stalk` / `behind` / `block` | follows closely, sneaks behind your back, or cuts ahead to block your path |
+| `stalk` / `behind` / `block` | follows closely, sneaks behind your back, or cuts ahead to block you |
 | `gift` / `wander` / `hide` / `race` | brings weather gifts, explores & snacks, plays hide-and-seek, or races 44 m |
-| `photo` / `party` / `mad` / `flee` | poses in camera shots (3 poses), celebrates, pranks, or bolts |
-| `spar` / `duel` / `nemesis` | joins your current fight, 1v1s you (whistle to end), or stalks and hunts you |
+| `photo` / `party` / `mad` / `flee` | poses for selfies (3 poses), celebrates, pranks you, or bolts |
+| `spar` / `duel` / `nemesis` | joins your fight, 1v1s you (whistle to end), or stalks and hunts you |
 
-Whistle once to call him (or end Duel/Nemesis); whistle twice within 5 s to make him stay. He also
-reacts to Ultrahand, Recall, Ascend, chests, cooking, scope, weather, campfires and big drops.
+Whistle once to call him (or end a duel/hunt); whistle twice within 5 s to make him stay. He also
+reacts to Ultrahand, Recall, Ascend, chests, cooking, scope, weather, campfires, and big drops.
 
-## Where he's going
+## Coming next
 
-Next up: a visible paraglider canopy of his own and a deck perch on larger Zonai builds.
+A visible paraglider canopy of his own and a deck perch on larger Zonai builds.
 
 ## What's in this repo
 
-Runtime sources, an integration patch and tools — you supply your own dump and keys.
+Runtime C sources, the integration patch, mod builder, and tools — zero game assets included.
 
 - [src/](src/): the C runtime ([Runtime layout](#runtime-layout)).
 - `patches/lonk.patch` & `patches/BASE_COMMIT`: ordered includes in `world_survey.c` and v1.4.3 addresses in `game_version.h`.
 - `apply.sh`: applies the patch and installs `src/` into `games/totk/runtime/lonk/`.
 - [mod/make_mod.py](mod/make_mod.py): builds the [8-file RomFS overlay](docs/how-it-works.md#picking-a-body) (`zzLonkActor`, 433-node ASB with spears & horse pillion, ELink2/SLink2 cues, and RESTBL headroom).
-- [tools/play.sh](tools/play.sh) & [tools/preflight.sh](tools/preflight.sh): one-command profile-safe launcher and release checker.
+- [tools/play.sh](tools/play.sh) & [tools/preflight.sh](tools/preflight.sh): one-command profile-safe launcher and release gate.
 - `tools/plugin.sh` & [tools/lonk_panel.swift](tools/lonk_panel.swift): hot-reload `.dylib` builder and floating macOS HUD.
 - `tools/observatory/`: zero-dependency Python 3 session readers (`lens.py`).
-- [docs/how-it-works.md](docs/how-it-works.md): engineering notes, addresses and measurements.
+- [docs/how-it-works.md](docs/how-it-works.md): engineering notes, addresses, and measurements.
 
 ## Trying it
 
-Always run on a **copy of your whole profile** kept outside the original (quit the game before
-copying). Start in the Lonk checkout and use the same Terminal tab with absolute paths.
+You'll need an **Apple silicon Mac**, a source build of [MacNativeGames](https://github.com/ly05010419/MacNativeGames),
+your own **1.4.3 dump**, and a **copy of your whole save profile** kept outside the original (quit
+the game before copying). Start in the Lonk checkout and use one Terminal tab with absolute paths.
 
 ### 1. Build once
 
@@ -179,7 +182,7 @@ Armor sets: `hylian`, `wild`, `zora`, `desert`, `snowquill`, `flamebreaker`, `st
 `frostbite`, `mystic`, `zonaite`, `awakening`, `depths`, `yiga`.
 
 Session recordings (`lonk_session_<time>.obs`, off by default) capture both Links' 127 bones, gear,
-inputs, nearby actors and ground scans. Keep them private; inspect them with [lens.py](tools/observatory/lens.py)
+inputs, nearby actors, and ground scans. Keep them private; inspect them with [lens.py](tools/observatory/lens.py)
 (`odd`, `find in rock`, `compare feet`).
 
 ### Hot reload & preflight
@@ -202,7 +205,7 @@ Swift panel, reverse glue patch, and strict plugin build):
 
 - **Flurry Rush** doesn't trigger on Lonk's attacks (duels use missed-swing counter openings instead).
 - **Weapons:** draws/sheathes animate standing still (instant while moving); 2H weapons rest one-handed.
-- **Navigation:** thin fences, tight trees and sharp shrine corners can still snag him; powered shield
+- **Navigation:** thin fences, tight trees, and sharp shrine corners can still snag him; powered shield
   fuses fall back to bare shields for safety.
 
 ## Runtime layout
@@ -213,15 +216,15 @@ incremental app builds so Make picks up module edits.
 
 | Module | What to look for |
 | --- | --- |
-| [state.c](src/state.c) | Shared state, `KEEP_REG`, initialization, spawning and trails |
-| [physics.c](src/physics.c) | Engine calls, raycasts and actor queries |
-| [body.c](src/body.c) | Bones, foot IK, saddle math, pose diagnostics and input probes |
-| [animation.c](src/animation.c) | Dive paths, inspection commands, animation slots and moods |
-| [gear.c](src/gear.c) | Placement, dressing, weapon links and draw state |
-| [combat.c](src/combat.c) | Arrows, enemy tracking, PvE defense, co-op choreography, melee, VFX and SFX |
-| [step.c](src/step.c) | Phased per-frame loop, reactions, fighting, pillion riding and traversal |
-| [recorder.c](src/recorder.c) | Frame/sim capture, marks and alarms |
-| [survey.c](src/survey.c) | Commands, pause checks, duel camera, tick dispatch and rwlock plugin reload |
+| [state.c](src/state.c) | Shared state, `KEEP_REG`, initialization, spawning, and trails |
+| [physics.c](src/physics.c) | Engine calls, raycasts, and actor queries |
+| [body.c](src/body.c) | Bones, foot IK, saddle math, pose diagnostics, and input probes |
+| [animation.c](src/animation.c) | Dive paths, inspection commands, animation slots, and moods |
+| [gear.c](src/gear.c) | Placement, dressing, weapon links, and draw state |
+| [combat.c](src/combat.c) | Arrows, enemy tracking, PvE defense, co-op choreography, melee, VFX, and SFX |
+| [step.c](src/step.c) | Phased per-frame loop, reactions, fighting, pillion riding, and traversal |
+| [recorder.c](src/recorder.c) | Frame/sim capture, marks, and alarms |
+| [survey.c](src/survey.c) | Commands, pause checks, duel camera, tick dispatch, and rwlock plugin reload |
 
 Re-running `./apply.sh /path/to/MacNativeGames` accepts identical sources. For development with
 sibling checkouts, symlink `games/totk/runtime/lonk` to `../../../../lonk/src` and publish edits
