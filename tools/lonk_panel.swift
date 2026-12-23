@@ -4,7 +4,7 @@
 // the keyboard from it: release the mouse from the game's camera first (the ` key), then click.
 //
 // Build: swiftc -O tools/lonk_panel.swift -o lonk_panel
-// Run:   ./lonk_panel <commands file> [log file]   (log default: ~/Library/Logs/MacNativeGames/totk.log)
+// Run:   ./lonk_panel <commands file> [log file]   (log default: TOTK_LOG_FILE or ~/Library/Logs/MacNativeGames/totk.log)
 //        or with TOTK_INPUT_FILE set, just ./lonk_panel
 import AppKit
 import Carbon
@@ -15,11 +15,12 @@ if inputPath.isEmpty {
     FileHandle.standardError.write("usage: lonk_panel <commands file> [log file]\n".data(using: .utf8)!)
     exit(2)
 }
-let logPath = args.count > 2 ? args[2] : NSString(string: "~/Library/Logs/MacNativeGames/totk.log").expandingTildeInPath
+let logPath = args.count > 2 ? args[2] : ProcessInfo.processInfo.environment["TOTK_LOG_FILE"] ??
+    NSString(string: "~/Library/Logs/MacNativeGames/totk.log").expandingTildeInPath
 
 let mint = NSColor(srgbRed: 0.48, green: 0.94, blue: 0.78, alpha: 1)
 let duration = "216000000"
-let moods = ["stalk", "block", "behind", "wander", "gift", "hide", "race", "fight", "flee", "party"]
+let moods = ["stalk", "block", "behind", "wander", "gift", "hide", "race", "spar", "fight", "flee", "party"]
 let emotes = ["look", "lookup", "eat", "meal", "yuck", "jump", "sulk", "surprise"]
 let poses = ["swim", "fastswim", "tread", "climb", "cling", "glide", "swing", "off"]
 let outfits = ["hylian", "wild", "zora", "desert", "snowquill", "flamebreaker", "stealth", "climbing",
@@ -27,7 +28,19 @@ let outfits = ["hylian", "wild", "zora", "desert", "snowquill", "flamebreaker", 
                "charged", "frostbite", "mystic", "zonaite", "awakening", "depths", "yiga"]
 
 final class HUD: NSPanel {
-    override var canBecomeKey: Bool { false }
+    var keyboardMode = false
+    var shortcut: ((UInt16) -> Bool)?
+    override var canBecomeKey: Bool { keyboardMode }
+    override func resignKey() {
+        super.resignKey()
+        keyboardMode = false
+    }
+    override func sendEvent(_ event: NSEvent) {
+        if isKeyWindow, event.type == .keyDown,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           shortcut?(event.keyCode) == true { return }
+        super.sendEvent(event)
+    }
     override var canBecomeMain: Bool { false }
 }
 
@@ -61,6 +74,14 @@ final class Panel: NSObject, NSApplicationDelegate {
     var more = false
     var mood = ""
     var fire = ""
+    var sound = ""
+    var nemesis = false
+    var freshness = "Offline"
+    var logID: UInt64?
+    let dot = NSTextField(labelWithString: "●")
+    let badge = NSTextField(labelWithString: "")
+    let settings = NSTextField(labelWithString: "")
+    weak var expand: Pill?
     var choices: [String: Pill] = [:]
     let status = NSTextField(labelWithString: "Release the camera with ` to click")
     var logOffset: UInt64 = 0
@@ -101,9 +122,24 @@ final class Panel: NSObject, NSApplicationDelegate {
         panel.appearance = NSAppearance(named: .darkAqua)
         layoutHUD()
         panel.orderFrontRegardless()
-        let attributes = try? FileManager.default.attributesOfItem(atPath: logPath)
-        logOffset = attributes?[.size] as? UInt64 ?? 0
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.readLog() }
+        panel.shortcut = { [weak self] key in
+            guard let self else { return false }
+            switch Int(key) {
+            case kVK_Escape: self.collapse()
+            case kVK_ANSI_S: self.more.toggle(); self.layoutHUD()
+            default: return false
+            }
+            return true
+        }
+        readLog()
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.readLog() }
+        timer.tolerance = 0.25
+    }
+
+    func collapse() {
+        if panel.isKeyWindow { panel.resignKey() }
+        compact = true
+        layoutHUD()
     }
 
     @objc func clicked(_ sender: Pill) { sender.performClickAction?() }
@@ -156,19 +192,38 @@ final class Panel: NSObject, NSApplicationDelegate {
             }
         }
 
-        label("◆  LONK", 14, 11, header: true)
+        dot.frame = NSMakeRect(12, 12, 16, 17)
+        glass.addSubview(dot)
+        label("LONK", 29, 11, header: true)
         if compact {
-            pill("Expand", 80, 7, 59, "Expand HUD") { [weak self] in self?.compact = false; self?.layoutHUD() }
+            expand = pill("Expand", 80, 7, 59, "Expand HUD") { [weak self] in self?.compact = false; self?.layoutHUD() }
         } else {
-            label(hotKey == nil ? "⌥L busy" : "⌥L  Show / hide", 99, 14)
-            pill("Mini", 191, 7, 52, "Collapse HUD") { [weak self] in self?.compact = true; self?.layoutHUD() }
+            pill(hotKey == nil ? "⌨  Keys" : "⌨   ⌥L", 91, 7, 88,
+                 "⌥L shows or hides HUD. Click for keyboard focus · S style · Esc mini") { [weak self] in
+                self?.panel.keyboardMode = true
+                self?.panel.makeKey()
+                self?.toast("Keyboard  ·  S for style  ·  Esc for Mini")
+            }
+            pill("Mini", 191, 7, 52, "Collapse HUD") { [weak self] in self?.collapse() }
             pill(hotKey == nil ? "Quit" : "Hide", 249, 7, 59, "Hide HUD with ⌥L if available") { [weak self] in
                 if self?.hotKey == nil { NSApp.terminate(nil) } else { self?.panel.orderOut(nil) }
             }
-            label("MOOD", 14, 43)
-            row(61, [("Buddy", "buddy \(duration)"), ("Brain", "brain \(duration)"), ("Stay", "stay \(duration)")])
+            badge.frame = NSMakeRect(14, 38, 96, 18)
+            badge.font = .systemFont(ofSize: 11, weight: .semibold)
+            badge.alignment = .center
+            badge.textColor = mint
+            badge.wantsLayer = true
+            badge.layer?.cornerRadius = 9
+            badge.layer?.backgroundColor = mint.withAlphaComponent(0.10).cgColor
+            glass.addSubview(badge)
+            settings.frame = NSMakeRect(116, 40, 192, 17)
+            settings.font = .systemFont(ofSize: 11, weight: .medium)
+            settings.textColor = .secondaryLabelColor
+            settings.alignment = .right
+            glass.addSubview(settings)
+            row(61, [("Buddy", "buddy \(duration)"), ("Brain", "brain \(duration)"), ("Guard", "stay \(duration)")])
             row(93, [("Duel  ·  1v1", "duel \(duration)"), ("Nemesis", "nemesis on"), ("Call Buddy", "start buddy")])
-            choices["start buddy"]?.toolTip = "Disengage and call Buddy. Spawns him if absent."
+            choices["start buddy"]?.toolTip = "Call or spawn Buddy. Medic automatically brings an apple after low-health hits with friendly fire inactive."
             choices["brain \(duration)"]?.toolTip = "Let Lonk choose his own mood"
             label("FRIENDLY FIRE", 14, 135)
             for (i, mode) in ["auto", "on", "off"].enumerated() {
@@ -192,6 +247,7 @@ final class Panel: NSObject, NSApplicationDelegate {
                             let item = menu.addItem(withTitle: title, action: #selector(Panel.pick(_:)), keyEquivalent: "")
                             item.target = self
                             item.representedObject = command
+                            if !command.isEmpty && self?.isSelected(command) == true { item.state = .on }
                         }
                         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.maxY), in: b)
                     }
@@ -201,7 +257,7 @@ final class Panel: NSObject, NSApplicationDelegate {
                 menu("More moods", 14, 297, moods.map { ($0.capitalized, $0 + " " + duration) })
                 menu("Poses & options", 164, 297, poses.map { ("Pose · " + $0, "pose " + $0) } + [
                     ("Nemesis off", "nemesis off"), ("Nemesis status", "nemesis status"), ("Friendly fire status", "ff status"),
-                    ("SFX on", "sfx on"), ("SFX off", "sfx off"), ("SFX status", "sfx status"),
+                    ("SFX on", "sfx on"), ("SFX off", "sfx off"), ("SFX status", "sfx status"), ("VFX status", "vfx"),
                     ("Disable Buddy", "nobuddy"), ("Allow Buddy", "buddyok"), ("Disable Stalk", "nostalk"),
                     ("Allow Stalk", "stalkok"), ("Quit HUD", "")])
             }
@@ -214,7 +270,7 @@ final class Panel: NSObject, NSApplicationDelegate {
         }
         highlight()
         panel.setFrame(NSMakeRect(max(screen.minX, min(right, screen.maxX) - width),
-                                  max(screen.minY, min(top, screen.maxY) - height), width, height), display: false)
+                                  max(screen.minY, min(top, screen.maxY) - height), width, height), display: true, animate: !first && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         panel.contentView = glass
         panel.invalidateShadow()
     }
@@ -224,8 +280,22 @@ final class Panel: NSObject, NSApplicationDelegate {
         if command.isEmpty { NSApp.terminate(nil) } else { send(command) }
     }
 
+    func isSelected(_ command: String) -> Bool {
+        command == (nemesis ? "nemesis on" : mood) || command == fire || command == sound
+    }
+
     func highlight() {
-        for (key, button) in choices { button.selected = key == mood || key == fire }
+        for (key, button) in choices { button.selected = isSelected(key) }
+        let name = mood.split(separator: " ").first.map(String.init) ?? ""
+        let mode = nemesis ? "Nemesis" : ["stay": "Guard", "stop": "Off", "": "—"][name] ?? name.capitalized
+        let ff = fire.split(separator: " ").last?.capitalized ?? "—"
+        let sfx = sound.split(separator: " ").last?.capitalized ?? "—"
+        badge.stringValue = mode
+        settings.stringValue = "FF  \(ff)     ·     SFX  \(sfx)     ·     \(freshness)"
+        dot.textColor = freshness == "Live" ? mint : freshness == "Stale" ? .systemOrange : .secondaryLabelColor
+        let summary = mode + "  ·  " + settings.stringValue
+        dot.toolTip = summary
+        expand?.toolTip = "Expand HUD  ·  " + summary
     }
 
     func send(_ command: String) {
@@ -240,10 +310,14 @@ final class Panel: NSObject, NSApplicationDelegate {
                 try file.seekToEnd()
                 try file.write(contentsOf: data)
             }
-            if command.hasSuffix(" " + duration) || command == "nemesis on" { mood = command }
+            if command.hasSuffix(" " + duration) || command == "stop" || command == "start buddy" || command == "twin\nstart" {
+                nemesis = false
+                mood = command
+            }
+            if command == "nemesis on" || command == "nemesis off" { nemesis = command == "nemesis on" }
             if command == "start buddy" { mood = "buddy " + duration }
             if command == "twin\nstart" { mood = "brain " + duration }
-            if command == "stop" || command == "nemesis off" { mood = "" }
+            if command == "sfx on" || command == "sfx off" { sound = command }
             if command.hasPrefix("ff ") && command != "ff status" { fire = command }
             highlight()
             toast("Sent  ·  " + lines.joined(separator: "\n"))
@@ -277,42 +351,95 @@ final class Panel: NSObject, NSApplicationDelegate {
         status.toolTip = status.stringValue
     }
 
+    func resetLog() {
+        logOffset = 0
+        logID = nil
+        mood = ""
+        fire = ""
+        sound = ""
+        nemesis = false
+        recent.removeAll()
+    }
+
     func readLog() {
-        guard let file = FileHandle(forReadingAtPath: logPath) else { return }
-        defer { try? file.close() }
-        let end = file.seekToEndOfFile()
-        if end < logOffset { logOffset = 0 }
-        guard end > logOffset else { return }
-        file.seek(toFileOffset: max(logOffset, end - min(end, 65536)))
-        let data = file.readDataToEndOfFile()
-        guard let newline = data.lastIndex(of: 10) else { return }
-        logOffset = file.offsetInFile - UInt64(data.count - newline - 1)
-        for line in String(decoding: data[...newline], as: UTF8.self).split(separator: "\n") {
-            if line.hasPrefix("[mark] wrote ") {
-                recent.append("Saved the last 15 seconds")
-                continue
-            }
-            guard line.hasPrefix("[survey] lonk: ") || line.hasPrefix("[survey] twins: ") else { continue }
-            let message = String(line.dropFirst("[survey] ".count))
-            if message.hasPrefix("lonk: frame=") { continue }
-            if message.hasPrefix("lonk: friendly fire ") {
-                fire = message.contains("(auto in duel)") ? "ff auto" : message.contains("fire on") ? "ff on" : "ff off"
-            } else if message.hasPrefix("lonk: nemesis: on") {
-                mood = "nemesis on"
-            } else if message.hasPrefix("lonk: starting: body + ") || message.hasPrefix("lonk: already here, now: ") {
-                mood = String(message.split(separator: " ").last ?? "") + " " + duration
-            } else if (message.hasPrefix("lonk: nemesis: off") && mood == "nemesis on") ||
-                        message.hasPrefix("lonk: rival: unavailable") || message.hasPrefix("lonk: start rejected") ||
-                        message == "lonk: stopped" {
-                mood = ""
-            } else if message.contains(" for " + duration + " frames,") {
-                mood = String(message.dropFirst(6).prefix { $0 != " " }) + " " + duration
-            }
-            recent.append(message)
+        let previous = freshness
+        var changed = false
+        defer { if changed || freshness != previous { highlight() } }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
+              let modified = attrs[.modificationDate] as? Date,
+              let end = attrs[.size] as? UInt64,
+              let id = attrs[.systemFileNumber] as? UInt64 else {
+            if logID != nil { resetLog(); changed = true }
+            freshness = "Offline"
+            return
         }
-        recent = Array(recent.suffix(2))
-        highlight()
-        showRecent()
+        if id != logID || end < logOffset {
+            resetLog()
+            changed = true
+            logID = id
+        }
+        freshness = end == 0 ? "Offline" : modified.timeIntervalSinceNow > -8 ? "Live" : "Stale"
+        guard end > logOffset else { return }
+        let start = max(logOffset, end - min(end, 16384))
+        do {
+            let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: logPath))
+            defer { try? file.close() }
+            try file.seek(toOffset: start)
+            guard let data = try file.read(upToCount: Int(end - start)),
+                  let newline = data.lastIndex(of: 10) else { return }
+            // Leave an incomplete last line for the next tick.
+            changed = true
+            logOffset = start + UInt64(newline + 1)
+            for line in String(decoding: data[...newline], as: UTF8.self).split(separator: "\n") {
+                consume(line)
+            }
+            recent = Array(recent.suffix(2))
+            showRecent()
+        } catch {
+            freshness = "Offline"
+        }
+    }
+
+    func consume(_ line: Substring) {
+        if line.hasPrefix("[mark] wrote ") {
+            recent.append("Saved the last 15 seconds")
+            return
+        }
+        guard line.hasPrefix("[survey] ") else { return }
+        let message = String(line.dropFirst(9))
+        if message.hasPrefix("medic: ") || message.hasPrefix("twins: ") {
+            recent.append(message)
+            return
+        }
+        guard message.hasPrefix("lonk: ") || message.hasPrefix("trace: f=") else { return }
+        let words = message.split(separator: " ", maxSplits: 4)
+        if message.hasPrefix("lonk: frame=") || message.hasPrefix("trace: f=") || message.hasPrefix("lonk: -> ") {
+            if words.count >= 3 { mood = String(words[2]) + " " + duration }
+            return
+        }
+        if message.hasPrefix("lonk: friendly fire ") {
+            fire = message.contains("(auto in duel)") ? "ff auto" : message.contains("fire on") ? "ff on" : "ff off"
+        } else if message.hasPrefix("lonk: sfx "), words.count >= 3 {
+            sound = "sfx " + words[2]
+        } else if message.hasPrefix("lonk: nemesis: ") {
+            nemesis = message.hasPrefix("lonk: nemesis: on")
+        } else if message.hasPrefix("lonk: rival: hide ") || message.hasPrefix("lonk: rival: peek ") {
+            nemesis = true
+        } else if message == "lonk: rival: end" {
+            nemesis = false
+        } else if message.hasPrefix("lonk: starting: body + ") || message.hasPrefix("lonk: already here, now: ") {
+            nemesis = false
+            mood = String(message.split(separator: " ").last ?? "") + " " + duration
+        } else if message == "lonk: stopped" {
+            nemesis = false
+            mood = "stop"
+        } else if message.hasPrefix("lonk: rival: unavailable") || message.hasPrefix("lonk: start rejected") {
+            mood = ""
+        } else if words.count == 5, words[2] == "for", words[4].hasPrefix("frames,") {
+            nemesis = false
+            mood = words[3] == "0" ? "stop" : String(words[1]) + " " + duration
+        }
+        recent.append(message)
     }
 }
 
