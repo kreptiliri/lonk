@@ -18,6 +18,7 @@ def sessions():
 
 class Layout:
     def __init__(self, text):
+        self.size = 0
         self.fields, self.names, self.clock = [], {}, None
         for line in text.splitlines():
             w = line.split()
@@ -43,11 +44,14 @@ class Layout:
                 fmt += f'{cnt}{ty}'; n = cnt; size = cnt * struct.calcsize(ty)
             self.slots.append((name, ty, cnt, n))
             pos = off + size
+        if self.size < max(16, pos):
+            raise ValueError('frame_size must fit the frame header and fields')
         if self.size > pos:
             fmt += f'{self.size - pos}x'
         self.st = struct.Struct(fmt)
         self.by_name = {name: (ty, cnt, off) for name, ty, cnt, off in self.fields}
-        assert self.st.size == self.size, (self.st.size, self.size)
+        if self.st.size != self.size:
+            raise ValueError('layout does not match frame_size')
 
     def decode_some(self, buf, at, names):
         out = {}
@@ -89,6 +93,8 @@ class Session:
         self.near = []   # (ns, frame, packed body): nearby actors once a second; near_at(t) unpacks one
         import mmap
         with open(path, 'rb') as fh:
+            if os.fstat(fh.fileno()).st_size == 0:
+                return
             data = memoryview(mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ))   # (the OS pages it: not 200 MB of python bytes)
         at = 0
         while at + 16 <= len(data):
@@ -97,12 +103,19 @@ class Session:
                 break   # (a half-written last record)
             typ, lay = tl & 0xffff, tl >> 16
             body = data[at + 16:at + 16 + ln]
+            at += 16 + ln   # A malformed payload need not hide later records.
             if typ == 1:
-                self.layouts[lay] = Layout(bytes(body).decode('latin-1'))
+                try:
+                    self.layouts[lay] = Layout(bytes(body).decode('latin-1'))
+                except (ValueError, IndexError, struct.error, OverflowError):
+                    self.layouts.pop(lay, None)
             elif typ == 2:
                 L = self.layouts.get(lay)
                 if L:
-                    raw = zlib.decompress(body, -15)
+                    try:
+                        raw = zlib.decompress(body, -15)
+                    except zlib.error:
+                        continue
                     n = min(cnt, len(raw) // L.size)
                     if n:
                         f0, ns0 = struct.unpack_from('<QQ', raw, 0)
@@ -111,10 +124,18 @@ class Session:
             elif typ == 5:
                 self.skel_names = bytes(body).decode('latin-1').split('|')
             elif typ == 10:
-                f, ns = struct.unpack_from('<QQ', zlib.decompress(body, -15), 0)   # (small: a few KB unpacked)
+                try:
+                    f, ns = struct.unpack_from('<QQ', zlib.decompress(body, -15), 0)
+                except (zlib.error, struct.error):
+                    continue
                 self.near.append((ns, f, body))
             elif typ in (8, 9):
-                self.scans.append(ScanRef(body, typ == 9, cnt))
+                try:
+                    self.scans.append(ScanRef(body, typ == 9, cnt))
+                except (zlib.error, struct.error):
+                    continue
+            elif ln < 16:
+                continue   # gear, commands, marks and speech all start with frame and ns
             elif typ in (6, 7):
                 f, ns = struct.unpack_from('<QQ', body, 0)
                 (self.gear if typ == 6 else self.cmds).append((f, bytes(body[16:]).decode('latin-1', 'replace')))
@@ -126,7 +147,6 @@ class Session:
                     self.marks.append({'frame': f, 'ns': ns, 'why': why, 'note': note})
                 else:
                     self.said[f] = (self.said[f] + ' ; ' if f in self.said else '') + text.strip().replace('\n', ' ; ')
-            at += 16 + ln
         for b in self.blocks:
             b['w0'], b['w1'] = self.wall(b['t0'], b['L']), self.wall(b['t1'], b['L'])
         self.blocks.sort(key=lambda b: b['f0'])

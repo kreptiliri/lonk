@@ -7,6 +7,9 @@ own buckets for the rest of the session (robust z: median and MAD) and against y
 (the reference for "normal": the game moves your Link correctly). Ranked by the larger score.
 """
 import math, collections
+import json
+import os
+import tempfile
 import obs
 
 PARTS = ['hand L', 'wrist L', 'elbow L', 'hand R', 'wrist R', 'elbow R', 'toe L', 'toe R', 'ankle L', 'ankle R',
@@ -113,27 +116,46 @@ def said_rate(s, t0, t1):
 RATES = ('changes', 'flips', 'teleports', 'alarm ', 'in the air')
 
 
+def _read_cache(path, t0, t1):
+    with open(path, encoding='utf-8') as fh:
+        cache = json.load(fh)
+    done = cache['done']
+    if cache['v'] != 6 or type(done) not in (int, float) or not t0 <= done <= t1:
+        raise ValueError('stale cache')
+    acc = {}
+    for name, by in cache['acc'].items():
+        # JSON object keys are strings. rank() and incremental updates need integer seconds.
+        seconds = acc[name] = {}
+        for key, pair in by.items():
+            sec = int(key)
+            if not (int(t0) <= sec <= int(done) and isinstance(pair, list) and len(pair) == 2
+                    and type(pair[0]) in (int, float) and math.isfinite(pair[0])
+                    and type(pair[1]) is int and pair[1] > 0 and math.isfinite(pair[1])):
+                raise ValueError('invalid bucket')
+            seconds[sec] = pair
+    return acc, done
+
+
 def cached_buckets(s):
-    """buckets() over the whole session, kept next to it (odd_cache) and only topped up for what was recorded since"""
-    import os, pickle
-    path = s.path + '.odd_cache'
+    """Cache the whole session beside the recording and top up as it grows."""
+    path = s.path + '.odd_cache.json'
     t0, t1 = s.span()
-    acc, done = {}, t0
     try:
-        with open(path, 'rb') as fh:
-            c = pickle.load(fh)
-        if c.get('v') == 5:
-            acc, done = c['acc'], c['done']
-    except Exception:
-        pass
+        acc, done = _read_cache(path, t0, t1)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        acc, done = {}, t0
     if done < t1 - 1:
         new = buckets(s, max(t0, done - 1), t1)
         for k, by in new.items():
             acc.setdefault(k, {}).update(by)
         try:
-            with open(path, 'wb') as fh:
-                pickle.dump({'v': 5, 'acc': acc, 'done': t1}, fh)
-        except Exception:
+            # Replace atomically so readers never see a partial cache.
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(path) or '.') as tmp:
+                staged = os.path.join(tmp, 'cache.json')
+                with open(staged, 'w', encoding='utf-8') as fh:
+                    json.dump({'v': 6, 'acc': acc, 'done': t1}, fh, allow_nan=False, separators=(',', ':'))
+                os.replace(staged, path)
+        except (OSError, ValueError):
             pass
     return acc
 

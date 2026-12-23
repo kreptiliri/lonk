@@ -8,3 +8,26 @@ exefs/
 *.elf
 *.log
 __pycache__/
+*.pyc
+.venv/
+
+# Private mod output and intermediate files
+mods/
+lonkmod*/
+private-mod*/
+*.work/
+AS/
+Pack/
+*.asb
+*.pack
+*.zs
+manifest.tsv
+
+# Local builds and recordings
+lonk_panel
+*.dylib
+*.obs
+lonk_mark_*.txt
+*.pkl
+*.odd_cache
+*.odd_cache.json
