@@ -944,6 +944,11 @@ static void lonk_reset_motion(void) {
     lonk_air = lonk_dive = lonk_swim = lonk_climb = lonk_climb_test = 0;
     lonk_jump = vy = climb_vy = climb_side_v = lonk_v = 0;
     climb_jump_t = -1;
+    grabbing = grab_samples = 0;
+    grab_time = regrab_delay = swim_burst = 0;
+    shore_samples = dry_samples = 0;
+    dry_weight = 1;
+    fit_frame = 0;
     climb_open = climb_side = lonk_climb_dir = 0;
     climb_top = climb_in = climb_tilt = climb_yaw = climb_fit_d = climb_fit_t = 0;
     climb_fit_age = 999;
@@ -1002,6 +1007,68 @@ static void stalkers_check(void) {
         }
         ++i;
     }
+}
+#if defined(TOTK_GAME_V143)
+static void wall_begin(const float n[3], float y) {
+    float length = hypotf(n[0], n[2]);
+    climb_n[0] = n[0] / length;
+    climb_n[1] = n[2] / length;
+    lonk_climb = grabbing = 1;
+    climb_left = 900;
+    climb_from = y;
+    climb_in = grab_time = climb_vy = climb_side_v = lonk_v = lonk_climb_speed = 0;
+    climb_open = grab_samples = climb_side = lonk_climb_dir = 0;
+    climb_tilt = climb_fit_d = climb_fit_t = climb_yaw = 0;
+    climb_fit_age = 999;
+    fit_frame = 0;
+    climb_jump_t = -1;
+    lonk_climb_clip = CLIMB_STILL;
+}
+static int grip_ready(float gap_error, float yaw_error) {
+    grab_time += lonk_dt;
+    grab_samples = fabsf(gap_error) < .08f && fabsf(yaw_error) < .20944f ? grab_samples + 1 : 0;
+    return grab_samples >= 2 ? 1 : grab_time >= .6f ? -1 : 0;
+}
+/* Require two walkable contacts and clearance across the lip and above the landing. */
+static int wall_landing(const float a[3], const float n[2], float *top) {
+    float y = 0;
+    for (int i = 0; i < 2; ++i) {
+        float d = i ? .8f : 1.f, h, up;
+        if (!ray_floor(a[0]-n[0]*d, a[2]-n[1]*d, a[1]+1.8f, a[1]-.25f, &h, &up) ||
+            !isfinite(h) || !(up > .6f) || (i && fabsf(y-h) > .18f)) return 0;
+        if (!i) y = h;
+    }
+    float from[3] = {a[0], fmaxf(y,a[1])+.25f, a[2]}, hit[3];
+    float to[3] = {a[0]-n[0], from[1], a[2]-n[1]};
+    if (ray_cast(from, to, hit, NULL)) return 0;
+    from[0] = to[0]; from[2] = to[2]; to[1] += 1.7f;
+    if (ray_cast(from, to, hit, NULL)) return 0;
+    *top = fmaxf(y, a[1]);
+    return 1;
+}
+#endif
+static int resume_world;
+static int shore_state(int current, int wet, float depth, int diving) {
+    int want = wet && (current ? depth >= 1.50f : depth > 1.65f);
+    if (want == current || (diving && want) || ++shore_samples >= 2) {
+        shore_samples = 0;
+        return want;
+    }
+    return current;
+}
+static float swim_limit(float speed, float dt) {
+    float target = isfinite(speed) && speed < 12 ? fminf(6, fmaxf(LONK_SWIM, speed)) : LONK_SWIM;
+    float base = fmaxf(LONK_SWIM, swim_burst);
+    swim_burst = target + (base-target)*expf(-dt/(target > base ? .08f : .25f));
+    return swim_burst;
+}
+static float swim_heading(float yaw, float target, float dt) {
+    float limit = 4.18879f * dt;
+    return yaw + fminf(limit, fmaxf(-limit, remainderf(target-yaw, 6.2831853f)));
+}
+static void clear_water_offset(void) {
+    sink = was_sink = lonk_swim_sink = 0;
+    sink_wait = out_wait = 0;
 }
 /* Recorded Land and Brake commands reach their lowest stance about 60 and
    200 ms after contact. Compress quickly, then rise more slowly. Keep the

@@ -128,6 +128,7 @@ static void body_track(uintptr_t player, uintptr_t get_model_fn, uint64_t frame)
             if (m->copy && !(sum_b == m->sum_b)) { m->sum_b = sum_b; m->changed = frame; m->cur = 1; }
         }
     }
+    fit_frame = frame;
     climb_c_hand = climb_c_foot = NAN;
     for (int k = 0; k < 4; k++) climb_c_part[k] = NAN;
     if (lonk_climb == 1 && who[1] && fabsf(lonk_pop[0]) + fabsf(lonk_pop[1]) + fabsf(lonk_pop[2]) < 0.03f) {   /* his hands and toes against the wall he climbs (along it, inwards), for the fit (not while a clip cut eases out: they're off by it) */
@@ -309,9 +310,22 @@ static void fik_trace_step(uint64_t frame) {
         return;
     }
 }
+static void shore_support(int wet, int supported) {
+    if (wet || (dry_weight < 1 && !supported)) {
+        dry_samples = 0;
+        dry_weight = fik_drop = fik_dy[0] = fik_dy[1] = 0;
+        contact = drawn_contact = (struct contact_pose){0};
+        for (int i = 0; i < 2; ++i) {
+            fik_n[i][0] = fik_n[i][2] = 0;
+            fik_n[i][1] = 1;
+        }
+    } else if (dry_weight < 1 && ++dry_samples >= 2) {
+        dry_weight = fminf(1, dry_weight + lonk_dt/.12f);
+    }
+}
 static void foot_ik(uintptr_t him, uint64_t frame, int posing) {   /* (posing: a loop played where he stands) */
     float pos[3];
-    if (!him || !read_mem(him + ACTOR_POS, pos, sizeof pos)) return;
+    if (lonk_swim || !dry_weight || !him || !read_mem(him + ACTOR_POS, pos, sizeof pos)) return;
     float cell[3];
     for (int r = 0; r < 3; r++) cell[r] = 10 * floorf(pos[r] / 10);
     fik_trace_step(frame);
@@ -420,6 +434,12 @@ static void foot_ik(uintptr_t him, uint64_t frame, int posing) {   /* (posing: a
             float extra = side == support ? fminf(0.07f, lower[side]-shared) : 0;
             lift[side] -= (shared + extra)*drawn_contact.plant;
         }
+    }
+    if (dry_weight < 1) for (int side = 0; side < 2; ++side) {
+        lift[side] *= dry_weight;
+        stride[side] *= dry_weight;
+        target[side] *= dry_weight;
+        for (int k = 0; k < 3; ++k) tn[side][k] = (k == 1)*(1-dry_weight) + dry_weight*tn[side][k];
     }
     float lowest = target[0] < target[1] ? target[0] : target[1], want = on && lowest < 0 ? -lowest * 0.5f : 0;
     fik_drop += ((want > 0.15f ? 0.15f : want) - fik_drop) * 0.1f;

@@ -617,5 +617,5 @@ static void twin_draw(uintptr_t player) {
 }
 /* Twins: once a second, what the player has on (weapon, bow, shield, head, upper, lower, and what's fused on the first
    three); what changed is copied onto him (the equip copies your fuse too) */
-static int lonk_paused;   /* (his step saw the game paused: the menu) */
+static int lonk_paused;   /* World clock or ownership check suspended companion writes. */
 static int lonk_recopy;   /* "survey lonk recopy": re-copy your weapons, bow and shield now (a test of the fuse re-copy) */

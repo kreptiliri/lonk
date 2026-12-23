@@ -692,6 +692,53 @@ void runtime_survey_cancel_user(void) {
     fprintf(stderr, "[survey] cancelled: user input\n");
     pthread_mutex_unlock(&survey_lock);
 }
+#if defined(SURVEY_SPAWN) && defined(TOTK_GAME_V143)
+/* The UI can run a different clock while the world is stopped. Never use
+   the companion's advancing clip as permission to write during a menu. */
+struct world_gate {
+    uintptr_t player, scene;
+    float clock;
+    unsigned advances;
+};
+static int world_ready(struct world_gate *g, uintptr_t player, uintptr_t scene, float clock, int owned) {
+    int valid = player && scene && isfinite(clock) && clock >= 0;
+    if (!valid || !owned || player != g->player || scene != g->scene || clock == g->clock)
+        g->advances = 0;
+    else if (g->advances < 2) ++g->advances;   /* wrap or clip change also counts */
+    g->player = valid ? player : 0;
+    g->scene = scene;
+    g->clock = clock;
+    return g->advances == 2;
+}
+static int companion_permission(uintptr_t player) {
+    static struct world_gate gate;
+    static const uint32_t signature[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
+    uintptr_t (*model)(uintptr_t) = game_fn(0xba8854, signature, 5);
+    uintptr_t pm = player && model ? model(player) : 0, world = pm ? read_ptr(pm + 0x60) : 0;
+    uintptr_t as = player ? anim_state(player) : 0, table = as ? read_ptr(as + 0x20) : 0;
+    uintptr_t slot = table ? read_ptr(table) : 0;
+    float clock = -1;
+    if (!slot || !read_mem(slot + 0x1ec, &clock, sizeof clock)) clock = -1;
+    int owned = 1, seen = 0;
+    for (unsigned i = 0; i < stalker_count; ++i) {
+        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        uintptr_t body = stalkers[i].actor;
+        if (seen++ || !model || body == player || !stalker_live(i)) { owned = 0; break; }
+        uintptr_t bm = model(body), bas = anim_state(body);
+        if (!bm || bm == pm || read_ptr(bm + 0x60) != world || !as || !bas || bas == as ||
+            !read_ptr(bas + 0x40) || read_ptr(bas + 0x40) == read_ptr(as + 0x40)) owned = 0;
+    }
+    /* An absent body may finish spawning or respawn once the world runs.
+       No companion step is permitted until it has a validated identity. */
+    int ready = world_ready(&gate, player, world, clock, owned);
+    if (ready == lonk_paused) {
+        lonk_say("[survey] lonk: world %s (owned=%d, clock=%.2f)\n", ready ? "resumed" : "held", owned, clock);
+        if (ready) resume_world = 1;
+    }
+    lonk_paused = !ready;
+    return ready;
+}
+#endif
 void runtime_survey_tick(uint64_t frame) {
     if (in_tick || !atomic_load_explicit(&runtime_survey_pending, memory_order_acquire)) return;
     in_tick = 1;
@@ -699,11 +746,18 @@ void runtime_survey_tick(uint64_t frame) {
     pthread_mutex_lock(&survey_lock);
     uintptr_t actor = player_actor();
 #ifdef SURVEY_SPAWN
-    if (spawn_left) spawn_watch(frame);
+    if (stalker_count) PART(1, stalkers_check());
+#if defined(TOTK_GAME_V143)
+    if (!companion_permission(actor)) goto done;
+#endif
+    if (spawn_left) {
+        unsigned before = stalker_count;
+        spawn_watch(frame);
+        if (before != stalker_count) goto done;   /* check the new model next tick */
+    }
     if (request.kind == 3 && actor && !spawn_left) {   /* tag "prop": a thing on its own, not a piece of him */
         spawn_body = strcmp(request.tag, "prop") != 0; spawn_request(request.tag, request.name, request.off, frame, actor); request.kind = 0;
     }
-    if (stalker_count) PART(1, stalkers_check());
 #if defined(TOTK_GAME_V143)
     if (!rv.phase && stalk_left && !lonk_brain && lonk_kind==LONK_DUEL) rival_begin(RV_ACTIVE);
     rival_validate(actor);
@@ -713,7 +767,7 @@ void runtime_survey_tick(uint64_t frame) {
         twin_reset();
     } else if (rv.strike && melee_life(actor) <= 0) rv.strike = 0;
 #endif
-    if (stalk_left && actor) { PART(0, lonk_step(frame, actor)); if (!--stalk_left) lonk_say("[survey] lonk: done\n"); }
+    if (stalk_left && actor && stalker_count) { PART(0, lonk_step(frame, actor)); if (!--stalk_left) lonk_say("[survey] lonk: done\n"); }
     /* never gone for long: once the player stands somewhere real again (not the loading screen's origin), he respawns */
     if (lonk_respawn_left && companion_present()) lonk_respawn_left = 0;
     if (lonk_respawn_left && actor && !spawn_left && !request.kind) {

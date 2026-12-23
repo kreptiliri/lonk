@@ -76,7 +76,7 @@ static KEEP int lonk_gait = -1;   /* the gait last set on PouchPlayer (pouch_gai
 static KEEP struct { uintptr_t actor; char name[64]; } stalkers[STALK_MAX];
 /* Parallel to the retained table so existing plugin snapshots remain compatible.
    On the first tick after reload seed IDs only after name and position checks. */
-static uint32_t stalker_id[STALK_MAX];
+static KEEP uint32_t stalker_id[STALK_MAX];
 static KEEP unsigned stalker_count, stalk_left, lonk_phase_left;
 static KEEP float stalk_speed = 2.5f, stalk_stop = 1.5f;
 static KEEP int lonk_kind, lonk_brain, lonk_entered, lonk_anchored, lonk_gifted, ground_mode = GROUND_TERRAIN, spawn_body = 1;
@@ -145,6 +145,11 @@ static unsigned lonk_fake_climb, lonk_fake_glide, lonk_fake_enemy, lonk_fake_run
 static float lonk_fake_at[3];   /* (fakeenemy: where the "enemy" is: 6 m east of you, or "fakeenemy x y z") */
 static float climb_n[2];   /* the wall's way out (horizontal) */
 static unsigned climb_left;   /* 15 s at most up one wall */
+static int grabbing, grab_samples;
+static float grab_time, regrab_delay, swim_burst;
+static unsigned shore_samples, dry_samples;
+static float dry_weight = 1;
+static uint64_t fit_frame;
 static int lonk_swim;   /* in deep water: he swims (or treads water) with the surface at his chest */
 static float lonk_swim_lift = 1.5f;   /* "survey lonk swim <lift> <tread lift> <pitch> <push>": swimming, how much higher */
 static float lonk_tread_lift = 0;   /* treading water, how much higher (both: his own root bones put him low in the water) */
