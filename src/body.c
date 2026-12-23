@@ -246,9 +246,123 @@ static void ankle_normal(const float n[3], float nn[3]) {
         for (int k = 0; k < 3; k++) nn[k] = n[k] / len;
     }
 }
+/* Keep one support point in world space, so a turn contributes to slip too.
+   Never feed the previous IK result back into the measurement. */
+struct guard_foot {
+    uintptr_t actor, palette, body;
+    uint64_t frame;
+    unsigned id, teleports;
+    float toe[2][3], slow[2], pin[2], shift[2], age, release, lift[2], lead[2];
+    int side;
+};
+static struct guard_foot plant;
+static struct guard_motion {
+    float speed, still, dx, dz;
+    int gait;
+    uint64_t frame;
+} guard_motion;
+static void guard_contact(struct guard_foot *p, float toe[2][3], const float gap[2], float dt) {
+    float speed[2], vy[2];
+    int best=-1;
+    for (int i=0;i<2;i++) {
+        float dx=toe[i][0]-p->toe[i][0], dz=toe[i][2]-p->toe[i][2];
+        speed[i]=hypotf(dx,dz)/dt;
+        vy[i]=(toe[i][1]-p->toe[i][1])/dt;
+        int low=gap[i]>=-.05f && gap[i]<=.035f && fabsf(vy[i])<.45f;
+        p->slow[i]=low && speed[i]<.8f ? p->slow[i]+dt : 0;
+        if (p->slow[i]>=.033f && (best<0 || speed[i]<speed[best])) best=i;
+    }
+    if (!p->side && best>=0) {
+        p->side=best+1;
+        p->age=0;
+        p->pin[0]=toe[best][0];
+        p->pin[1]=toe[best][2];
+    }
+    float phase;
+    int cycle=guard_motion.speed>1 && read_mem(lonk_body+0x1e0,&phase,4) && phase>=0 && phase<=1;
+    for (int i=0;i<2;i++) {
+        float travel=(toe[i][0]-p->toe[i][0])*guard_motion.dx+(toe[i][2]-p->toe[i][2])*guard_motion.dz;
+        /* In all four guard strides the left toe comes down just after
+           wrap and the right half a cycle later. Lead the swing slightly
+           so its last few centimetres are covered before it plants. */
+        float u=cycle ? remainderf(phase-.5f*i,1) : 0;
+        float lead=0;
+        if (cycle && u>-.32f && u<.09f && travel>dt*1.5f && p->side!=i+1)
+            lead=.08f*fminf(1,fminf((u+.32f)/.24f,(.09f-u)/.085f));
+        float limit=2.4f*dt;
+        p->lead[i]+=fmaxf(-limit,fminf(limit,lead-p->lead[i]));
+        float swing=travel>dt*2 && speed[1-i]<fminf(3,guard_motion.speed) && gap[1-i]<.075f ?
+                    fminf(1,(travel/dt-2)*.30f) : 0;
+        p->lift[i]+=fminf(1,dt/.04f)*(.045f*swing-p->lift[i]);
+    }
+    memcpy(p->toe,toe,sizeof p->toe);
+    if (!p->side) return;
+    int k=p->side-1;
+    float x=p->pin[0]-toe[k][0], z=p->pin[1]-toe[k][2], d=hypotf(x,z);
+    p->age+=dt;
+    if (!p->release && (gap[k]>.065f || vy[k]>.6f || d>.12f || speed[k]>3 ||
+                       (p->age>=.25f && guard_motion.speed>.2f))) p->release=.05f;
+    float w=fminf(1,p->age/.04f)*fminf(1,.08f/fmaxf(.001f,d));
+    float dx=w*x-p->shift[0], dz=w*z-p->shift[1];
+    if (p->release) {
+        float f=fminf(1,dt/p->release);
+        dx=-p->shift[0]*f; dz=-p->shift[1]*f;
+        p->release=fmaxf(0,p->release-dt);
+        if (!p->release) { p->side=0; p->slow[0]=p->slow[1]=0; }
+    }
+    float gain=fminf(1,2.4f*dt/fmaxf(.001f,hypotf(dx,dz)));
+    p->shift[0]+=dx*gain; p->shift[1]+=dz*gain;
+}
+static int guard_support(uintptr_t actor, uint64_t frame, const float cell[3], float lift[2]) {
+    if (guard_motion.frame!=frame || !guard_motion.gait || lonk_gait!=guard_motion.gait ||
+        drawn_contact.drop || drawn_contact.brace || dry_weight<1 || !(lonk_dt>.002f && lonk_dt<=.06f)) return 0;
+    struct body_model *m=NULL;
+    for (int i=0;i<5;i++) {
+        struct body_model *model=&body_models[1][i];
+        if (model->model && model->changed==frame && model->leg[0]>=0) { m=model; break; }
+    }
+    if (!m || !actor || !lonk_body || m->appeared>=frame) return 0;
+    for (int i=0;i<5;i++) if (body_models[0][i].palette==m->palette) return 0;
+    unsigned id=fuse_key(actor+0x390);
+    if (!id) return 0;
+    uintptr_t at=m->palette+(m->cur?m->copy:0);
+    float toe[2][3],gap[2];
+    for (int i=0;i<2;i++) {
+        float a[3],t[3],ma[12],mt[12],r[9],rel[3],h,up;
+        int sa=m->leg[6*i+4],st=m->leg[6*i+5];
+        if ((unsigned)sa>=m->matrices || (unsigned)st>=m->matrices ||
+            !read_mem(at+sa*48,ma,sizeof ma) || !read_mem(at+st*48,mt,sizeof mt) ||
+            !joint_at(m,ma,sa,a) || !joint_at(m,mt,st,t)) return 0;
+        rot_between((float[3]){0,1,0},fik_n[i],r);
+        for (int k=0;k<3;k++) rel[k]=t[k]-a[k];
+        turn(r,rel,rel);
+        for (int k=0;k<3;k++) toe[i][k]=cell[k]+a[k]+rel[k];
+        toe[i][1]+=fik_dy[i]+fik_drop;
+        if (!valid_xyz(toe[i]) || !ray_floor(toe[i][0],toe[i][2],toe[i][1]+.35f,toe[i][1]-.45f,&h,&up) ||
+            !(up>=.93969f) || !isfinite(h) || ray_hit_actor()) return 0;
+        gap[i]=toe[i][1]-h;
+    }
+    if (plant.actor!=actor || plant.id!=id || plant.body!=lonk_body || plant.palette!=m->palette ||
+        plant.frame+1!=frame || plant.teleports!=lonk_teleports) {
+        plant=(struct guard_foot){.actor=actor,.id=id,.body=lonk_body,.palette=m->palette,.teleports=lonk_teleports};
+        memcpy(plant.toe,toe,sizeof toe);
+    } else guard_contact(&plant,toe,gap,lonk_dt);
+    plant.frame=frame;
+    for (int i=0;i<2;i++) {
+        int support=plant.side==i+1;
+        if (!support && !plant.lead[i]) continue;
+        float h,up,dx=support ? plant.shift[0] : plant.lead[i]*guard_motion.dx;
+        float dz=support ? plant.shift[1] : plant.lead[i]*guard_motion.dz;
+        if (!ray_floor(toe[i][0]+dx,toe[i][2]+dz,toe[i][1]+.35f,toe[i][1]-.45f,&h,&up) ||
+            !(up>=.93969f) || ray_hit_actor() || !isfinite(h) || fabsf(h-toe[i][1]+gap[i])>.04f) return 0;
+        lift[i]=fmaxf(lift[i],h+.02f-toe[i][1]);
+    }
+    for (int i=0;i<2;i++) lift[i]=fminf(.22f,lift[i]+plant.lift[i]);
+    return 1;
+}
 static int leg_ik(struct body_model *m, uintptr_t pal, int side, float dy, const float n[3], float stride, float mats[6][12]) {   /* one leg of one buffer */
     const int16_t *slot = m->leg + side * 6;   /* (thigh, knee helper, shin, ankle helper, ankle, toe) */
-    for (int j = 0; j < 6; j++) if (slot[j] < 0 || !read_mem(pal + (uintptr_t)slot[j] * 0x30, mats[j], sizeof mats[j])) return 0;
+    for (int j = 0; j < 6; j++) if ((unsigned)slot[j] >= m->matrices || !read_mem(pal + (uintptr_t)slot[j] * 0x30, mats[j], sizeof mats[j])) return 0;
     float H[3], K[3], A[3], T[3];
     if (!joint_at(m, mats[0], slot[0], H) || !joint_at(m, mats[2], slot[2], K) || !joint_at(m, mats[4], slot[4], A) || !joint_at(m, mats[5], slot[5], T)) return 0;
     float l1 = sqrtf((K[0] - H[0]) * (K[0] - H[0]) + (K[1] - H[1]) * (K[1] - H[1]) + (K[2] - H[2]) * (K[2] - H[2]));
@@ -256,6 +370,16 @@ static int leg_ik(struct body_model *m, uintptr_t pal, int side, float dy, const
     if (l1 < 0.1f || l2 < 0.1f) return 0;
     float goal[3] = {A[0] + stride * drawn_contact.fx, A[1] + dy, A[2] + stride * drawn_contact.fz}, v[3] = {goal[0] - H[0], goal[1] - H[1], goal[2] - H[2]};
     float d = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), lo = fabsf(l1 - l2) + 0.01f, hi = (l1 + l2) * 0.995f;
+    if (plant.frame==body_frame_now && (plant.side==side+1 || plant.lead[side]>0)) {
+        float dx=plant.side==side+1 ? plant.shift[0] : plant.lead[side]*guard_motion.dx;
+        float dz=plant.side==side+1 ? plant.shift[1] : plant.lead[side]*guard_motion.dz;
+        /* On overreach sacrifice the horizontal correction first. */
+        for (float w=1;w>=.0625f;w*=.5f) {
+            float x=v[0]+w*dx, z=v[2]+w*dz;
+            float reach=sqrtf(x*x+v[1]*v[1]+z*z);
+            if (reach>=lo && reach<=hi) { v[0]=x; v[2]=z; d=reach; break; }
+        }
+    }
     if (d < 1e-4f) return 0;
     if (d > hi) fik_short++;
     float dc = d < lo ? lo : d > hi ? hi : d, u[3] = {v[0] / d, v[1] / d, v[2] / d};
@@ -318,6 +442,8 @@ static void fik_trace_step(uint64_t frame) {
 }
 static void shore_support(int wet, int supported) {
     if (wet || (dry_weight < 1 && !supported)) {
+        plant=(struct guard_foot){0};
+        guard_motion=(struct guard_motion){0};
         dry_samples = 0;
         dry_weight = fik_drop = fik_dy[0] = fik_dy[1] = 0;
         contact = drawn_contact = (struct contact_pose){0};
@@ -474,12 +600,15 @@ static void foot_ik(uintptr_t him, uint64_t frame, int posing) {   /* (posing: a
         for (int r = 0; r < 3; r++) fik_n[side][r] += (tn[side][r] - fik_n[side][r]) * 0.35f;
         if (fabsf(fik_dy[side]) > 0.003f || fik_n[side][1] < 0.999f) any = 1;
     }
+    if (!have || !guard_support(him,frame,cell,lift)) plant=(struct guard_foot){0};
+    if (plant.side || plant.lead[0] || plant.lead[1] || lift[0]>.0001f || lift[1]>.0001f) any=1;
     if (!any) return;
     fik_frames++;
     for (int k = 0; k < 5; k++) {
         struct body_model *m = &body_models[1][k];
         if (!m->model || frame - m->changed > 6 || m->leg[0] < 0) continue;
         for (int b = 0; b < 2; b++) {
+            if (plant.frame==frame && (m->changed!=frame || b!=m->cur)) continue;
             if (b && !m->copy) continue;
             uintptr_t pal = m->palette + (b ? m->copy : 0);
             float first[12];

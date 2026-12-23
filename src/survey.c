@@ -888,7 +888,7 @@ void runtime_survey_tick(uint64_t frame) {
     sound_update(actor,frame);
     if (!lonk_paused && actor) rv.cleanup=0;
     int recording = !rec_off && stalker_count;
-    if (actor && (body_once || body_every || surf.pose || surf.recover>0 || lonk_climb || sneak_release > 0 || duel_bow || lonk_bow || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
+    if (actor && (body_once || body_every || edge.fading || surf.pose || surf.recover>0 || lonk_climb || sneak_release > 0 || duel_bow || lonk_bow || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
         static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
         uintptr_t gm = (uintptr_t)game_fn(0xba8854, w_model, 5);
         if (gm) body_track(actor, gm, frame);

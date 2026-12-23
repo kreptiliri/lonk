@@ -1040,7 +1040,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #if defined(TOTK_GAME_V143)
     float travel_speed=hypotf(pvx,pvz);
     int track=travel_speed>2 && travel_speed<40 && !surf.forced && !surf.request;
-    if (board_step(player,all,p,track?pvx/travel_speed:fx,track?pvz/travel_speed:fz,changed || moved_p>2 || fabsf(bow_dy)>2 || lonk_test_land>0 || escort || travel.sail || travel.ride ||
+    if (board_step(frame,player,all,p,track?pvx/travel_speed:fx,track?pvz/travel_speed:fz,changed || moved_p>2 || fabsf(bow_dy)>2 || lonk_test_land>0 || escort || travel.sail || travel.ride ||
                    rv.phase || ground_mode!=GROUND_TERRAIN)) {
         face[0]=sinf(surf.yaw);
         face[1]=cosf(surf.yaw);
@@ -3045,11 +3045,17 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     if (wl.low && special<0 && !pushed_left && !lonk_emote_left && grounded_low && !lonk_sneak) move_gait=GAIT_LOW;
     /* A selector change reaches the drawn feet two updates later. Lead only
        the pose, leaving contact, velocity and IK on the actual crossing. */
+    glide_target=move_gait>=GAIT_IDLE && move_gait<=GAIT_DASH ? move_gait : GAIT_IDLE;
+    glide_remaining=flying && vy<0 && !touchdown ? fmaxf(0,(flight_y-floor_y)/-vy) : -1;
     int feet_ready=touchdown || (flying && vy<0 && flight_y-floor_y<=-2*vy*lonk_dt);
-    pouch_gait(flying ? (feet_ready ? move_gait : GAIT_GLIDE) : special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? GAIT_FALL : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
+    int requested = flying ? (feet_ready ? move_gait : GAIT_GLIDE) : special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? GAIT_FALL : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
                lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_armed && lonk_v < 0.5f ? GAIT_SWING :
-               move_gait,
-               pushed_left ? fmaxf(lonk_v, lonk_speed) : lonk_v);   /* (his legs go at the speed he's at, getting up to it too) */
+               move_gait;
+    float playback = pushed_left ? fmaxf(lonk_v, lonk_speed) : lonk_v;
+    if (!relocated && !discontinuity && !pushed_left)
+        playback=guard_stride(frame,&requested,mx,mz,aim_x,aim_z,playback);
+    else guard_motion=(struct guard_motion){0};
+    pouch_gait(requested,playback,frame);
 #endif
     int match_facing = buddy_face && (lonk_speed < 0.8f || settling ||
                                      (moved <= 0.001f && !lonk_air && !lonk_climb && !lonk_swim));
@@ -3689,11 +3695,23 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
            cut it's read off his drawn body (the frame before, so the old clip's for sure) */
         {
             static int pop_gait = -1, pop_wait, pop_into;
+            static uint32_t pop_owner;
+            static uintptr_t pop_model;
             static float pop_rel[2][3]; static uint64_t pop_rel_at[2];
             float wb[3], ap[3], cl[3]; int from;
+            if (pop_owner!=edge.id || pop_rel_at[1]+1!=frame) {
+                pop_wait=0;
+                pop_gait=-1;
+                pop_rel_at[1]=0;
+                pop_owner=edge.id;
+            }
             if (read_mem(stalkers[i].actor + ACTOR_POS, ap, sizeof ap)) {
                 for (int r = 0; r < 3; r++) cl[r] = 10 * floorf(ap[r] / 10);
-                if (body_bone(1, 12, cl, frame, wb, &from)) {
+                if (body_bone(1, 12, cl, frame, wb, &from) && body_models[1][from].changed+1==frame && edge.actor==stalkers[i].actor) {
+                    if (pop_model!=body_models[1][from].model) {
+                        pop_rel_at[1]=0; pop_wait=0; pop_gait=-1;
+                        pop_model=body_models[1][from].model;
+                    }
                     memcpy(pop_rel[0], pop_rel[1], sizeof pop_rel[0]); pop_rel_at[0] = pop_rel_at[1];
                     for (int r = 0; r < 3; r++) pop_rel[1][r] = wb[r] - ap[r];
                     pop_rel_at[1] = frame;
@@ -3701,9 +3719,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             }
             int climbing = lonk_gait == GAIT_CLIMB;
             if (pop_gait >= 0 && (pop_gait == GAIT_CLIMB) != climbing && lonk_pop_frames >= 0) { pop_wait = lonk_pop_frames; pop_into = climbing;   /* (counted from here: measured, +1 was a frame late) */ }
+            /* A supported exit already blends the root in the body slot. */
+            if (pop_gait==GAIT_CLIMB && !climbing && edge.fading) pop_wait=0;
             pop_gait = lonk_gait;
             const float *pr = pop_rel[0];
-            if (pop_wait && !--pop_wait && pop_rel_at[0] + 3 > frame && hypotf(pr[0], pr[2]) < 0.5f && pr[1] > 0.4f && pr[1] < 1.2f) {   /* (a sane read: on his actor, not from before a jump) */
+            if (pop_wait && !--pop_wait && pop_rel_at[1]==frame && pop_rel_at[0]+1==frame && hypotf(pr[0], pr[2]) < 0.5f && pr[1] > 0.4f && pr[1] < 1.2f) {   /* (a sane read: on his actor, not from before a jump) */
                 static const float rel_of[2][3] = {{0, 0.98f, 0.09f}, {-0.06f, 0.67f, -0.11f}};   /* (standing, climbing: right, up, forward) */
                 const float *q = rel_of[pop_into];
                 float after[3] = {q[0] * hz + q[2] * hx, q[1], -q[0] * hx + q[2] * hz};
@@ -3887,7 +3907,7 @@ static int board_command(const char *all) {
     }
     return cmd;
 }
-static int board_step(uintptr_t player,const char *all,const float *p,float fx,float fz,int cancel) {
+static int board_step(uint64_t frame,uintptr_t player,const char *all,const float *p,float fx,float fz,int cancel) {
     int request=surf.request;
     surf.request=0;
     int cmd=board_command(all);
@@ -3978,7 +3998,7 @@ static int board_step(uintptr_t player,const char *all,const float *p,float fx,f
     surf.previous=cmd;
     if (pose!=surf.pose) surf.age=0;
     surf.pose=pose;
-    pouch_gait(GAIT_SURF,0);
+    pouch_gait(GAIT_SURF,0,frame);
     /* Smooth the support frame independently of collision impulses. */
     float *n=surf.plane;
     for (int k=0;k<3;k++) n[k]+=(surf.up[k]-n[k])*fminf(1,dt*12);

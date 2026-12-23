@@ -752,7 +752,109 @@ static int lonk_arm_fused;   /* your weapon in hand is fused (your Link's own Is
 enum { MAD_GIFT, MAD_EAT, MAD_SILLY, MAD_KINDS };   /* one in three each (tested) */
 static const char *const mad_names[MAD_KINDS] = {"gift", "eat", "silly"};
 static int lonk_mad_force = -1;
-static void pouch_gait(int gait, float speed) {
+/* Match guard playback to the displacement left after steering and braking.
+   The selector's right axis is (-forward.z, forward.x). */
+static float guard_stride(uint64_t frame, int *gait, float mx, float mz, float fx, float fz, float speed) {
+    struct guard_motion *g=&guard_motion;
+    float dt=lonk_dt, d=hypotf(mx,mz);
+    if (*gait<GAIT_LOCK || *gait>GAIT_RIGHT || !lonk_twin || !lonk_armed || !lonk_shield ||
+        lonk_bow || lonk_air || lonk_swim || lonk_climb || dry_weight<1 || surf.pose ||
+        !(dt>.002f && dt<=.06f && d<2 && fabsf(hypotf(fx,fz)-1)<.01f)) {
+        *g=(struct guard_motion){0};
+        return speed;
+    }
+    if (g->frame+1!=frame) *g=(struct guard_motion){0};
+    g->still=d<.001f || d<dt*.2f ? g->still+dt : 0;
+    if (g->still>=.033f) *gait=GAIT_LOCK;
+    float forward=(*gait==GAIT_ADVANCE)-(*gait==GAIT_RETREAT);
+    float right=(*gait==GAIT_RIGHT)-(*gait==GAIT_LEFT);
+    g->dx=forward*fx-right*fz; g->dz=forward*fz+right*fx;
+    float v=fmaxf(0,(g->dx*mx+g->dz*mz)/dt);
+    g->speed=g->gait!=*gait || v<=g->speed ? v : v+(g->speed-v)*expf(-dt/.045f);
+    g->gait=*gait; g->frame=frame;
+    return g->speed;
+}
+/* The v143 body slot blends joints before attachments, skinning and effects.
+   The inner selector normally replaces the command fade with a zero-length
+   cut on its first evaluation. Preserve that evaluation's fade only. */
+struct pose_fade {
+    float progress, curve, inverse_frames, weight;
+    uint8_t flags;
+};
+static struct pose_edge {
+    uintptr_t actor, slot;
+    uint32_t id;
+    unsigned teleports;
+    uint64_t frame;
+    int gait, restore, fading;
+    float duration;
+} edge;
+static float glide_remaining;
+static int glide_target;
+static float pose_duration(int before,int after,float dt) {
+    if (!(dt>.002f && dt<=.06f) || before==after || before<0 || surf.pose || lonk_swim ||
+        dry_weight<1 || lonk_pose>=0 || lonk_dive || lonk_bow) return 0;
+    if (after==GAIT_FINISH && before==GAIT_WINDUP_L && !lonk_air && lonk_armed && lonk_v<.3f) return 4.5f;
+    if (after==GAIT_HEAVY_SLAM && before==GAIT_HEAVY_SPIN && !lonk_air && lonk_armed && lonk_v<.3f) return 6;
+    if (lonk_armed || lonk_shield) return 0;
+    if (after==GAIT_GLIDE && (before<=GAIT_DASH || before==GAIT_FALL || before==GAIT_JUMP)) return 10.5f;
+    if (before==GAIT_GLIDE && after<=GAIT_DASH && glide_remaining>0)
+        return fminf(10.5f,30*glide_remaining);
+    if (before==GAIT_CLIMB && after<=GAIT_DASH && !lonk_air && !lonk_climb) return 5;
+    if (before==GAIT_FALL && after<=GAIT_DASH && !lonk_air) return 4;
+    return 0;
+}
+static int pose_read(uintptr_t slot,struct pose_fade *f) {
+    return read_mem(slot+0x180,f,17) && f->progress>=0 && f->progress<=1 &&
+           f->curve>=0 && f->curve<=1 && f->weight>=0 && f->weight<=1 &&
+           f->inverse_frames>=0 && f->inverse_frames<=30;
+}
+static void pose_edge(uintptr_t actor,uintptr_t slot,uint64_t frame,int shown,int accepted) {
+    uint32_t id=fuse_key(actor+0x390);
+    uint8_t flags;
+    uintptr_t as=anim_state(actor);
+    if (!id || !slot || !as || read_ptr(slot+0x90)!=as || !read_mem(slot+0xc9,&flags,1)) {
+        edge=(struct pose_edge){0};
+        return;
+    }
+    int same=edge.actor==actor && edge.id==id && edge.slot==slot;
+    if (same && edge.restore && (flags&16)) {
+        flags&=~16;
+        write_mem(slot+0xc9,&flags,1);
+    }
+    int valid=same && edge.frame+1==frame && edge.teleports==lonk_teleports && accepted;
+    int before=valid ? edge.gait : -1;
+    float prior=edge.duration;
+    int continuing=before==shown && edge.fading && lonk_dt>.002f && lonk_dt<=.06f;
+    float duration=pose_duration(before,shown,lonk_dt);
+    int interrupt=same && edge.fading && !continuing && !duration && accepted;
+    edge=(struct pose_edge){.actor=actor,.slot=slot,.id=id,.frame=frame,.teleports=lonk_teleports,
+                            .gait=accepted?shown:-1};
+    if (!duration && !interrupt && !continuing) return;
+    struct pose_fade fade;
+    if (!pose_read(slot,&fade)) return;
+    if (continuing) {
+        edge.fading=fade.progress<1;
+        edge.duration=prior;
+        return;
+    }
+    if (interrupt) {
+        /* A new command owns its own fade. */
+        if (shown<GAIT_HOP_L && shown!=GAIT_JUMP && shown!=GAIT_EQUIP && !lonk_body_emote && fade.progress<1 && fabsf(fade.inverse_frames*prior-1)<.001f) {
+            fade=(struct pose_fade){1,1,0,1,fade.flags&~3};
+            write_mem(slot+0x180,&fade,17);
+        }
+        return;
+    }
+    if (duration<=1 || (flags&16)) return;
+    flags|=16;
+    if (!write_mem(slot+0xc9,&flags,1)) return;
+    edge.restore=1;
+    fade=(struct pose_fade){0,0,1/duration,0,fade.flags|3};
+    edge.fading=write_mem(slot+0x180,&fade,17);
+    edge.duration=duration;
+}
+static void pouch_gait(int gait, float speed, uint64_t frame) {
     /* PauseMenuWait starts with a selector on the int HoldAnimationType; the mod points its cases 2 to 5 at the run, sprint,
        the cooking "great meal" celebration (his party) and his fall; 0 is the plain idle, which shivers, sweats or pants by
        itself where you are. Only that int: the game sets Temperature and Stamina every frame from where you are (the
@@ -795,6 +897,12 @@ static void pouch_gait(int gait, float speed) {
         [GAIT_YUCK] = "EatBizarre", [GAIT_JUMP] = "EatTooHard", [GAIT_SURPRISE] = "Drink", [GAIT_SULK] = "UseFairy", [GAIT_LOOKUP] = "UseEnergyMaterial"};
     struct { const char *name; uint64_t zero; } h_key = {"HoldAnimationType", 0}, u_key = {"UseItem", 0};
     int waiting = 0;
+    int requested_gait=gait;
+    /* Lead the visual selector only. Keep the public gait and contact
+       timing on the physical crossing, including the two-update lead. */
+    if (gait==GAIT_GLIDE && glide_remaining>0 && glide_remaining<.36f &&
+        edge.frame+1==frame && edge.teleports==lonk_teleports && lonk_pose<0 &&
+        !lonk_armed && !lonk_shield && !lonk_bow && dry_weight==1) gait=glide_target;
     for (unsigned i = 0; i < stalker_count; i++) {
         if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
         uintptr_t actor = stalkers[i].actor, as = anim_state(actor), bb = as ? read_ptr(as + 0x40) : 0, vt = bb ? read_ptr(bb) : 0;
@@ -971,7 +1079,7 @@ static void pouch_gait(int gait, float speed) {
             ((void (*)(uintptr_t, const void *, float))set_float)(bb, &t_key, isfinite(lonk_grade_force) ? lonk_grade_force : lonk_grade);
         }
         ((void (*)(uintptr_t, const void *, const char *))set_string)(bb, &k_key, lonk_arm_kind);
-        if (gait != lonk_gait && !waiting) fprintf(stderr, "[survey] gait: %s\n", gait_names[gait]);
+        if (requested_gait != lonk_gait && !waiting) fprintf(stderr, "[survey] gait: %s\n", gait_names[requested_gait]);
         /* the rate Link's own tree plays them at (its frame controllers: walk 0.9, run 1.5, sprint 1.75), scaled by how fast he goes
            against Link's own speeds; matching his steps to the ground instead came out at 1.1 to 1.2, which looked a bit
            slow. Everything else at 1, as in the Player's tree (the take-off too: Nml_Wait_Jump has no frame controller) */
@@ -1012,8 +1120,9 @@ static void pouch_gait(int gait, float speed) {
         if (shown == GAIT_SCURRY) rate = fminf(1.6f, fmaxf(0.7f, speed / 3.0f));
         if (shown == GAIT_FALL && lonk_dive) rate = 1.85f;
         memcpy((void *)(body + 0xd0), &rate, sizeof rate);
+        pose_edge(actor,body,frame,shown,!waiting && (!emote_cmd || shown==GAIT_JUMP));
         lonk_rate = rate;
         lonk_body = body; lonk_body_emote = emote_cmd;
     }
-    if (!waiting) lonk_gait = gait;
+    if (!waiting) lonk_gait = requested_gait;
 }

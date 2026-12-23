@@ -1106,4 +1106,4 @@ apply:
         }
     }
 }
-static int board_step(uintptr_t,const char *,const float *,float,float,int);
+static int board_step(uint64_t,uintptr_t,const char *,const float *,float,float,int);

@@ -1290,6 +1290,9 @@ static void lonk_reset_motion(void) {
     lost = inside_ticks = lonk_parts_inside = lonk_blocked = lonk_no_gain = lonk_you_moved = 0;
     for (int k = 0; k < 3; k++) { lonk_last_solid[k] = NAN; lonk_pop[k] = 0; }
 #if defined(TOTK_GAME_V143)
+    edge.gait=-1;
+    plant=(struct guard_foot){0};
+    guard_motion=(struct guard_motion){0};
     contact = drawn_contact = (struct contact_pose){0};
     fik_drop = fik_dy[0] = fik_dy[1] = 0;
     for (int i = 0; i < 2; i++) { fik_n[i][0] = fik_n[i][2] = 0; fik_n[i][1] = 1; }
