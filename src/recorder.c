@@ -1121,9 +1121,11 @@ static void obs_sim_take(struct sim_frame *s, const struct rec_frame *r, uintptr
             float len = hypotf(rot[2], rot[8]);
             if (isfinite(len) && len > .1f) { e.face[0] = rot[2] / len; e.face[1] = rot[8] / len; }
         }
-        for (unsigned j = 0; prev && j < prev->enemy_count; j++)
-            if (prev->enemies[j].id == e.id && s->dt > 0)
-                for (int k = 0; k < 3; k++) e.vel[k] = (e.pos[k] - prev->enemies[j].pos[k]) / s->dt;
+        if (prev && prev->frame + 1 == s->frame && s->dt > 0) for (unsigned j = 0; j < prev->enemy_count; j++)
+            if (prev->enemies[j].id == e.id) {
+                float dx = e.pos[0] - prev->enemies[j].pos[0], dy = e.pos[1] - prev->enemies[j].pos[1], dz = e.pos[2] - prev->enemies[j].pos[2];
+                if (dx*dx + dy*dy + dz*dz <= 25.f) { e.vel[0] = dx / s->dt; e.vel[1] = dy / s->dt; e.vel[2] = dz / s->dt; }
+            }
         anim_cmds(t->actor, e.anim, sizeof e.anim);
         uintptr_t table = read_ptr(t->actor + V143_ACTOR_COMP_TBL);
         obs_sim_attack(&e, t->actor, table);

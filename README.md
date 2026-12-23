@@ -87,8 +87,9 @@ While he's following you he watches you too.
 
 ## Where he's going
 
-I'd like to give him a paraglider of his own. I've got the clips for riding pillion now too.
-Keeping him in the right spot behind you on a moving horse is the part I still want to see in play.
+I'd like to give him a paraglider canopy of his own and a perch on larger Zonai builds. Riding
+pillion behind you on a horse is now working in play, anchored to your saddle with hands-free
+passenger poses and dry-ground dismounts (`survey lonk pillion off` returns to trailing on foot).
 
 ## What I built
 

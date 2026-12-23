@@ -899,7 +899,8 @@ struct pillion_state {
 static struct pillion_state pillion;
 static int pillion_riding(void) { return pillion.active; }
 
-/* lonkmod63, selector 178. Use the no-rein clips through straight canter. */
+/* lonkmod63, selector 178. Keep hands-free no-rein riding on straight gallops
+   so the passenger never crouches or reaches phantom reins into Link's back. */
 static float pillion_pose_temp(int gear, int curve, int dismount) {
     if (dismount == 1) return 3099;  /* left */
     if (dismount == 2) return 3100;  /* right */
@@ -907,8 +908,8 @@ static float pillion_pose_temp(int gear, int curve, int dismount) {
     if (gear <= 0) return 3090;
     if (gear == 1) return 3091;
     if (gear == 2) return curve < 0 ? 3095 : curve > 0 ? 3096 : 3092;
-    if (gear == 3) return curve < 0 ? 3097 : curve > 0 ? 3098 : 3093;
-    return 3094;
+    if (gear >= 3 && curve != 0) return curve < 0 ? 3097 : 3098;
+    return 3092;
 }
 static void pouch_gait(int gait, float speed, uint64_t frame) {
     /* PauseMenuWait starts with a selector on the int HoldAnimationType; the mod points its cases 2 to 5 at the run, sprint,
@@ -1035,8 +1036,9 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
         if (seated) {
             struct { const char *name; uint64_t zero; } t_key = {"Temperature", 0};
             ((void (*)(uintptr_t, const void *, float))set_float)(bb, &t_key, pillion.pose);
-            /* Start the one-shot at frame zero, independent of the riding loop. */
-            if (pillion.dismount > 0 && pillion.pose != prior_seat && !emote_cmd) {
+            /* Start fresh on first mount (avoids standing->seated root dip) and on dismount. */
+            if (((pillion.active && prior_seat == 0) ||
+                 (pillion.dismount > 0 && pillion.pose != prior_seat)) && !emote_cmd) {
                 anim_command(actor, "Lift", body_slot);
                 anim_command(actor, "PauseMenuWait", body_slot);
             }
@@ -1203,6 +1205,8 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
         if (shown == GAIT_CREEP) rate = fminf(1.3f, fmaxf(0.5f, speed * 0.8f / 1.5f));
         if (shown == GAIT_SCURRY) rate = fminf(1.6f, fmaxf(0.7f, speed / 3.0f));
         if (shown == GAIT_FALL && lonk_dive) rate = 1.85f;
+        if (pillion.active && !pillion.dismount && pillion.gear >= 3 && !pillion.curve)
+            rate = pillion.gear >= 4 ? 1.40f : 1.20f;
         memcpy((void *)(body + 0xd0), &rate, sizeof rate);
         pose_edge(actor,body,frame,shown,!waiting && (!emote_cmd || shown==GAIT_JUMP));
         lonk_rate = rate;

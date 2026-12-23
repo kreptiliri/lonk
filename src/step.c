@@ -25,7 +25,11 @@ static struct travel_input travel_read(const char *s) {
         if (slot_is(s,"HorseCall") || slot_is(s,"CallComeon")) t.whistle=1;
         if (slot_is(s,"RideonWaitHorse") || slot_is(s,"RideonAboveHorse") || slot_is(s,"RideonRunHorse") ||
             slot_is(s,"HorseWait") || slot_is(s,"HorseRun_Back") || slot_is(s,"HorseRun_Gear1") ||
-            slot_is(s,"HorseRun_Gear2") || slot_is(s,"HorseRun_Gear3") || slot_is(s,"HorseRun_Gear4")) t.ride=1;
+            slot_is(s,"HorseRun_Gear2") || slot_is(s,"HorseRun_Gear3") || slot_is(s,"HorseRun_Gear4") ||
+            slot_is(s,"HorseRun_GearTop") || slot_is(s,"Horse_Move_Gear_0_Go") ||
+            slot_is(s,"Horse_Move_Gear_1_Go") || slot_is(s,"Horse_Move_Gear_2_Go") ||
+            slot_is(s,"Horse_Move_Gear_3_Go") || slot_is(s,"Horse_Move_Gear_Top") ||
+            slot_is(s,"Horse_Courbette") || slot_is(s,"JumpHorseRide") || slot_is(s,"JumpWaitHorseRide")) t.ride=1;
         if (slot_is(s,"VehicleRideon") || slot_is(s,"VehicleDrive")) t.ride=2;
         if (i<2) {
             if (slot_is(s,"WeaponThrowCatch") || slot_is(s,"WeaponThrowCatchLower")) t.throwing=THROW_CATCH;
@@ -1169,24 +1173,43 @@ static void soul_interrupt(void) {
     soul.left=soul.idle=0;
 }
 
+static int is_horse_name(const char *name) {
+    return !strncmp(name,"GameRomHorse",12) ||
+           (!strncmp(name,"Horse_",6) && strncmp(name,"Horse_Link_Mane",15));
+}
+
 static int pillion_track(const struct step_ctx *ctx,uintptr_t mount,uint32_t id) {
     const float *p=ctx->p;
     float pos[3], rot[9], up[3], fwd[3];
     if (!read_mem(mount+ACTOR_POS,pos,sizeof pos) || !valid_xyz(pos) ||
-        wl_dist(pos,p)>2 || fabsf(pos[1]-p[1])>3 ||
+        wl_dist(pos,p)>2 || fabsf(pos[1]-p[1])>3 || p[1]-pos[1]<1.2f ||
         !read_mem(mount+ACTOR_ROT,rot,sizeof rot) || !pillion_basis(rot,up,fwd) ||
         !coop_id(mount,id)) return 0;
 
-    float yaw=atan2f(fwd[0],fwd[2]), yaw_rate=0;
-    int continuous=pillion.active && pillion.has_prev && !ctx->discontinuity;
-    if (continuous) yaw_rate=remainderf(yaw-atan2f(face[0],face[1]),6.2831853f)/lonk_dt;
-    for (int i=0;i<3;i++) {
-        pillion.mount_vel[i]=continuous ? (pos[i]-pillion.mount_prev[i])/lonk_dt : 0;
-        pillion.mount_prev[i]=pos[i];
+    float yaw=atan2f(fwd[0],fwd[2]), yaw_rate=0, step[3]={0};
+    int continuous=pillion.active && pillion.has_prev;
+    if (continuous) {
+        for (int i=0;i<3;i++) step[i]=p[i]-pillion.mount_prev[i];
+        if (hypotf(hypotf(step[0],step[1]),step[2])>3.0f) {
+            continuous=0;
+            step[0]=step[1]=step[2]=0;
+        }
     }
-    float speed=hypotf(pillion.mount_vel[0],pillion.mount_vel[2]);
+    /* Lead by one full rendered frame (survey_force lands on frame+1), even across
+       wall-clock stutters where the game still advances one fixed horse step. */
+    float dt_lead=fminf(lonk_dt,.05f);
+    float dt_speed=fminf(lonk_dt,1.f/28);
+    if (continuous) yaw_rate=remainderf(yaw-atan2f(face[0],face[1]),6.2831853f)/dt_speed;
+    for (int i=0;i<3;i++) {
+        pillion.mount_vel[i]=continuous ? step[i]/dt_lead : 0;
+        pillion.mount_prev[i]=p[i];
+    }
+    float speed=continuous ? hypotf(step[0],step[2])/dt_speed : 0;
     pillion_classify_motion(speed,yaw_rate,&pillion.gear,&pillion.curve);
-    pillion_saddle_pose(pos,rot,pillion.mount_vel,lonk_dt,.65f,.35f,lonk_anchor,&yaw);
+    /* Anchor to Link's live saddle root (ctx->p) along the horse's basis and
+       lift slightly onto the croup while moving so hips clear the horse's back. */
+    float up_off=pillion.gear ? .10f : .04f;
+    pillion_saddle_pose(p,rot,pillion.mount_vel,dt_lead,.60f,up_off,lonk_anchor,&yaw);
     face[0]=sinf(yaw); face[1]=cosf(yaw);
     pillion.mount=mount; pillion.mount_id=id;
     pillion.miss=0;
@@ -1209,10 +1232,40 @@ static int pillion_sample(const struct step_ctx *ctx) {
     ray_layers=0xfffcffff00000003ull;
     uintptr_t mount=ray_cast(from,to,hit,NULL) ? ray_hit_actor() : 0;
     ray_layers=saved;
-    uint32_t id;
+    uint32_t id=0;
     char name[64];
-    return mount && mount!=ctx->player && read_mem(mount+0x10,&id,sizeof id) &&
-           actor_name_at(mount,name) && !strncmp(name,"Horse_",6) && pillion_track(ctx,mount,id);
+    if (mount && mount!=ctx->player && read_mem(mount+0x10,&id,sizeof id) && id &&
+        actor_name_at(mount,name) && is_horse_name(name) && pillion_track(ctx,mount,id))
+        return 1;
+#ifndef LONK_TEST_HOST
+    /* Raycasts can miss or hit Link's own mane proxy. Fall back to the live
+       actor tree once every few frames while looking for a mount. */
+    static uint64_t last_tree;
+    if (ctx->frame >= last_tree + 6 || ctx->frame < last_tree) {
+        last_tree = ctx->frame;
+        uintptr_t root = fuse_root(ctx->player + 0x390), stack[256], best = 0;
+        uint32_t best_id = 0;
+        float best_d = 2.0f;
+        unsigned sp = 0, seen = 0;
+        if (root) stack[sp++] = root;
+        while (sp && seen < 30000) {
+            uintptr_t nd = stack[--sp]; seen++;
+            uintptr_t c0 = fuse_node_ok(read_ptr(nd)), c1 = fuse_node_ok(read_ptr(nd + 8));
+            if (c0 && sp < 255) stack[sp++] = c0;
+            if (c1 && sp < 255) stack[sp++] = c1;
+            uintptr_t a = nd - 0x390;
+            float q[3];
+            uint32_t aid = 0;
+            if (a == ctx->player || !read_mem(a + ACTOR_POS, q, sizeof q) || !valid_xyz(q)) continue;
+            float d = wl_dist(q, p);
+            if (d > best_d || fabsf(q[1] - p[1]) > 3.0f) continue;
+            if (!actor_name_at(a, name) || !is_horse_name(name) || !read_mem(a + 0x10, &aid, sizeof aid) || !aid) continue;
+            best = a; best_id = aid; best_d = d;
+        }
+        if (best && pillion_track(ctx, best, best_id)) return 1;
+    }
+#endif
+    return 0;
 }
 
 static int pillion_step(const struct step_ctx *ctx,int allowed) {

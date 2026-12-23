@@ -205,7 +205,10 @@ With that change `lonkmod63` spawned cleanly with 433 nodes. I kept nodes `0..40
 the same `.baev`, and gave the `Temperature` selector 29 more choices pointing at the new nodes.
 Seventeen are for a spear (`3070–3086`). The other twelve are for riding pillion (`3090–3101`),
 from sitting still with his hands off the reins to leaning into turns and getting off three ways.
-I tried the first clip of each set on `PauseMenuWait`. Riding behind you still needs a test on a moving horse.
+On a live `GameRomHorse*` mount, the horse's ground-level `ACTOR_POS` shifts nearly a metre against
+the animated saddle during gallop, so pillion anchors directly to Link's live saddle root along the
+horse's basis with a stutter-proof one-frame lead and keeps straight gallops on the upright
+hands-free `A_Pose_Horse_No_Rein_Gear_2` clip (`3092`) scaled up in rate.
 
 ## Dressing him
 
