@@ -1,18 +1,16 @@
 # Lonk
 
-**Hyrule's a little less lonely when there are two of you.**
-
 Lonk is an AI second Link for *Tears of the Kingdom*. He sprints, climbs, swims, and shield-surfs
 beside you, hops onto the back of your horse, fights packs with swords, spears, and bows, drops you
-a hot seared steak when you're down to your last hearts, photobombs your selfies — and if you swing
-at him twice, puts on the Yiga set and hunts you down.
+a hot seared steak when you're down to your last hearts, and photobombs your selfies. Swing at him
+twice and he puts on the Yiga set and hunts you down.
 
 > Single-player companion & rival mod built for Apple silicon Macs on top of [MacNativeGames](https://github.com/ly05010419/MacNativeGames) (you supply your own 1.4.3 dump). Jump to [Trying it](#trying-it) or read [how he works](docs/how-it-works.md).
 
 ## What he actually does
 
-- **Your twin — without breaking your `+` menu.** Cloned into his own actor (`zzLonkActor`) so the
-  inventory Link stays stock. Mirrors your armor, dyes, weapons, bows, shields, and physical fuses —
+- **Your twin, without breaking your `+` menu.** Cloned into his own actor (`zzLonkActor`) so the
+  inventory Link stays stock. Mirrors your armor, dyes, weapons, bows, shields, and physical fuses,
   or wears any of 24 outfits of his own while still matching your gear.
 - **Goes everywhere you go.** Runs, sprints, climbs cliffs, swims, glides in formation, ducks through
   low passages, matches sky low-gravity jumps, and [shield-surfs](docs/how-it-works.md#shield-surfing)
@@ -25,13 +23,13 @@ at him twice, puts on the Yiga set and hunts you down.
   flanks behind it; charge a 2H spin or throw a Bomb Flower and he gives you room while covering with
   arrows.
 - **Battlefield Medic.** Drop to four hearts or less and he breaks off combat to bring you one of
-  eight roasted meals on flat, dry ground — saving the best feasts for emergencies.
+  eight roasted meals on flat, dry ground, saving the best feasts for emergencies.
 - **Rivalries, duels & personality.** Hold ZL in a duel to lock on, block, and parry (lethal on
   Auto; use `survey lonk ff off` to spar). Provoke him twice in 4 s for **Nemesis**, or whistle to
   call truce. Outside combat he whistles back, blocks friendly pokes with an unimpressed stare,
   chills by campfires, celebrates final blows, and cycles three poses for your camera.
 
-Turn **Brain** on and he improvises — sticking with you on the road and messing around when you stop.
+Turn **Brain** on and he improvises, sticking with you on the road and messing around when you stop.
 
 | Mood | What he does |
 |---|---|
@@ -52,7 +50,7 @@ A visible paraglider canopy of his own and a deck perch on larger Zonai builds.
 
 ## What's in this repo
 
-Runtime C sources, the integration patch, mod builder, and tools — zero game assets included.
+Runtime C sources, the integration patch, mod builder, and tools. Zero game assets included.
 
 - [src/](src/): the C runtime ([Runtime layout](#runtime-layout)).
 - `patches/lonk.patch` & `patches/BASE_COMMIT`: ordered includes in `world_survey.c` and v1.4.3 addresses in `game_version.h`.
@@ -110,7 +108,7 @@ Launch the game (60 fps) and floating HUD together with [play.sh](tools/play.sh)
 ./tools/play.sh --app "$app" --profile "$profile" --mod "$scratch/mod"
 ```
 
-Load your save, click **Spawn twin**, then **Buddy** (or **Fight**). Friendly fire starts on **Auto** —
+Load your save, click **Spawn twin**, then **Buddy** (or **Fight**). Friendly fire starts on **Auto**;
 click **Off** before practicing a duel. Add `--obs` to record, `--no-panel` to skip the HUD,
 `--plugin "$scratch/lonk.dylib"` for hot reload, or `--dry-run` to preview the command.
 
