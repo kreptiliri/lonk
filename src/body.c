@@ -455,6 +455,68 @@ static void shore_support(int wet, int supported) {
         dry_weight = fminf(1, dry_weight + lonk_dt/.12f);
     }
 }
+/* The animation module follows body.c in the unity build. */
+static int pillion_riding(void);
+
+/* ACTOR_ROT is row-major with right, up and forward in its columns.
+   Reject reflections, shear and a vertical heading before deriving yaw. */
+static int pillion_basis(const float rot[9], float up[3], float fwd[3]) {
+    if (!rot) return 0;
+    float right[3], cross[3];
+    for (int i = 0; i < 3; i++) {
+        right[i] = rot[3*i];
+        up[i] = rot[3*i+1];
+        fwd[i] = rot[3*i+2];
+    }
+    float len2 = photo_dot(fwd, fwd);
+    if (!(fabsf(len2 - 1) < .01f && fabsf(photo_dot(right, right) - 1) < .01f &&
+          fabsf(photo_dot(up, up) - 1) < .01f && fabsf(photo_dot(right, up)) < .01f &&
+          fabsf(photo_dot(right, fwd)) < .01f && fabsf(photo_dot(up, fwd)) < .01f &&
+          hypotf(fwd[0], fwd[2]) > .01f)) return 0;
+    photo_cross(fwd, right, cross);
+    if (photo_dot(cross, up) <= 0) return 0;
+    float up_len = sqrtf(photo_dot(cross, cross)), fwd_len = sqrtf(len2);
+    for (int i = 0; i < 3; i++) {
+        up[i] = cross[i] / up_len;
+        fwd[i] /= fwd_len;
+    }
+    return 1;
+}
+
+static void __attribute__((unused)) pillion_saddle_pose(const float mount_pos[3], const float mount_rot[9],
+        const float mount_vel[3], float dt, float back_offset, float up_offset, float out_pos[3], float *out_yaw) {
+    float up[3], fwd[3];
+    if (!pillion_basis(mount_rot, up, fwd)) {
+        up[0] = up[2] = fwd[0] = fwd[1] = 0;
+        up[1] = fwd[2] = 1;
+    }
+    float back = isfinite(back_offset) && back_offset > 0 ? fmaxf(.60f, back_offset) : .65f;
+    float height = isfinite(up_offset) ? up_offset : 0;
+    /* Predict the saddle first. Clearance is relative to that same frame. */
+    float lead = 0;
+    if (mount_vel && isfinite(dt) && dt > 0) {
+        double speed = hypot(hypot(mount_vel[0], mount_vel[1]), mount_vel[2]);
+        if (isfinite(speed)) lead = fminf(dt, .05f) * (speed > 25 ? 25 / speed : 1);
+    }
+    for (int i = 0; i < 3; i++) {
+        float origin = isfinite(mount_pos[i]) ? mount_pos[i] : 0;
+        if (lead > 0) origin += lead * mount_vel[i];
+        out_pos[i] = origin + height * up[i] - back * fwd[i];
+    }
+    *out_yaw = atan2f(fwd[0], fwd[2]);
+}
+
+/* A bad sample yields a neutral seat until the next motion estimate. */
+static int __attribute__((unused)) pillion_classify_motion(float speed, float yaw_rate, int *out_gear, int *out_curve) {
+    if (!isfinite(speed) || !isfinite(yaw_rate)) {
+        *out_gear = *out_curve = 0;
+        return 0;
+    }
+    *out_gear = speed < .5f ? 0 : speed < 4 ? 1 : speed < 8.5f ? 2 : speed < 13 ? 3 : 4;
+    *out_curve = yaw_rate < -.45f ? -1 : yaw_rate > .45f ? 1 : 0;
+    return 1;
+}
+
 /* The deck owns both feet until dismount. No retained actor pointers across reloads. */
 enum { BOARD_ON=3056, BOARD_MOVING, BOARD_WAIT, BOARD_GO, BOARD_RIGHT, BOARD_LEFT,
        BOARD_BRAKE, BOARD_SPIN, BOARD_JUMP, BOARD_FALL, BOARD_LOOP, BOARD_LAND, BOARD_OFF, BOARD_HIT };
@@ -467,7 +529,7 @@ static struct surf_state {
 } surf;
 static void foot_ik(uintptr_t him, uint64_t frame, int posing) {   /* (posing: a loop played where he stands) */
     float pos[3];
-    if (surf.pose) {
+    if (surf.pose || pillion_riding()) {
         fik_drop=fik_dy[0]=fik_dy[1]=0;
         for (int i=0;i<2;i++) {
             fik_n[i][0]=fik_n[i][2]=0;
@@ -857,6 +919,7 @@ static int obs_ray_static(const float s0[3], const float e[3], float hit[3], flo
     }
     return 0;
 }
+#ifdef LONK_DEBUG_PROBES
 /* "survey peek hunt <cam|pad|reread>": a whole-memory search on its own thread (never the game's: deep walks there froze
    the game twice), over resident read-write pages only, writing candidates to obs_hunt.txt (reread: the same addresses
    again -> obs_hunt2.txt) for the tools to compare. cam: {position, look-at, up} (9 floats: |up| = 1, position within
@@ -1000,6 +1063,7 @@ static void *obs_find_main(void *unused) {
     atomic_store(&obs_hunt_busy, 0);
     return NULL;
 }
+#endif
 /* The user's input, read-only, from the host's own statics (input.c, gamepad.m) found by name in the main executable's
    symbol table (static symbols are kept: nothing is stripped). Never calls anything there (runtime_gamepad_read clears
    the pressed edges: calling it would eat the user's presses). A build without one of them just has no such channel. */

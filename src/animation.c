@@ -44,6 +44,7 @@ static int obs_peek(int n, char **tok, uintptr_t player, uintptr_t pouch) {
         if (obs_poke_off > 0x1fc) obs_poke_off = 0;
         fprintf(stderr, "[obs] rayflags +%#x = %#x\n", obs_poke_off, obs_poke_val); return 1;
     }
+#ifdef LONK_DEBUG_PROBES
     if (n >= 2 && !strcmp(tok[0], "hunt") && (!strcmp(tok[1], "find") || !strcmp(tok[1], "keep") || !strcmp(tok[1], "drop") || !strcmp(tok[1], "list"))) {
         int op = !strcmp(tok[1], "find") ? 0 : !strcmp(tok[1], "keep") ? 1 : !strcmp(tok[1], "drop") ? 2 : 3;
         if (op < 3 && n != 3) { fprintf(stderr, "[obs] hunt find|keep|drop <hex u32>, hunt list\n"); return 1; }
@@ -68,6 +69,12 @@ static int obs_peek(int n, char **tok, uintptr_t player, uintptr_t pouch) {
         fprintf(stderr, "[obs] hunt %s started\n", tok[1]);
         return 1;
     }
+#else
+    if (n && (!strcmp(tok[0], "hunt") || !strcmp(tok[0], "moving"))) {
+        fprintf(stderr, "[survey] debug probe disabled (build with -DLONK_DEBUG_PROBES)\n");
+        return 1;
+    }
+#endif
     if (n == 1 && !strcmp(tok[0], "input")) {   /* what's held right now */
         obs_in_look();
         char line[600]; size_t len = snprintf(line, sizeof line, "[obs] input now: user keys");
@@ -533,12 +540,14 @@ static void peek_run(uintptr_t player) {
                 (unsigned long long)at, k, lo, hi, you[0], you[1], you[2], 0.0f, 0.0f, him[0], him[1], him[2]);
         return;
     }
+#ifdef LONK_DEBUG_PROBES
     if (n == 2 && !strcmp(tok[0], "moving")) {   /* "moving pouch|player|new" */
         if (!strcmp(tok[1], "new")) { moving_n = 0; fprintf(stderr, "[survey] moving: forgotten\n"); return; }
         uintptr_t who = !strcmp(tok[1], "player") ? player : pouch, model = who && get_model ? get_model(who) : 0;
         if (model && read_mem(who + ACTOR_POS, limbs_origin, sizeof limbs_origin)) moving_report(model, who);
         return;
     }
+#endif
     if ((n == 2 || n == 3) && !strcmp(tok[0], "bones")) {   /* "bones player|pouch [depth]" */
         uintptr_t who = !strcmp(tok[1], "player") ? player : pouch, model = who && get_model ? get_model(who) : 0;
         float pos[3];
@@ -877,6 +886,30 @@ static float spear_pose_temp(int gait) {
     default: return 0;
     }
 }
+/* The seat and its actor reference expire together on reload. */
+struct pillion_state {
+    int active, gear, curve, dismount;
+    float pose;
+    uintptr_t mount;
+    uint32_t mount_id;
+    float mount_prev[3], mount_vel[3];
+    int has_prev;
+    float dismount_left;
+};
+static struct pillion_state pillion;
+static int pillion_riding(void) { return pillion.active; }
+
+/* lonkmod63, selector 178. Use the no-rein clips through straight canter. */
+static float pillion_pose_temp(int gear, int curve, int dismount) {
+    if (dismount == 1) return 3099;  /* left */
+    if (dismount == 2) return 3100;  /* right */
+    if (dismount == 3) return 3101;  /* back */
+    if (gear <= 0) return 3090;
+    if (gear == 1) return 3091;
+    if (gear == 2) return curve < 0 ? 3095 : curve > 0 ? 3096 : 3092;
+    if (gear == 3) return curve < 0 ? 3097 : curve > 0 ? 3098 : 3093;
+    return 3094;
+}
 static void pouch_gait(int gait, float speed, uint64_t frame) {
     /* PauseMenuWait starts with a selector on the int HoldAnimationType; the mod points its cases 2 to 5 at the run, sprint,
        the cooking "great meal" celebration (his party) and his fall; 0 is the plain idle, which shivers, sweats or pants by
@@ -885,6 +918,12 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
        HoldAnimationType too (from the weapon in your hands, it seems), so ours goes in every frame, after the game's.
        Each move clip plays at Link's own rate for it, scaled by his speed. Blackboard setters by name: string +0x28,
        int +0x30, float +0x38, bool +0x40. */
+    /* While seated the mount owns movement. Suppress UseItem, stride
+       clocks and weapon layers, including on the way off the saddle. */
+    int seated = pillion.active || pillion.dismount > 0;
+    float prior_seat = pillion.pose;
+    pillion.pose = seated ? pillion_pose_temp(pillion.gear, pillion.curve, pillion.dismount) : 0;
+    if (seated) gait = GAIT_IDLE;
     /* (the mod's cases sit at 11 to 15: at 1 to 5 the menu's AI took them for a weapon in his hands and drew his sword) */
     static int hold[GAITS] = {0, 11, 12, 13, 14, 0, 0, 0, 0, 0, 15, 15, 0, 0, 0, 15, 15, 15, 15, 15, 15, 14, 14, 14, 14,
                               14, 14, 14, 14, 14, 14, 14, 14, 14, 14};   /* (an emote: what's under it, the idle; the take-off: the fall after it) */
@@ -956,6 +995,7 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
             }
         }
         if (!body) continue;
+        int selected_hold = seated ? 14 : hold[gait];
         if (use_item[gait]) {
             /* an emote: a new one starts its own clip (the same one again too: from one emote to the next) */
             if (gait != lonk_gait) {
@@ -964,7 +1004,7 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
                 if (anim_command(actor, "UseItem", body_slot) > 0) emote_cmd = 1;
             }
         } else if (emote_cmd) {   /* back from an emote before its clip was done (a landing, a mood that can't wait) */
-            ((void (*)(uintptr_t, const void *, int))set_int)(bb, &h_key, hold[gait]);
+            ((void (*)(uintptr_t, const void *, int))set_int)(bb, &h_key, selected_hold);
             if (anim_command(actor, "PauseMenuWait", body_slot) > 0) emote_cmd = 0;
         }
         /* the party is still PauseMenuWait's case 4, under the root's sync: it waits for his loop to come round (writing
@@ -979,7 +1019,7 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
                 waiting = 1;
             }
         }
-        if (!waiting) ((void (*)(uintptr_t, const void *, int))set_int)(bb, &h_key, hold[gait]);
+        if (!waiting) ((void (*)(uintptr_t, const void *, int))set_int)(bb, &h_key, selected_hold);
         /* weapons out: the mod's walk and run play the weapon's arms (a bool selector on IsAttachedWeapon, then its kind in
            the string "Arrow", which the menu only uses for the bow) */
         struct { const char *name; uint64_t zero; } a_key = {"IsAttachedWeapon", 0}, k_key = {"Arrow", 0};
@@ -991,14 +1031,23 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
            the same three bools for the menu's weapon and shield poses) */
         int on = waiting && lonk_gait >= 0 ? lonk_gait : gait, loop = on >= GAIT_SWIM && on <= GAIT_SWIMDASH;
         static int was_loop;
-        ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &a_key, !loop && lonk_armed != 0 && hold[on] != 15);
+        ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &a_key, !seated && !loop && lonk_armed != 0 && hold[on] != 15);
+        if (seated) {
+            struct { const char *name; uint64_t zero; } t_key = {"Temperature", 0};
+            ((void (*)(uintptr_t, const void *, float))set_float)(bb, &t_key, pillion.pose);
+            /* Start the one-shot at frame zero, independent of the riding loop. */
+            if (pillion.dismount > 0 && pillion.pose != prior_seat && !emote_cmd) {
+                anim_command(actor, "Lift", body_slot);
+                anim_command(actor, "PauseMenuWait", body_slot);
+            }
+        }
         /* standing with it out: Link's own armed arm poses (lonkmod39: the idle's first node, once the menu's bool selector
            on "Carrying", reads IsAttachedWeapon above, true -> a float selector on Temperature: 2001 sword, 2002 two-hander,
            2003 spear, +10 fused -> A_Pose_*_Wait). The menu's idle held his sword 30 deg off in his hand and his hand ~50
            deg off yours (measured: lens grip). (lonkmod38 named clips that don't exist, "Sword_Wait": he played nothing and
            froze in his last pose, mid-stride after a walk, the menu's hand after an emote.) The kind goes in Temperature
            only while he stands or emotes: walking, it's the slope */
-        if (!loop && lonk_armed != 0 && (on == GAIT_IDLE || use_item[on])) {
+        if (!seated && !loop && lonk_armed != 0 && (on == GAIT_IDLE || use_item[on])) {
             struct { const char *name; uint64_t zero; } t_key = {"Temperature", 0};
             int kind = !strcmp(lonk_arm_kind, "Lsword") ? 2 : !strcmp(lonk_arm_kind, "Spear") ? 3 : 1;
             ((void (*)(uintptr_t, const void *, float))set_float)(bb, &t_key, 2000.0f + kind + (lonk_arm_fused && kind != 3 ? 10.0f : 0.0f));
@@ -1053,7 +1102,7 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
                 spar_end = 0;
             }
         } else spar_end = 0;
-        if (lonk_gait==GAIT_SURF && on<=GAIT_DASH && !emote_cmd) {
+        if (!seated && lonk_gait==GAIT_SURF && on<=GAIT_DASH && !emote_cmd) {
             anim_command(actor,"UseItem",body_slot);
             anim_command(actor,"PauseMenuWait",body_slot);
         }
@@ -1103,7 +1152,7 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
             /* Guard poses already anchor the root. Nesting them under the
                standing blender brings back a metre of travel per stride. */
             int guarded = (hold[on] >= 16 && hold[on] <= 19) || (spear && hold[on] == 20);
-            ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, dives || fire_now || on == GAIT_FLIP || on == GAIT_FINISH || on == GAIT_CUT_LAND || on >= GAIT_CHARGE ||
+            ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, seated || dives || fire_now || on == GAIT_FLIP || on == GAIT_FINISH || on == GAIT_CUT_LAND || on >= GAIT_CHARGE ||
                 (on >= GAIT_WINDUP && on < GAIT_CHARGE && lonk_winding >= .18f) || guarded);
             if (dives && !was_dive && !emote_cmd) { anim_command(actor, "UseItem", body_slot); anim_command(actor, "PauseMenuWait", body_slot); }
             was_dive = dives;

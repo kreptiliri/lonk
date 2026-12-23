@@ -32,14 +32,14 @@ so the patch starts it itself, the way the game's own C++ callers do: a 0x30-byt
 
 I used to borrow the menu's equip poses for walking and running. Then you'd open `+`, try on a
 weapon and get one of his strides. Now I spawn only `zzLonkActor`. [make_mod.py](../mod/make_mod.py)
-builds him from your dump in eight RomFS files.
+builds him from your dump in nine RomFS files.
 
 - Three belong to him alone. His actor pack has its own shooter, his ASB has the edited animation
   tree and his BAEV is a copy of the original animation events under his name.
 - Two RSDB tables, `ActorInfo` and `GameActorInfo`, each get a copy of the inventory actor's row
   under the new name.
 - Both actors still use `PauseMenuPlayer`. I extend its effects in `ELink2` and sounds in `SLink2`,
-  then update the resource size table (`RESTBL`) so the game allocates room for everything.
+  add a sound bank to its list in `BarslistPack` and update the resource size table (`RESTBL`).
 
 That leaves the stock `PouchPlayer` pack, tree and events untouched. The equip preview still uses
 all three. When I talk about changing a menu node below, it's in Lonk's copy.
@@ -190,9 +190,22 @@ Floor rays: the filter I copied from the game's cliff check (`0xfffcffff00000011
 started and he climbed to its top. The low word is now `1`, and a hit right at a ray's start counts as no floor.
 `survey raylayers <hex>` tries others, and `survey height` logs the hit record.
 
-Adding new commands or nodes to the ASB crashes his spawn (a null arena at `0xb6def4` while his animation state is
-built), even a clone of an existing node, and so does pointing a face command at a body node (it starts, nothing moves).
-A plain decode and re-encode of the file loads fine, and so does renaming clips, which was enough for the first walk.
+### Room for more animations
+
+For his first walk I got away with renaming clips. I tried adding one more node, an exact copy of
+one he already had, and he crashed as he spawned. For a long time I thought I had 404 nodes to
+play with. I spent quite a bit of time finding two that did the same thing so I could have one back.
+
+I finally went through `as::Model::initialize`. It reads the node count from the ASB and allocates
+an 8-byte pointer and 32 bytes of working space for each node. I'd run his `sead::FrameHeap` out
+of room. Now [make_mod.py](../mod/make_mod.py) gives the ASB its size rounded up to 32 bytes,
+plus 40 bytes per node and another 8,192 bytes in `ResourceSizeTable`.
+
+With that change `lonkmod63` spawned cleanly with 433 nodes. I kept nodes `0..403` in place and
+the same `.baev`, and gave the `Temperature` selector 29 more choices pointing at the new nodes.
+Seventeen are for a spear (`3070–3086`). The other twelve are for riding pillion (`3090–3101`),
+from sitting still with his hands off the reins to leaning into turns and getting off three ways.
+I tried the first clip of each set on `PauseMenuWait`. Riding behind you still needs a test on a moving horse.
 
 ## Dressing him
 
@@ -323,7 +336,7 @@ where you are on the map.
 
 In Buddy with a copied shield he watches for `SurfingOn`. Waiting for him to land first cost him
 the whole roll. Now he can take it over halfway through a hop, or push off at 7.8 m/s upwards from
-the ground. I found room for 14 `Shield_Board_*` clips in the same 404 nodes, from `Temperature`
+the ground. I used 14 `Shield_Board_*` clips for this, from `Temperature`
 3056 to 3069. They cover getting on, riding, carving both ways, braking, spinning, jumping,
 falling, landing, getting off and hitting a steep face.
 
@@ -383,7 +396,7 @@ in 0.4 s). Over the top: Link's pull-up clip, then a step in. A clip picked mid-
 clock is (sometimes near its end): another command and back in the same frame starts it from its first frame. You step
 off onto a walkable slope partway up: he keeps your height, slides over and steps off where the wall in front is walkable.
 He drops only when you're below him and off the wall, or after 15 s without you, and follows you off ledges up to 25 m.
-Six cases is all that float selector takes: a seventh crashed the game as he spawned, as did a node of my own.
+I stopped at six cases here. This was before I found out [why adding a node crashed his spawn](#room-for-more-animations).
 
 On a real cliff I put him on the wall with `testclimb`. He caught it in 0.30 s, moved up, left and
 down, hung still and pulled himself up once. He checks for support and headroom over the lip, then
@@ -569,9 +582,10 @@ another. Which commands actually turn up in play still needs checking.
 
 ## What he costs
 
-The `lonk stats` line breaks down his step, body checks, dressing and drawing. With whole-session
+The `lonk stats` line breaks down his step, checks, drawing, dressing, combat, body and recorder. With whole-session
 recording on at 30 fps, five quiet 600-step windows in Buddy averaged 0.91 ms per tick before I cut
 duplicate probes and reads and 0.90 ms after. The ranges overlap. That's an idle measurement.
+On a later run with `obs lite` I got 0.65 ms per tick, 0.22 of it in the recorder.
 
 ## Coming back
 
@@ -664,6 +678,16 @@ floor, a foot floating or sliding, a limb or his waist jumping in a frame, a cli
 while he doesn't, a sudden turn, two of him, or gear in his hand while it's put away; each also marks the recorder.
 Your own Link runs the same tests, only counted, to show how touchy each one is.
 
+For a whole session I use [`survey lonk obs lite`](../README.md#recording-a-run). I can still go
+through both skeletons a frame at a time. It leaves out the automatic ground scans and the rings of
+scene rays. I can ask for one ground scan with `survey lonk scan him`. Use `survey lonk obs on`
+for the whole lot or `survey lonk obs off` to drain the queue and stop the writer.
+
+For replay, `survey lonk simrec on` adds [`sim_frame`](../src/lonk_sim.h) records to the same
+`.obs` file (`OBS_REC_SIM = 11`). I can match the floor readings, weapons, up to eight enemies
+and six arrows to the two Links by layout and frame number. Starting with `TOTK_LONK_OBS=1`
+turns this on too. `survey lonk simrec off` leaves the rest of the recording alone.
+
 ### Sneaking through low openings
 
 The body command is `Crouch` or `CrouchMove`. The low hop is `FrontRoll`. Its ground point stays on the floor while the feet lift inside the animation. Case 14 now reuses the menu's Lift selector on Temperature. Values 3000–3003 select the crouched idle, walk, run and forward step. The celebration remains the default. Rebuild the RomFS mod together with the patch.
@@ -690,6 +714,11 @@ The runtime mirrors your melee attack commands (`CutS1`..`CutS4`, `CutSF`, `CutD
 - **One-handed charged spins:** Stationary spins use an `ArmR` root-only blend so his waist doesn't drift across the ground while turning; walking while charging layers the charge torso mask over four directional strides (cases 18–19).
 - **Two-handed attacks:** Heavy swings, spins, dash cuts and jump slams use case 20, taking only `Root` from standing so hips stay active without doubling spin rotation or lurching forward on slams.
 
+With a spear I look at the weapon he's holding. A horn on the end can fool you if you go by
+the fuse. He puts his shield away and gets two thrusts and a finisher, a dash, a jump attack
+and a rush if you hold the charge. I let the 30-frame wind-up finish before looping the hold.
+The spear squat at `3072` has no frames, so I kept the crouch he already had.
+
 ### Trails, sparks and sound
 
 I kept the game's original effects and added six direct calls to the `PauseMenuPlayer` ELink user.
@@ -711,8 +740,9 @@ play its own draw first and wait for a confirmed shot before release. Eating alr
 
 I added ten calls to `PauseMenuPlayer`, taking it from 650 to 660. The Player bank covers starting
 to swim, answering your whistle, the scrape of the shield and a surf jump. I've seen the scrape
-start and stop in play. I leave the parry, melee and arrow blocks and the three landing sounds
-(metal, wood and stone) silent until I can confirm the `ReactionHit` and `M_Col_Static` banks are loaded.
+start and stop in play. I use `M_Col_Static` for melee and arrow blocks and the three landing
+sounds (metal, wood and stone). Even after I added `ReactionHit.bars` to his list, asking for
+`GuardJust` got me one request and zero starts. I leave that call off.
 
 I check the owner and generation before moving or stopping a sound. `survey lonk sfx on|off|status`
 controls these extra cues (on by default). In the [floating HUD](../README.md#floating-hud) they're
@@ -768,10 +798,9 @@ I've seen one hit you at about 13 m. I haven't checked the far end in play.
 The other way round I still have to do the measurements. `PouchPlayer` has no `Player_Tgt_Body` capsule.
 I test the path your blade or arrow travelled since the last frame against his shield first, then his body.
 A normal or fused arrow that hits either goes back through `0x1bfa7a8`. Three quick blocks break his guard.
-Hold a charge long enough and he can read the release and parry it himself (`Sword_Guard_Just`). Outside a duel
-his raised shield is a pose.
+Hold a charge long enough and he can read the release and parry it himself (`Sword_Guard_Just`).
 
-Adding nodes crashed his spawn. Sharing a duplicate face event at node 342 freed 343–347 for the two blocks,
+Sharing a duplicate face event at node 342 freed 343–347 for the two blocks,
 parry, hurt and guard break (case 20, `Temperature` 3051–3055). Flurry Rush still doesn't start. The game's
 `ExecuteRequestJustAvoidPermission` (`0x24312b0`) looks up `[[actor+0x228]+0x268]`. On him that's null.
 
@@ -837,9 +866,16 @@ request. In one fight he got all three killing blows and left dinner 64 cm from 
 two clear scans before he can cheer, longer for a boss. An empty patch of ground still can't tell
 me whether a whole boss fight is over.
 
-I can measure what he does to a monster. I don't get a reliable hit back from the monster on his menu body.
-For now, crowded within 1.55 m for 0.55 s between attacks, he staggers and loses four points off my own
-counter. He can retreat and eat as often as he needs to when he's on your side.
+I used to count a hit if a monster stood close to him for long enough. A Bokoblin could hurt him
+just by standing there. Now I read the active `SensorHit` on the monster and on its weapons. I
+check where the weapon swept between frames and remember the monster and attack IDs so one swing
+only counts once. For an arrow I follow it out of the monster's shooter and test the bit it flew
+this frame against his shield and body.
+
+The wind-up gives him a chance to raise his shield or hop clear. Catch a melee hit in the first
+0.22 s of a brace and he can parry and hit back. A heavy blow or three quick blocks can break
+his guard. A hit that gets through comes off the life I keep for him. At a quarter left he can
+break off to eat an apple. On your side he can do that as often as he needs to.
 
 **Medic** watches your life. A hit leaving you alive on four hearts or less gives him 10 s to get
 within 2.4 m of you and less than 1.8 m above or below you. I tried cooked dishes first. Without
@@ -913,7 +949,13 @@ one C file, `games/totk/runtime/world_survey.c`. It includes these in order from
 | `survey.c` | Commands, ZL target and camera, frame dispatch and plugin reload |
 
 That's a unity build. A `static` helper in an earlier file is visible to the ones below it. Compile the
-entry point once. `KEEP` puts a variable in `__DATA,__lonk_keep`. On reload I match symbols by name and
-size and copy the ones that still match. An ordinary static starts over (the wait between Medic meals,
-for instance). Keep the declarations in order. Touch `world_survey.c` after changing an included file
+entry point once. `KEEP` puts a variable in `__DATA,__lonk_keep`. With `KEEP_REG` I give the loader
+its name, address and exact size. Guessing the size from the next symbol used to count the padding
+too. I still use the symbols for older builds. An ordinary static starts over.
+
+The host takes a read lock for a command, a tick or a cancel. I work out which variables match
+before taking the write lock. Once those calls have finished I copy the state and switch the entry
+points under that same lock. A command can no longer change his mood halfway through the copy.
+
+Keep the declarations in order. Touch `world_survey.c` after changing an included file
 for an incremental app build. Make doesn't see those changes. The plugin script recompiles it every time.

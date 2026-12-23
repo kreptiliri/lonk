@@ -229,17 +229,19 @@ static int ride_ground(const float p[3],float fx,float fz,float depth,float *h) 
            dry_point(p[0]+2*fz,p[2]-2*fx,*h,1,&l) && fabsf(l-*h)<.8f &&
            dry_point(p[0]-2*fz,p[2]+2*fx,*h,1,&r) && fabsf(r-*h)<.8f;
 }
+static int ride_landing(const float p[3],float dx,float dz,float out[3]) {
+    out[0]=p[0]+dx; out[2]=p[2]+dz;
+    if (!route_clear(p,dx,dz,0) || !dry_point(out[0],out[2],p[1],.6f,&out[1])) return 0;
+    for (int i=0;i<5;i++) {
+        float x=out[0]+(i==1 ? .3f : i==2 ? -.3f : 0),z=out[2]+(i==3 ? .3f : i==4 ? -.3f : 0),h;
+        if (!dry_point(x,z,out[1],.3f,&h) || fabsf(h-out[1])>.3f || low_roof((float[]){x,h,z},2)) return 0;
+    }
+    return 1;
+}
 static int ride_return(const float p[3],float fx,float fz,float out[3]) {
     for (int side=-1;side<=1;side+=2) {
         float dx=-2.8f*fx+1.6f*side*fz,dz=-2.8f*fz-1.6f*side*fx;
-        out[0]=p[0]+dx; out[2]=p[2]+dz;
-        if (!route_clear(p,dx,dz,0) || !dry_point(out[0],out[2],p[1],.6f,&out[1])) continue;
-        int ok=1;
-        for (int i=0;i<5;i++) {
-            float x=out[0]+(i==1 ? .3f : i==2 ? -.3f : 0),z=out[2]+(i==3 ? .3f : i==4 ? -.3f : 0),h;
-            if (!dry_point(x,z,out[1],.3f,&h) || fabsf(h-out[1])>.3f || low_roof((float[]){x,h,z},2)) ok=0;
-        }
-        if (ok) return 1;
+        if (ride_landing(p,dx,dz,out)) return 1;
     }
     return 0;
 }
@@ -284,6 +286,8 @@ static float passage_move(float a[3],float dx,float dz,float remaining,float spe
 static struct ride_state ride;
 /* Keep only the trip guard across reload. Rebuild the route from observations. */
 static KEEP struct { unsigned kind, owner; } trip_v1;
+static KEEP int lonk_pillion = 1;
+KEEP_REG(lonk_pillion);
 static struct flight sail;
 static struct jump_arc arc;
 static int dodge;
@@ -449,7 +453,7 @@ static void wl_stop(void) {
     wl.age=wl.serial=0;
 }
 static void wl_tick(uintptr_t player,const float *a,const float *p,float fx,float fz,
-                    struct wl_input in,unsigned edges,int allow,int idle,int aligned) {
+                    struct wl_input in,unsigned edges,int allow,int staged_idle,int aligned) {
     int req=wl.request, hot=req==WL_COUNT;
     wl.request=0;
     float d=wl_dist(a,p);
@@ -517,14 +521,13 @@ static void wl_tick(uintptr_t player,const float *a,const float *p,float fx,floa
             wl.scan=15;
             wl_scan(player,a,p);
             /* No approach until the prop pivots have been measured. Rest only on the near ring. */
-            if (wl.sightings>=2 && wl.prop.key!=wl.visited && !wl.cool[WL_CAMP] &&
+            if (!staged_idle && wl.sightings>=2 && wl.prop.key!=wl.visited && !wl.cool[WL_CAMP] &&
                 wl_dist(a,wl.prop.at)>=1.8f && wl_dist(a,wl.prop.at)<=2.1f && wl_dist(p,wl.prop.at)<=4 &&
                 !ray_blocked(a,(wl.prop.at[0]-a[0])/wl_dist(a,wl.prop.at),(wl.prop.at[2]-a[2])/wl_dist(a,wl.prop.at),1.4f))
                 f=WL_CAMP;
             else if (wl.still>=600 && aligned && !wl.view && !wl.cool[WL_VIEW] && wl_overlook(a,fx,fz)) f=WL_VIEW;
         }
         if (!f && wl.streak==3 && !wl.used && !wl.cool[WL_CLIMATE]) f=WL_CLIMATE;
-        if (!f && idle) f=WL_IDLE;
     }
     if (!f || wl.cool[f]) {
         if (req) lonk_say("[survey] worldlife: cooldown=%u\n",wl.cool[f]);
@@ -533,10 +536,6 @@ static void wl_tick(uintptr_t player,const float *a,const float *p,float fx,floa
     int gait=in.gait[f];
     if (f==WL_CLIMATE) gait=hot || (wl.climate==2 && !req) ? GAIT_EAT : 0;
     if (f==WL_VIEW) gait=GAIT_LOOKUP;
-    if (f==WL_IDLE) {
-        static const int pick[]={GAIT_LOOKUP,GAIT_LOOK,GAIT_EAT,GAIT_MEAL};
-        gait=pick[arc4random_uniform(4)];
-    }
     if (gait && !lonk_emote_start(gait)) return;
     wl.active=f; wl.fake=req!=0; wl.gait=gait; wl.low=f==WL_CLIMATE && !gait;
     wl.serial=gait ? emote_serial : 0;
@@ -952,7 +951,86 @@ static void rival_tick(uintptr_t player,const float *p,const float *a,uint64_t f
 }
 #endif
 
-static void lonk_step(uint64_t frame, uintptr_t player) {
+static void lonk_step(uint64_t frame, uintptr_t player);
+
+/* Persistent motion and combat history shared by several phases. Like the
+   phase-local timers, these reset on reload. */
+static float player_speed, player_pace, player_climb, lonk_speed, mv[2];
+static float face[2] = {0, 1};
+static int player_sprinting, to_goto;
+static struct missed_swing miss;
+static float dodge_age, recover, launch[2];
+static unsigned match_serial;
+static float match_g;
+static int deep_fall;
+static unsigned pushed_left;   /* While being shoved, use actual speed for gait. */
+
+/* Shared by targeting, reactions, contact and gait selection. */
+    static struct {
+        float clock, recovery, duration, recoil[2], pressure, chain, read_charge, counter, guard_age;
+        int reverse, reaction, hits, tagged, committed, move, evade, dead;
+        struct rival_health health;
+        float cooldown, opening, heading[2], travel;
+        float spin_wait, brace, after_burst, last_gap;
+        int disengage, heavy, finish, punished;
+        unsigned sequence;
+        uintptr_t owner, twin;
+        uint32_t target_id, warned;
+        float guard_dir[2], riposte;
+    } duel;
+
+/* These observations are local to a single encounter. Keep the blast axis
+   fixed at release even if Link immediately turns to the next opponent. */
+static struct {
+    float bow_hold, blast, origin[3], tx, tz;
+    int released, spin, rescue, pincer, flanking, intercept, hold;
+    uint32_t rescued;
+} coop_plan;
+
+#if defined(TOTK_GAME_V143)
+static struct rival_health ally_health;
+#endif
+
+/* Scratch for one tick. The player sample and command buffer stay valid
+   through placement, including pointers to individual attack commands. */
+struct step_ctx {
+    uint64_t frame;
+    uintptr_t player;
+    uint32_t id;
+    float p[3], fx, fz, bow_dy, moved_p, across, along, pvx, pvz;
+    int player_changed, changed, discontinuity;
+    char all[400];
+    struct travel_input travel;
+    char (*your_cmds)[48];
+    int escort, ride_run, crouch, follower, whistle_consumed, quiet;
+
+    /* Intent and team observations. */
+    float low_target[3], target[3], lens[2];
+    float speed, stop, off, ready, range_to_foe;
+    int coop, medic, passage, silent, camera, lens_ok, roll, hp, combat_mood, reset_team, focus;
+    int face_player, buddy_face, entering, relocated, execute, hp_loss, victory, soul_gait, look_away;
+    struct wl_input cues;
+    unsigned edges;
+    struct coop_track *foe_track;
+    struct pack_read pack;
+    const struct coop_profile *profile;
+    const float *foe;
+
+    /* Reactions, motion and support for the selected pose. */
+    const char *attack;
+    int follows_low, follows_lock, bow_time, companion_clip, grounded_low, side_step, flip;
+    int dueling, cut, heavy;
+    int airborne_cut, bow, air_bow, shot, locking, safe, watch_throw;
+    int planted, launch_dive, flying, touchdown, stopping, braking, settling, lift_cut;
+    float speed_before, dx, dz, want_v, room, floor_y, flight_y, mx, mz, moved;
+    float hx, hz, prior_yaw, ground;
+    const char *ground_src;
+};
+
+static int step_clock_and_player(struct step_ctx *ctx) {
+    uint64_t frame = ctx->frame;
+    uintptr_t player = ctx->player;
+
     {
         static uint64_t last_ns;
         static float last_clock = -1;
@@ -987,20 +1065,17 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         carry += lonk_dt * 60;
         lonk_ticks = (unsigned)carry; carry -= (float)lonk_ticks;
     }
-    int coop=0, medic=0;
-    float p[3], rot[9];
-    if (!read_mem(player + ACTOR_POS, p, sizeof p) || !read_mem(player + ACTOR_ROT, rot, sizeof rot)) return;
+    float *p = ctx->p, rot[9];
+    if (!read_mem(player + ACTOR_POS, p, sizeof ctx->p) || !read_mem(player + ACTOR_ROT, rot, sizeof rot)) return 0;
     float fx = rot[2], fz = rot[8], flen = sqrtf(fx * fx + fz * fz);
     if (!isfinite(flen) || flen < 0.1f) { fx = 0; fz = 1; } else { fx /= flen; fz /= flen; }
     /* the player's speed (m/s, smoothed), for walking beside him */
-    static float last_p[3], player_speed, player_pace, player_climb, lonk_speed, mv[2];
-    static int player_sprinting;
+    static float last_p[3];
     static unsigned fast_for;
     static uintptr_t last_player;
     static uint32_t last_id;
     uint32_t id;
-    if (!valid_xyz(p) || !read_mem(player + 0x10, &id, sizeof id)) return;
-    static struct missed_swing miss;
+    if (!valid_xyz(p) || !read_mem(player + 0x10, &id, sizeof id)) return 0;
     int player_changed=last_player!=player || last_id!=id;
     int changed=resume_world || player_changed;
     if (resume_world) memset(&miss,0,sizeof miss);
@@ -1019,7 +1094,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #endif
     }
     float bow_dy = p[1] - last_p[1];
-    int bow_time = 0;
     float moved_p = hypotf(p[0] - last_p[0], p[2] - last_p[2]);
     /* you jumped 15 m in a frame: a respawn after dying (an autosave can be far off) or a load. He'd sprinted over from
        where you died (tested: pop next to me) */
@@ -1063,8 +1137,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     float across = fx*(p[2]-last_p[2]) - fz*(p[0]-last_p[0]);
     float along = fx*(p[0]-last_p[0]) + fz*(p[2]-last_p[2]);
 #endif
-    char all[400];
-    anim_cmds(player,all,sizeof all);
+    char *all = ctx->all;
+    anim_cmds(player,all,sizeof ctx->all);
     struct travel_input travel=travel_read(all);
     float pvx=(p[0]-last_p[0])/lonk_dt,pvz=(p[2]-last_p[2])/lonk_dt;
     static uint64_t last_frame;
@@ -1072,12 +1146,148 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                       lonk_dt_wall>1.f/15 || !isfinite(lonk_dt_wall);
     last_frame=frame;
     memcpy(last_p, p, sizeof last_p);
-    int escort=0,ride_run=0,passage=0;
+
+    ctx->fx = fx; ctx->fz = fz; ctx->id = id; ctx->player_changed = player_changed;
+    ctx->changed = changed; ctx->bow_dy = bow_dy; ctx->moved_p = moved_p;
+    ctx->across = across; ctx->along = along; ctx->travel = travel; ctx->pvx = pvx;
+    ctx->pvz = pvz; ctx->discontinuity = discontinuity;
+    return 1;
+}
+
+enum soul_event { SOUL_NONE, SOUL_CALL, SOUL_ACK, SOUL_MISHAP, SOUL_POKE, SOUL_WIN, SOUL_STOLEN };
+static struct {
+    enum soul_event event;
+    unsigned left, call_cd, mishap_cd, poke_cd, idle, snacks, wait;
+    int whistle, camera, photo, snack, hop;
+    float anchor[3];
+} soul;
+
+static void soul_interrupt(void) {
+    soul.event=SOUL_NONE;
+    soul.left=soul.idle=0;
+}
+
+/* Sample through the actor layer. The ray link and actor generation must
+   still agree after reading the whole transform. Never follow a cached pointer. */
+static int pillion_sample(const struct step_ctx *ctx) {
+    const float *p=ctx->p;
+    float from[]={p[0],p[1]+.4f,p[2]}, to[]={p[0],p[1]-2,p[2]}, hit[3];
+    uint64_t saved=ray_layers;
+    ray_layers=0xfffcffff00000003ull;
+    uintptr_t mount=ray_cast(from,to,hit,NULL) ? ray_hit_actor() : 0;
+    ray_layers=saved;
+    uint32_t id;
+    char name[64];
+    float pos[3], rot[9], up[3], fwd[3];
+    if (!mount || mount==ctx->player || !read_mem(mount+0x10,&id,sizeof id) ||
+        (pillion.active && (mount!=pillion.mount || id!=pillion.mount_id)) ||
+        !actor_name_at(mount,name) || strncmp(name,"Horse_",6) ||
+        !read_mem(mount+ACTOR_POS,pos,sizeof pos) || !valid_xyz(pos) ||
+        wl_dist(pos,p)>2 || fabsf(pos[1]-p[1])>3 ||
+        !read_mem(mount+ACTOR_ROT,rot,sizeof rot) || !pillion_basis(rot,up,fwd) ||
+        !coop_id(mount,id)) return 0;
+
+    float yaw=atan2f(fwd[0],fwd[2]), yaw_rate=0;
+    int continuous=pillion.active && pillion.has_prev && !ctx->discontinuity;
+    if (continuous) yaw_rate=remainderf(yaw-atan2f(face[0],face[1]),6.2831853f)/lonk_dt;
+    for (int i=0;i<3;i++) {
+        pillion.mount_vel[i]=continuous ? (pos[i]-pillion.mount_prev[i])/lonk_dt : 0;
+        pillion.mount_prev[i]=pos[i];
+    }
+    float speed=hypotf(pillion.mount_vel[0],pillion.mount_vel[2]);
+    pillion_classify_motion(speed,yaw_rate,&pillion.gear,&pillion.curve);
+    pillion_saddle_pose(pos,rot,pillion.mount_vel,lonk_dt,.65f,.35f,lonk_anchor,&yaw);
+    face[0]=sinf(yaw); face[1]=cosf(yaw);
+    pillion.mount=mount; pillion.mount_id=id;
+    pillion.has_prev=pillion.active=1;
+    return 1;
+}
+
+static int pillion_step(const struct step_ctx *ctx,int allowed) {
+    static float landing[3];
+    int horse=ctx->travel.ride==1;
+    uintptr_t him=0;
+    for (unsigned i=0;i<stalker_count;i++)
+        if (is_lonk_name(stalkers[i].name)) him=stalkers[i].actor;
+    if (!allowed || !him || him==ctx->player || !survey_force || ctx->travel.ride==2) {
+        pillion=(struct pillion_state){0};
+        return 0;
+    }
+    int mounted=pillion.active;
+    if (!pillion.dismount && horse && lonk_pillion && pillion_sample(ctx)) {
+        if (!mounted) {
+            lonk_reset_motion();
+            if (lonk_twin && (lonk_armed || lonk_bow || lonk_shield)) sheathe_request=1;
+            ride=(struct ride_state){.kind=1};
+            trip_v1.kind=1; trip_v1.owner=ctx->id;
+            trail_count=0;
+            wl_stop();
+            soul_interrupt();
+            bow_cancel();
+            coop_active=lonk_enemy_left=duel.committed=dodge=lonk_sneak=0;
+            memset(&coop_plan,0,sizeof coop_plan);
+            memset(&team,0,sizeof team);
+            whistle_left=whistle_debounce=0;
+            coop_select(NULL);
+        }
+    } else if (mounted) {
+        /* While Link is still up on the saddle, start the dry route at
+           floor height. Never use the saddle itself as a landing site. */
+        float origin[3];
+        memcpy(origin,ctx->p,sizeof origin);
+        if (horse) ride_ground(ctx->p,face[0],face[1],2.8f,&origin[1]);
+        int side=3;
+        if (ride_return(origin,face[0],face[1],landing)) {
+            float right=(landing[0]-origin[0])*(-face[1])+(landing[2]-origin[2])*face[0];
+            side=right>0 ? 2 : 1;
+        } else if (!ride_landing(origin,-2.8f*face[0],-2.8f*face[1],landing)) {
+            /* No dry exit. The ordinary parked trip guard owns reunion. */
+            memcpy(landing,lonk_anchor,sizeof landing);
+            ride.parked=1;
+        }
+        pillion=(struct pillion_state){.dismount=side,.dismount_left=.45f};
+        lonk_reset_motion();
+    } else if (!pillion.dismount) return 0;
+
+    if (pillion.dismount) {
+        float t=fminf(1,lonk_dt/pillion.dismount_left);
+        for (int i=0;i<3;i++) lonk_anchor[i]+=t*(landing[i]-lonk_anchor[i]);
+        pillion.dismount_left-=lonk_dt;
+        if (pillion.dismount_left<=0) {
+            pillion.dismount=0;
+            if (!horse && !ride.parked) { trip_v1.kind=0; ride=(struct ride_state){0}; }
+            return 0;
+        }
+    }
+    ride_stowed=1;
+    lonk_emote_left=0;
+    lonk_v=lonk_speed=mv[0]=mv[1]=0;
+    pouch_gait(GAIT_IDLE,0,ctx->frame);
+    float x=face[0],z=face[1];
+    float matrix[]={z,0,x,lonk_anchor[0], 0,1,0,lonk_anchor[1], -x,0,z,lonk_anchor[2]};
+    survey_force((void *)him,matrix,!mounted && pillion.active ? 0 : 1);
+    return 1;
+}
+
+static int step_ride_and_surf(struct step_ctx *ctx) {
+    uint64_t frame = ctx->frame;
+    uintptr_t player = ctx->player;
+    float *p = ctx->p;
+    float fx = ctx->fx, fz = ctx->fz;
+    uint32_t id = ctx->id;
+    int player_changed = ctx->player_changed;
+    float bow_dy = ctx->bow_dy, moved_p = ctx->moved_p;
+    char *all = ctx->all;
+    struct travel_input travel = ctx->travel;
+    float pvx = ctx->pvx, pvz = ctx->pvz;
+    int discontinuity = ctx->discontinuity;
+
+    int escort=0, ride_run=0;
     static float stealth;
     int crouch=travel.quiet || test_step || test_sneak;
     if (lonk_brain && !rv.phase && (crouch || travel.ride) &&
         (lonk_kind==LONK_FIGHT || lonk_kind==LONK_SPAR)) lonk_enter(LONK_BUDDY,120);
-    int follower=lonk_kind==LONK_BUDDY || (lonk_kind==LONK_FIGHT && !coop_active) || lonk_kind==LONK_STALK || lonk_kind==LONK_BEHIND;
+    int follower=lonk_kind==LONK_BUDDY || (lonk_kind==LONK_FIGHT && (!coop_active || travel.ride==1)) || lonk_kind==LONK_STALK || lonk_kind==LONK_BEHIND;
     if (crouch) stealth=.30f;
     else if (!travel.missing) stealth=fmaxf(0,stealth-lonk_dt);
     if (discontinuity) {
@@ -1087,10 +1297,32 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         ride.count=ride.head=0;
         if (moved_p>2 || fabsf(bow_dy)>2) trail_count=0;
     }
+    if (ctx->changed || moved_p>2 || fabsf(bow_dy)>2) {
+        pillion=(struct pillion_state){0};
+        memset(&soul,0,sizeof soul);
+        memset(&coop_plan,0,sizeof coop_plan);
+    }
     if (trip_v1.kind && trip_v1.owner!=id) {
         ride=(struct ride_state){0};
         trip_v1.kind=0;
     }
+    stalkers_check();
+    for (unsigned i = 0; i < stalker_count;) {
+        float pos[3];
+        if (!read_mem(stalkers[i].actor + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos)) { ++i; continue; }
+        if (!lonk_anchored) { memcpy(lonk_anchor, pos, sizeof pos); lonk_anchored = 1; }
+        ++i;
+    }
+    if (!stalker_count || !lonk_anchored) {
+        pillion=(struct pillion_state){0};
+        return 0;
+    }
+#if defined(TOTK_GAME_V143)
+    if ((travel.ride==1 || pillion.active || pillion.dismount) &&
+        pillion_step(ctx,ground_mode==GROUND_TERRAIN && follower && !rv.phase && !test_lock &&
+                     !test_combo && !surf.pose && lonk_pose<0)) return 0;
+#endif
+    /* Mount handling runs before recording footsteps or dispatching surf. */
     if (ground_mode==GROUND_TERRAIN && follower && !rv.phase && !test_lock && !test_combo &&
         (travel.ride || trip_v1.kind)) {
         if (!ride.kind && trip_v1.kind) { ride.kind=trip_v1.kind; ride.parked=1; }
@@ -1123,19 +1355,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     /* footsteps: a new one every 25 cm the player moves */
     unsigned last = (trail_head + TRAIL_MAX - 1) % TRAIL_MAX;
     if (!escort && (!trail_count || hypotf(p[0] - trail[last][0], p[2] - trail[last][2]) > (crouch ? .12f : .25f))) {
-        memcpy(trail[trail_head], p, sizeof p); trail_head = (trail_head + 1) % TRAIL_MAX;
+        memcpy(trail[trail_head], p, sizeof ctx->p); trail_head = (trail_head + 1) % TRAIL_MAX;
         if (trail_count < TRAIL_MAX) trail_count++;
     }
-    stalkers_check();
-    for (unsigned i = 0; i < stalker_count;) {
-        float pos[3];
-        if (!read_mem(stalkers[i].actor + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos)) { ++i; continue; }
-        if (!lonk_anchored) { memcpy(lonk_anchor, pos, sizeof pos); lonk_anchored = 1; }
-        ++i;
-    }
-    if (!stalker_count || !lonk_anchored) return;
-    static float face[2] = {0, 1};
 #if defined(TOTK_GAME_V143)
+    int recalling_rival=rv.phase || lonk_kind==LONK_DUEL || coop_active;
+    /* A photo whistle advances the pose without changing the mood. */
+    if (lonk_kind==LONK_PHOTO && !rv.phase) travel.whistle=0;
     static char your_cmds[4][48];
     whistle_left=tick_down(whistle_left);
     whistle_debounce=tick_down(whistle_debounce);
@@ -1143,26 +1369,179 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     int whistle_consumed=travel.whistle && rival_recall(all,your_cmds);
     if (whistle_consumed) bow_cancel();
     float travel_speed=hypotf(pvx,pvz);
+    if (whistle_consumed && wl_dist(p,lonk_anchor)<4.5f) {
+        sound_reply(0);  /* the near reply owns its own delay and cooldown */
+        if (recalling_rival) soul.whistle=1;
+    }
     int track=travel_speed>2 && travel_speed<40 && !surf.forced && !surf.request;
     if (board_step(frame,player,all,p,track?pvx/travel_speed:fx,track?pvz/travel_speed:fz,travel_speed,player_changed || moved_p>2 || fabsf(bow_dy)>2 || lonk_test_land>0 || escort || travel.sail || travel.ride ||
                    rv.phase || travel.whistle || ground_mode!=GROUND_TERRAIN)) {
+        soul_interrupt();
         face[0]=sinf(surf.yaw);
         face[1]=cosf(surf.yaw);
         lonk_v=lonk_speed=mv[0]=mv[1]=0;
-        return;
+        return 0;
     }
     if (!whistle_consumed) rival_tick(player,p,lonk_anchor,frame);
 #endif
+    ctx->quiet = stealth > 0;
+
+    ctx->escort = escort; ctx->ride_run = ride_run; ctx->crouch = crouch;
+    ctx->follower = follower; ctx->whistle_consumed = whistle_consumed;
+    ctx->your_cmds = your_cmds;
+    return 1;
+}
+
+static void coop_orders(const struct step_ctx *ctx,int focus,int hp,int enabled) {
+    if (!enabled || team.quiet) {
+        memset(&coop_plan,0,sizeof coop_plan);
+        return;
+    }
+    const float *p=ctx->p;
+    float fx=ctx->fx,fz=ctx->fz;
+    coop_plan.bow_hold=bow_pose(ctx->all,0)==GAIT_BOW_AIM ? coop_plan.bow_hold+lonk_dt : 0;
+    coop_plan.spin=slot_is(ctx->all,"ChargeLSwordSpin");
+    coop_plan.blast=fmaxf(0,coop_plan.blast-lonk_dt);
+    int released=ctx->travel.throwing==THROW_RELEASE;
+    if (released && !coop_plan.released) {
+        coop_plan.blast=.7f;
+        memcpy(coop_plan.origin,p,sizeof coop_plan.origin);
+        coop_plan.tx=fx; coop_plan.tz=fz;
+    }
+    coop_plan.released=released;
+    coop_plan.flanking=coop_plan.hold=coop_plan.intercept=coop_plan.pincer=coop_plan.rescue=0;
+    int hurt=team.hurt || (hp>0 && hp<=8) || strstr(ctx->all,"Damage") || strstr(ctx->all,"Ragdoll");
+    int count=0, attacker=-1;
+    float best=INFINITY;
+    for (int i=0;i<8;i++) {
+        const struct coop_track *t=&team.tracks[i];
+        if (!coop_live_track(t)) continue;
+        ++count;
+        float gap=wl_dist(t->pos,p)-spacing[t->kind].body;
+        if (!hurt || gap>8 || !spacing[t->kind].close || fabsf(t->pos[1]-p[1])>2.5f) continue;
+        float score=gap-(t->targeting==1 ? 10 : t->closing ? 2 : 0);
+        if (score<best) { best=score; attacker=i; }
+    }
+    int pick=attacker;
+    if (pick<0 && coop_plan.bow_hold>.35f) {
+        pick=coop_overwatch_rusher(p,fx,fz,coop_plan.bow_hold);
+        coop_plan.intercept=pick>=0;
+    }
+    int locked=focus && !strncmp(ctx->all,"LockOn",6);
+    if (pick<0 && locked && count>=2) pick=coop_pack_split(p,fx,fz,focus);
+    /* Never turn a swing already in flight toward a different enemy. */
+    if (pick>=0 && !(coop_active && duel.committed)) {
+        struct coop_track *t=&team.tracks[pick];
+        if (team.selected!=t) bow_cancel();
+        coop_select(t);
+        t->intent=fmaxf(t->intent,.5f);
+    }
+    struct coop_track *t=team.selected;
+    if (!t) return;
+    coop_plan.rescue=attacker>=0 && t==&team.tracks[attacker];
+    if (!coop_plan.rescue) coop_plan.rescued=0;
+    coop_plan.pincer=!hurt && locked && count==1 && coop_live_track(t) && t->kind!=C_FLY &&
+                   (t->kind!=C_NORMAL || t->life>20);
+}
+
+/* A direct chord can run through a body. Try the two shoulders before
+   handing an obstructed arc back to ordinary camp steering. */
+static int coop_position(const float *a,const float *p,const float *foe,float radius,float *target) {
+    float b[3];
+    if (coop_plan.rescue && coop_plan.rescued!=enemy_id && coop_rescue_chord(p,foe,b)) {
+        if (wl_dist(a,b)<.45f) coop_plan.rescued=enemy_id;
+        else if (coop_route(a,b,p)) { memcpy(target,b,sizeof b); return 1; }
+    }
+    if (!coop_plan.pincer || !coop_pincer_point(foe,p,radius,b)) return 0;
+    float limit=spacing[team.selected->kind].limit;
+    if (coop_clear(a,b,foe,limit) && coop_route(a,b,p)) { memcpy(target,b,sizeof b); return 1; }
+    if (!team.side) team.side=1;
+    for (int i=0;i<2;i++) {
+        coop_arc(a,p,foe,limit,radius,0,i ? -team.side : team.side,b);
+        if (coop_route(a,b,p)) {
+            if (i) team.side=-team.side;
+            memcpy(target,b,sizeof b);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int coop_clearance(const float *a,const float *p,const float *foe,float *target) {
+    float b[3];
+    int bow=0;
+    const float *origin=coop_plan.spin ? p : coop_plan.origin;
+    if (!coop_hazard_hold(a,origin,target,coop_plan.spin,coop_plan.blast,coop_plan.tx,coop_plan.tz,b,&bow) &&
+        !coop_hazard_hold(a,origin,foe,0,coop_plan.blast,coop_plan.tx,coop_plan.tz,b,&bow)) return 0;
+    if (bow) team.ranged=1;
+    if (bow && !coop_route(a,b,p)) memcpy(b,a,sizeof b);
+    memcpy(target,b,sizeof b);
+    coop_plan.hold=1;
+    return 1;
+}
+
+/* Sensor contacts do not carry a killer ID. Correlate a zero-life read
+   with this target's swing/contact or a successfully released arrow. */
+static struct {
+    uint32_t id;
+    unsigned fired;
+    float swing, contact, flight;
+    int lonk_got_last_kill, link_stole_kill;
+} finish;
+
+static void coop_finish_watch(const struct coop_track *t) {
+    if (!t || !coop_active || team.quiet || t->id!=duel.target_id) {
+        finish.id=0;
+        return;
+    }
+    if (finish.id!=t->id) {
+        finish.id=t->id;
+        finish.swing=finish.contact=finish.flight=0;
+    }
+    finish.swing=fmaxf(0,finish.swing-lonk_dt);
+    finish.contact=fmaxf(0,finish.contact-lonk_dt);
+    finish.flight=fmaxf(0,finish.flight-lonk_dt);
+    if (duel.committed && ((lonk_gait>=GAIT_CUT1 && lonk_gait<=GAIT_JUMP_CUT) ||
+        lonk_gait==GAIT_SPIN || lonk_gait==GAIT_SPIN_L ||
+        (lonk_gait>=GAIT_HEAVY_SPIN && lonk_gait<=GAIT_HEAVY_JUMP))) finish.swing=.45f;
+    if (finish.swing && melee_contacts && melee_gait && melee_gait==lonk_gait &&
+        wl_dist(lonk_anchor,t->pos)<spacing[t->kind].body+3.5f) finish.contact=.10f;
+    if (volley.fired && volley.fired!=finish.fired && volley.fired==volley.serial && volley.mode==2)
+        finish.flight=.15f+wl_dist(lonk_anchor,t->pos)/40;
+    finish.fired=volley.fired;
+}
+
+static void coop_finish_read(const struct coop_track *t,int life) {
+    if (life || !t->engaged || t->id!=finish.id) return;
+    finish.lonk_got_last_kill=finish.contact>0 || (finish.flight>0 && finish.flight<=.22f);
+    finish.link_stole_kill=!finish.lonk_got_last_kill && finish.swing>0;
+}
+
+static void step_choose_target(struct step_ctx *ctx) {
+    uint64_t frame = ctx->frame;
+    uintptr_t player = ctx->player;
+    int coop = 0, medic = 0;
+    float *p = ctx->p;
+    float fx = ctx->fx, fz = ctx->fz;
+    uint32_t id = ctx->id;
+    int changed = ctx->changed;
+    float bow_dy = ctx->bow_dy, moved_p = ctx->moved_p;
+    char *all = ctx->all;
+    struct travel_input travel = ctx->travel;
+    int discontinuity = ctx->discontinuity, escort = ctx->escort, passage = 0;
+    int crouch = ctx->crouch, follower = ctx->follower, whistle_consumed = ctx->whistle_consumed;
+
     /* PouchPlayer puts itself at 0,0,0: an anchor taken from there (or left far behind) starts 4 m in front of the player */
     if (!escort && hypotf(lonk_anchor[0] - p[0], lonk_anchor[2] - p[2]) > 100) {
         lonk_reset_motion();
         lonk_anchor[0] = p[0] + fx * 4; lonk_anchor[1] = p[1]; lonk_anchor[2] = p[2] + fz * 4;
     }
-    float low_target[3]={p[0],p[1],p[2]};
+    float *low_target = ctx->low_target;
+    memcpy(low_target, p, sizeof ctx->low_target);
     if (discontinuity || escort || !follower) sneak_path(p,lonk_anchor,-1,low_target);
     if (!escort && follower && !lonk_air && !lonk_swim && !lonk_climb && !lonk_falling && !lonk_jump &&
         ground_mode==GROUND_TERRAIN) passage=sneak_path(p,lonk_anchor,crouch,low_target);
-    int silent=escort || passage || stealth>0;
+    int silent=escort || passage || ctx->quiet;
     ride_stowed=escort;
     int hold_mood=silent || travel.whistle || (follower && travel.sail);
     if (!hold_mood && lonk_brain && !lonk_phase_left) lonk_roll();
@@ -1180,14 +1559,14 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     unsigned edges=wl_edges(cues.bits);
     if (!*all) wl.primed=0;
     int camera=cues.camera;
-    float lens[2] = {0};
+    float *lens = ctx->lens;
+    lens[0] = lens[1] = 0;
     int lens_ok = 0;
     int roll = slot_is(all,"FrontRoll") || test_step;
     uintptr_t buddy=0;
     uint32_t buddy_id=0;
     for (unsigned i=0;i<stalker_count;i++)
         if (is_lonk_name(stalkers[i].name)) { buddy=stalkers[i].actor; buddy_id=stalker_id[i]; }
-    static struct rival_health ally_health;
     static float pressure_delay, clear_time;
     static int last_life, last_mode;
     static int previous_hp;
@@ -1233,7 +1612,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     int quiet=silent || travel.sail || sail.side || recall || lonk_kind==LONK_STAY || !buddy || hp<=0 ||
               test_combo || test_lock || lonk_fake_enemy || lonk_swim || lonk_climb || lonk_you_moved;
     team.quiet=quiet ? (recall ? 2 : .5f) : fmaxf(0,team.quiet-lonk_dt);
-    team.hurt=!team.quiet && hp>0 && last_life>hp && strstr(all,"Damage") ?
+    ctx->hp_loss=hp>0 && last_life>hp && strstr(all,"Damage");
+    team.hurt=!team.quiet && ctx->hp_loss ?
               .6f : fmaxf(0,team.hurt-lonk_dt);
     last_life=hp;
     team.armed=player_drawn;
@@ -1262,9 +1642,17 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     lonk_fight_cooldown = tick_down(lonk_fight_cooldown);
     lonk_enemy_left = tick_down(lonk_enemy_left);
     if (lonk_fake_enemy) { lonk_fake_enemy = tick_down(lonk_fake_enemy); memcpy(lonk_enemy, lonk_fake_at, sizeof lonk_enemy); lonk_enemy_left = 180; }
+    ctx->victory=0;
+    if (reset_team || changed) memset(&finish,0,sizeof finish);
+    coop_finish_watch(team.selected);
     team.scan-=lonk_dt;
     if (!silent && !travel.sail && !sail.side && team.scan<=0 && !lonk_fake_enemy && ground_mode==GROUND_TERRAIN && isfinite(lonk_anchor[1])) {
         team.scan=fmaxf(0,team.scan+.25f);
+        /* The sweep can retire the selected slot before the normal read. */
+        if (team.selected && finish.id) {
+            float pos[3];
+            coop_finish_read(team.selected,coop_read(team.selected,pos));
+        }
         char seen[64];
         float e[3];
         if (lonk_look_enemy(lonk_anchor, p, fx, fz, focus, ++team.serial, e, seen)) {
@@ -1287,33 +1675,23 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         }
     }
 #endif
-    float *a = lonk_anchor, target[3] = {p[0], p[1], p[2]}, speed = stalk_speed, stop = stalk_stop;
+    float *a = lonk_anchor, *target = ctx->target, speed = stalk_speed, stop = stalk_stop;
+    memcpy(target, p, sizeof ctx->target);
     int face_player = 1, buddy_face = 0, entering = !lonk_entered;
     int relocated = 0;
-    static int to_goto;
     /* stalking you or behind you, he sprints when you do, or when he's fallen behind (more than 8 m off, till he's within 4).
        Behind only had his run: you sprinted off at 8 m/s and he jogged after you at 5.7 (tested) */
     static int stalk_dash;
     float off = hypotf(p[0] - a[0], p[2] - a[2]);
     stalk_dash = player_sprinting || off > 8 || (stalk_dash && off > 4);
     if ((lonk_kind == LONK_STALK || lonk_kind == LONK_BEHIND) && stalk_dash) speed = LONK_SPRINT;
-    static struct {
-        float clock, recovery, duration, recoil[2], pressure, chain, read_charge, counter, guard_age;
-        int reverse, reaction, hits, tagged, committed, move, evade, dead;
-        struct rival_health health;
-        float cooldown, opening, heading[2], travel;
-        float spin_wait, brace, after_burst, last_gap;
-        int disengage, heavy, finish, punished;
-        unsigned sequence;
-        uintptr_t owner, twin;
-        uint32_t target_id, warned;
-        float guard_dir[2], riposte;
-    } duel;
 #if defined(TOTK_GAME_V143)
     int execute=0;
+    coop_orders(ctx,focus,hp,lonk_kind==LONK_BUDDY || lonk_kind==LONK_FIGHT);
     struct coop_track *foe_track=team.selected;
     float pressure=coop_pressure(a);
     struct pack_read pack=coop_pack(a);
+    if (coop_plan.rescue || coop_plan.spin) medic=0;
     static float aid_wait;
     if (!medic || !coop_active || !duel.committed) aid_wait=0;
     else aid_wait+=lonk_dt;
@@ -1323,6 +1701,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     if (foe_track && lonk_enemy_left && !team.quiet && combat_mood && foe_track->age<=.35f) {
         int life=coop_read(foe_track,lonk_enemy);
         if (life<=0) {
+            coop_finish_read(foe_track,life);
             coop_drop(foe_track,life);
             team.scan=0;
         } else {
@@ -1341,10 +1720,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
     if (coop || medic || !combat_mood || team.quiet || team.selected || lonk_air || lonk_falling)
         team.celebration=0;
+    if (!team.celebration) finish.lonk_got_last_kill=finish.link_stole_kill=0;
     if (team.celebration>0) {
         team.celebration=fmaxf(0,team.celebration-lonk_dt);
         if (team.clear_scans>=2 && team.celebration<=(team.boss ? 2.5f : 3.3f)) {
-            if (lonk_armed) {
+            if (finish.lonk_got_last_kill) ctx->victory=SOUL_WIN;
+            else if (finish.link_stole_kill) ctx->victory=SOUL_STOLEN;
+            else if (lonk_armed) {
                 if (!low_roof(a,3) && lonk_emote_start(GAIT_JUMP)) lonk_jump=LONK_JUMP;
             } else if (lonk_emote_start(GAIT_PARTY)) lonk_emote_left=team.boss ? 110 : 65;
             team.celebration=0;
@@ -1566,12 +1948,15 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             if (duel.riposte && !duel.committed) execute=1;
             float dy=foe[1]-a[1];
             team.ranged=coop_bow(foe_track->kind,range_to_foe,dy,team.ranged,pressure,team.blocked);
+            if (coop_plan.rescue || coop_plan.intercept) team.ranged=0;
+            if (coop_plan.spin) team.ranged=1;
             duel.spin_wait=fmaxf(0,duel.spin_wait-lonk_dt);
             duel.after_burst=fmaxf(0,duel.after_burst-lonk_dt);
             duel.brace=fmaxf(0,duel.brace-lonk_dt);
             if (!duel.committed && !team.ranged) {
                 int sword=lonk_armed && (!strcmp(lonk_arm_kind,"Sword") || !strcmp(lonk_arm_kind,"Lsword"));
-                duel.move=coop_move(duel.sequence,range_to_foe,execute,pack.tight>=2 && sword && !duel.spin_wait);
+                duel.move=coop_plan.rescue ? RIVAL_DASH :
+                    coop_move(duel.sequence,range_to_foe,execute,pack.tight>=2 && sword && !duel.spin_wait);
             }
         }
         duel.dead = life == 0 || (duel.dead && life < 0);
@@ -1717,6 +2102,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                  (!ambush || (!rv.shot && rv.elapsed<=2)) &&
                  rival_aim(direction,origin,aim,1) && bow_terrain(origin,aim);
         }
+        if (coop && coop_plan.pincer && !coop_plan.spin && !duel.committed) {
+            float dot=(p[0]-foe[0])*(a[0]-foe[0])+(p[2]-foe[2])*(a[2]-foe[2]);
+            coop_plan.flanking=dot>-.8660254f*wl_dist(p,foe)*range_to_foe;
+            if (coop_plan.flanking) lane=0;
+        }
+        if (coop && coop_plan.spin && off<3.8f) lane=0;
         int drawing=volley.elapsed>0;
         duel_bow=bow_tick(lane,lonk_dt);
         if (ambush && drawing && duel_bow!=GAIT_BOW_AIM) rv.shot=1;
@@ -1728,10 +2119,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (coop) {
             float ring=!profile->close ? profile->ring :
                        team.ranged && fabsf(a[1]-foe[1])>1.2f ? 9 : profile->close;
-            coop_steer(a,p,foe,target,ring,0);
+            if (!coop_position(a,p,foe,ring,target)) {
+                coop_plan.flanking=0;
+                coop_steer(a,p,foe,target,ring,0);
+            }
             int blocked=range_to_foe>4 && hypotf(target[0]-a[0],target[2]-a[2])<.05f;
             team.blocked=blocked ? team.blocked+lonk_dt : 0;
-            speed=range_to_foe>4 ? LONK_SPRINT : LONK_RUN;
+            speed=coop_plan.rescue || range_to_foe>4 ? LONK_SPRINT : LONK_RUN;
             stop=.09f;
             break;
         }
@@ -2018,6 +2412,10 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #if defined(TOTK_GAME_V143)
     if (coop) {
         ally_health=duel.health;
+        if (!duel.recovery && !duel.health.retreat && (coop_plan.spin || coop_plan.blast>0) &&
+            coop_clearance(a,p,foe,target)) {
+            speed=LONK_SPRINT; stop=.08f;
+        }
         if (!volley.elapsed) team.draw_id=0;
         if ((duel.recovery && duel.reaction!=GAIT_PARRY) || duel.health.retreat==1) coop_steer(a,p,foe,target,0,1);
     } else if (combat_mood && ally_health.retreat==2 && !team.quiet) {
@@ -2025,17 +2423,45 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         speed=0;
     }
 #endif
-    int companion_clip=0;
-    /* standing about with you for a while (buddy, both still), now and then he looks up or around, or has a snack */
-    static unsigned idle_frames;
-    if (!coop && !medic && lonk_kind == LONK_BUDDY && player_speed < 0.3f && hypotf(target[0] - a[0], target[2] - a[2]) < 0.3f) idle_frames += lonk_ticks;
-    else idle_frames = 0;
+
+    ctx->coop = coop; ctx->medic = medic; ctx->passage = passage; ctx->silent = silent;
+    ctx->cues = cues; ctx->edges = edges; ctx->camera = camera; ctx->lens_ok = lens_ok;
+    ctx->roll = roll; ctx->hp = hp; ctx->combat_mood = combat_mood;
+    ctx->reset_team = reset_team; ctx->focus = focus; ctx->speed = speed; ctx->stop = stop;
+    ctx->face_player = face_player; ctx->buddy_face = buddy_face; ctx->entering = entering;
+    ctx->relocated = relocated; ctx->off = off; ctx->execute = execute;
+    ctx->foe_track = foe_track; ctx->pack = pack; ctx->profile = profile; ctx->ready = ready;
+    ctx->foe = foe; ctx->range_to_foe = range_to_foe;
+}
+
+static void step_player_actions(struct step_ctx *ctx) {
+    uint64_t frame = ctx->frame;
+    uintptr_t player = ctx->player;
+    int coop = ctx->coop, medic = ctx->medic;
+    float *p = ctx->p;
+    float fx = ctx->fx, fz = ctx->fz;
+    int bow_time = 0;
+    float moved_p = ctx->moved_p, across = ctx->across, along = ctx->along;
+    char *all = ctx->all;
+    struct travel_input travel = ctx->travel;
+    int escort = ctx->escort, passage = ctx->passage;
+    int crouch = ctx->crouch, whistle_consumed = ctx->whistle_consumed;
+    float *low_target = ctx->low_target;
+    int silent = ctx->silent;
+    int roll = ctx->roll;
+    float *a = lonk_anchor;
+    float *target = ctx->target;
+    float speed = ctx->speed, stop = ctx->stop;
+    int face_player = ctx->face_player, buddy_face = ctx->buddy_face;
+    int execute = ctx->execute;
+    struct coop_track *foe_track = ctx->foe_track;
+    struct pack_read pack = ctx->pack;
+    const struct coop_profile *profile = ctx->profile;
+    float ready = ctx->ready;
+    const float *foe = ctx->foe;
+    float range_to_foe = ctx->range_to_foe;
+
 #if defined(TOTK_GAME_V143)
-    /* he watches what you do (your body slot's command, when it changes): you jump (or flip, or roll), he jumps a beat
-       later; you get hit (frozen, eaten), he startles; you swing at him, he's mad (LONK_MAD); you whistle, he comes; you open a chest,
-       get something or cook something great, he celebrates; you cook something bad, yuck; you climb or glide, he looks up
-       at you; you start Ultrahand, look around or talk to someone, he looks around too */
-    char *cur = all;
     int follows_low = !escort && !coop && !medic && (lonk_kind == LONK_BUDDY || lonk_kind == LONK_STALK || lonk_kind == LONK_BEHIND);
     test_step = tick_down(test_step);
     test_sneak = tick_down(test_sneak);
@@ -2049,7 +2475,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
     int grounded_low = !lonk_air && !lonk_swim && !lonk_climb && !lonk_falling && !lonk_jump && isfinite(a[1]);
     passage=passage && follows_low && grounded_low;
-    if (passage) memcpy(target,low_target,sizeof target);
+    if (passage) memcpy(target,low_target,sizeof ctx->target);
     lonk_sneak = grounded_low && ((follows_low && crouch) || passage || test_sneak || test_step);
     /* FrontRoll is a low step. The feet lift inside the clip, while the
        player's ground point travels about 3.7 m without a ballistic jump. */
@@ -2057,7 +2483,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     step_age = roll && lonk_sneak ? step_age + lonk_dt : 0;
     if (lonk_sneak) {
         if (lonk_emote != GAIT_JUMP) lonk_emote_left = 0;
-        idle_frames = 0;
         if (passage) {
             stop=0;
             face_player = 0;
@@ -2068,7 +2493,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     /* A dodge keeps its take-off direction, even if you release targeting
        mid-jump. SideStep includes forward jumps: wait for travel to tell. */
     static int last_step, was_side;
-    static float dodge_age, lock_left, recover, launch[2];
+    static float lock_left;
     int side_step = !strncmp(all, "SideStep|", 9) || !strcmp(all, "SideStep");
     int flip = !strncmp(all, "BackFlip|", 9) || !strcmp(all, "BackFlip");
     int step = flip ? 2 : side_step;
@@ -2096,12 +2521,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         duel.counter = duel.read_charge >= .55f ? .32f : fmaxf(0,duel.counter-lonk_dt);
         if (!duel.recovery && !duel.pressure && !duel.health.retreat && !duel.dead &&
             !dodge && !recover && grounded_low && !duel_bow && !duel.committed &&
-            (!coop || (!duel.brace && !duel.disengage)) && duel.clock >= ready &&
+            (!coop || (!coop_plan.hold && !coop_plan.flanking && !duel.brace && !duel.disengage)) && duel.clock >= ready &&
             !duel.opening && (!coop || (!team.ranged && range_to_foe>=profile->limit)) &&
             range_to_foe > .1f && reach < (duel.move == RIVAL_DASH ? 3.05f : coop && duel.move==RIVAL_SPIN ? 2.81f : 2.05f) &&
             !duel.counter && !duel.read_charge && lonk_armed && facing_foe(face,a,foe,range_to_foe)) {
             duel.committed = 1;
-            if (coop && execute) duel.clock=ready+.36f+lonk_dt;  /* straight to CutS1 */
+            if (coop && (execute || coop_plan.rescue)) duel.clock=ready+.36f+lonk_dt;  /* skip the wind-up */
             if (coop && duel.move==RIVAL_SPIN) duel.spin_wait=5.5f;
             duel.finish = 0;
             ++duel.sequence;
@@ -2185,7 +2610,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     lonk_winding = cut >= GAIT_WINDUP && cut <= GAIT_WINDUP_3 ? lonk_winding + lonk_dt : 0;
     if (lonk_winding >= .65f) cut = cut == GAIT_WINDUP_L ? GAIT_CHARGE_L : GAIT_CHARGE;
     if (cut) {
-        idle_frames = 0;
         if (lonk_emote == GAIT_EQUIP || lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP ||
             (airborne_cut && lonk_emote == GAIT_JUMP)) lonk_emote_left = 0;
     }
@@ -2200,7 +2624,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     shot=air_pose(&draw,air_bow,shot,travel.empty_upper,fminf(lonk_dt_wall,1.f/15));
     bow_time=air_bow && shot;
     if (bow) {
-        idle_frames = 0;
         if (lonk_emote == GAIT_EQUIP || lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP ||
             (air_bow && shot && lonk_emote == GAIT_JUMP)) lonk_emote_left = 0;
     }
@@ -2218,7 +2641,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (duel.health.retreat == 1) face_player = 0;
     }
     if (locking) {
-        idle_frames = 0;
         if (lonk_emote == GAIT_LOOK || lonk_emote == GAIT_LOOKUP || lonk_emote == GAIT_EAT) lonk_emote_left = 0;
     }
     int incoming_cut = !coop && (!strncmp(all,"Cut",3) || !strncmp(all,"ChargeAttack",12));
@@ -2291,11 +2713,162 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     lonk_fake_climbjump = tick_down(lonk_fake_climbjump);
     lonk_you_climbjump = strstr(all, "ClimbJump") != NULL || lonk_fake_climbjump;
     if (lonk_you_glide && lonk_emote==GAIT_LOOKUP) lonk_emote_left=0;
+#endif
+
+    ctx->bow_time = bow_time; ctx->passage = passage; ctx->roll = roll; ctx->speed = speed;
+    ctx->stop = stop; ctx->face_player = face_player; ctx->buddy_face = buddy_face;
+    ctx->grounded_low = grounded_low;
+    ctx->side_step = side_step; ctx->flip = flip; ctx->dueling = dueling;
+    ctx->attack = attack; ctx->cut = cut; ctx->heavy = heavy;
+    ctx->airborne_cut = airborne_cut; ctx->bow = bow; ctx->air_bow = air_bow;
+    ctx->shot = shot; ctx->locking = locking;
+    ctx->follows_low = follows_low; ctx->follows_lock = follows_lock;
+}
+
+static int soul_hostile(const float *p) {
+    for (unsigned i=0;i<8;i++) {
+        const struct coop_track *t=&team.tracks[i];
+        if (t->actor && t->life>0 && t->age<.75f && wl_dist(t->pos,p)<=8) return 1;
+    }
+    return lonk_enemy_left && wl_dist(lonk_enemy,p)<=8;
+}
+
+static int soul_photo(int camera,int whistle) {
+    /* The stationary lock gait carries the equipped guard layers. */
+    static const int poses[]={GAIT_PARTY,GAIT_LOCK,GAIT_SURPRISE};
+    if (!soul.photo) soul.photo=1;
+    else if ((camera && !soul.camera) || (whistle && !soul.whistle)) soul.photo=soul.photo%3+1;
+    return poses[soul.photo-1];
+}
+
+static int soul_idle(struct step_ctx *ctx,int available) {
+    if (!available || player_speed>=.2f || ctx->moved_p>.3f || fabsf(ctx->bow_dy)>.3f ||
+        (soul.idle && hypotf(wl_dist(ctx->p,soul.anchor),ctx->p[1]-soul.anchor[1])>.3f)) {
+        soul.idle=0;
+        return 0;
+    }
+    if (!soul.idle) memcpy(soul.anchor,ctx->p,sizeof soul.anchor);
+    unsigned before=soul.idle;
+    if (soul.idle<1080) soul.idle+=lonk_ticks;
+    if (soul.idle<360) return 0;
+    if (soul.idle<450) return GAIT_LOOK;
+    if (soul.idle<900) return 0;
+    if (before<900) {
+        unsigned n=soul.snacks++;
+        soul.snack=(n*7+3)%20<3 ? GAIT_YUCK : n%2 ? GAIT_MEAL : GAIT_EAT;
+    }
+    if (wl.prop.key && wl_dist(lonk_anchor,wl.prop.at)<4 && wl_dist(ctx->p,wl.prop.at)<5)
+        return GAIT_LOW;
+    return soul.idle<1080 ? soul.snack : 0;
+}
+
+static void soul_start(enum soul_event event,unsigned ticks) {
+    soul.event=event; soul.left=ticks; soul.wait=0;
+    soul.idle=0;
+}
+
+static void soul_tick(struct step_ctx *ctx,int companion,int available,int poke) {
+    int whistle=ctx->travel.whistle;
+    int call=whistle && !soul.whistle && ctx->off<4.5f && lonk_kind==LONK_BUDDY;
+    int photo=lonk_kind==LONK_PHOTO;
+    int pose=photo ? soul_photo(ctx->camera,whistle) : 0;
+    soul.whistle=whistle;
+    soul.camera=ctx->camera;
+    soul.call_cd=tick_down(soul.call_cd);
+    soul.poke_cd=tick_down(soul.poke_cd);
+    soul.mishap_cd=tick_down(soul.mishap_cd);
+    ctx->soul_gait=ctx->look_away=0;
+    if (ctx->dueling || coop_active || rv.phase || ctx->hp<=0 || ctx->silent || ctx->travel.ride ||
+        strstr(ctx->all,"Swim") || strstr(ctx->all,"Surfing") ||
+        ctx->travel.sail || surf.pose || lonk_climb || lonk_swim || lonk_air || !ctx->grounded_low ||
+        lonk_you_climb || lonk_you_glide || lonk_pose>=0 || test_lock || test_combo ||
+        ground_mode!=GROUND_TERRAIN || ctx->changed || ctx->moved_p>2 || fabsf(ctx->bow_dy)>2) {
+        soul_interrupt();
+        return;
+    }
+    if (photo) {
+        soul_interrupt();
+        if (!ctx->lens_ok || ctx->cut || ctx->shot || dodge) return;
+        ctx->soul_gait=pose;
+        ctx->look_away=pose==GAIT_SURPRISE;
+    } else {
+        int near=(call || ctx->hp_loss || soul.event==SOUL_CALL) && soul_hostile(ctx->p);
+        if (soul.event && !(soul.event==SOUL_WIN && lonk_gait!=GAIT_PARTY && soul.wait<60))
+            soul.left=tick_down(soul.left);
+        else if (soul.event==SOUL_WIN) soul.wait+=lonk_ticks;
+        if (ctx->victory) soul_start(ctx->victory,ctx->victory==SOUL_WIN ? 72 : 60);
+        else if (poke && !soul.poke_cd) {
+            soul_start(SOUL_POKE,75);
+            soul.poke_cd=300;
+            sound_cue(S_GUARD,ctx->frame);
+        } else if (ctx->hp_loss && companion && !near && !soul.mishap_cd && ctx->off<20) {
+            soul_start(SOUL_MISHAP,120);
+            soul.mishap_cd=360;
+        } else if (call && !near && !soul.call_cd && !ctx->medic) {
+            soul_start(SOUL_CALL,18);
+            soul.hop=lonk_armed || lonk_v>.3f;
+            soul.call_cd=330;
+        }
+        if (soul.event==SOUL_CALL && (near || ctx->off>=4.5f || lonk_kind!=LONK_BUDDY)) soul_interrupt();
+        if (soul.event==SOUL_CALL && !soul.left) {
+            sound_cue(S_CALL,ctx->frame);
+            if ((soul.hop || lonk_armed || lonk_v>.3f) && !low_roof(lonk_anchor,3) && lonk_emote_start(GAIT_JUMP)) {
+                lonk_jump=LONK_JUMP;
+                soul_interrupt();
+                return;
+            }
+            soul_start(SOUL_ACK,72);
+        }
+        if (!soul.left) soul.event=SOUL_NONE;
+        switch (soul.event) {
+        case SOUL_CALL: break;  /* turn first */
+        case SOUL_ACK: case SOUL_WIN: ctx->soul_gait=GAIT_PARTY; break;
+        case SOUL_MISHAP: ctx->soul_gait=soul.left>72 ? GAIT_SURPRISE : GAIT_SULK; break;
+        case SOUL_POKE: ctx->soul_gait=soul.left>60 ? GAIT_SHIELD_HIT : GAIT_SULK; break;
+        case SOUL_STOLEN: ctx->soul_gait=GAIT_SULK; break;
+        default:
+            ctx->soul_gait=soul_idle(ctx,available && !wl.active && !lonk_emote_left);
+            if (!ctx->soul_gait) return;
+        }
+    }
+    if (wl.active) wl_stop();
+    if (ctx->soul_gait && ctx->soul_gait!=GAIT_LOCK && ctx->soul_gait!=GAIT_SHIELD_HIT) {
+        if (lonk_twin && (lonk_armed || lonk_bow || lonk_shield)) sheathe_request=1;
+        ride_stowed=1;
+    }
+    lonk_emote_left=0;
+    ctx->cut=ctx->heavy=ctx->locking=ctx->bow=ctx->shot=0;
+    ctx->buddy_face=0;
+    ctx->face_player=1;
+    memcpy(ctx->target,lonk_anchor,sizeof ctx->target);
+}
+
+static void step_world_life_and_soul(struct step_ctx *ctx) {
+    uintptr_t player = ctx->player;
+    float *p = ctx->p, *a = lonk_anchor, *target = ctx->target;
+    float fx = ctx->fx, fz = ctx->fz, off = ctx->off;
+    float bow_dy = ctx->bow_dy, moved_p = ctx->moved_p;
+    char *all = ctx->all, *cur = all;
+    char (*your_cmds)[48] = ctx->your_cmds;
+    struct travel_input travel = ctx->travel;
+    struct wl_input cues = ctx->cues;
+    unsigned edges = ctx->edges;
+    int camera = ctx->camera, hp = ctx->hp, focus = ctx->focus;
+    int escort = ctx->escort, passage = ctx->passage, crouch = ctx->crouch, silent = ctx->silent;
+    int whistle_consumed = ctx->whistle_consumed, discontinuity = ctx->discontinuity;
+    int follows_low = ctx->follows_low, follows_lock = ctx->follows_lock;
+    int coop = ctx->coop, medic = ctx->medic, grounded_low = ctx->grounded_low;
+    int dueling = ctx->dueling, cut = ctx->cut, shot = ctx->shot, locking = ctx->locking;
+
+    /* he watches what you do (your body slot's command, when it changes): you jump (or flip, or roll), he jumps a beat
+       later; you get hit (frozen, eaten), he startles; you swing at him, he's mad (LONK_MAD); you whistle, he comes; you open a chest,
+       get something or cook something great, he celebrates; you cook something bad, yuck; you climb or glide, he looks up
+       at you; you start Ultrahand, look around or talk to someone, he looks around too */
     int companion=lonk_kind==LONK_BUDDY || (lonk_brain && lonk_kind==LONK_STALK && !lonk_no_buddy);
     int safe=!silent && wl_allowed(rv.phase || dueling, coop_active || medic || lonk_enemy_left || cut || shot ||
                         locking || dodge || focus || lonk_armed || hp<=0,
                         !grounded_low || lonk_you_climb || lonk_you_glide || cues.busy,
-                        lonk_sneak || crouch || cues.low || passage || (sneak_release>0 && !wl.active),
+                        lonk_sneak || crouch || cues.low || passage || (sneak_release>0 && !wl.active && soul.idle<900),
                         lonk_pose>=0 || !*all || ground_mode!=GROUND_TERRAIN);
     {   /* your camera comes out (the pad up, or a selfie): he photobombs it */
         if (safe && lonk_kind != LONK_PHOTO &&
@@ -2308,8 +2881,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         }
         lonk_you_camera = camera;
     }
-    static unsigned match_serial;
-    static float match_g;
     static int supported;
     int ordinary=follows_low && !rv.phase && !lonk_enemy_left && !test_lock && !test_combo && grounded_low && !silent && !discontinuity && !locking && !shot && !cut &&
                  !lonk_emote_left && !lonk_you_moved && !travel.throwing && off<20 && ground_mode==GROUND_TERRAIN;
@@ -2329,6 +2900,23 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             cur=cur[len] ? cur+len+1 : NULL;
         }
         cur=NULL;
+    }
+    /* Consume only the relevant command edges. Keep ordinary provocations
+       in auto mode and leave the other animation slots independent. */
+    int poke=0;
+    if (!escort && !dueling && !rv.phase && companion) {
+        int friendly=lonk_kind==LONK_BUDDY && melee_ff<0 && !lonk_enemy_left && !team.selected &&
+                     off>.1f && off<=2 && (fx*(a[0]-p[0])+fz*(a[2]-p[2]))>.5f*off;
+        const char *cmd=all;
+        for (int i=0;i<4 && cmd;i++) {
+            int sword=friendly && (!strncmp(cmd,"CutS",4) || slot_is(cmd,"CutDash"));
+            if (sword || (!strncmp(cmd,"Damage",6) && (ctx->hp_loss || soul.mishap_cd))) {
+                if (sword && !slot_is(cmd,your_cmds[i])) poke=1;
+                snprintf(your_cmds[i],sizeof your_cmds[i],"%.*s",(int)strcspn(cmd,"|"),cmd);
+            }
+            cmd=strchr(cmd,'|');
+            if (cmd) ++cmd;
+        }
     }
     for (int slot = 0; slot < 4 && !escort; slot++) {
         if (!cur) { your_cmds[slot][0]=0; continue; }
@@ -2402,13 +2990,34 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                   !rv.phase && !camera && !whistle_consumed && player_speed<.3f && lonk_speed<.2f &&
                   !strstr(all,"Swim") && moved_p<.1f && fabsf(bow_dy)<.1f && !lonk_jump && !lonk_you_moved;
     wl_tick(player,a,p,fx,fz,cues,edges,available,
-            idle_frames>420 && arc4random_uniform(800)<lonk_ticks, face[0]*fx+face[1]*fz>.81915f);
-    companion_clip=wl_owned();
+            companion, face[0]*fx+face[1]*fz>.81915f);
+    soul_tick(ctx,companion,available,poke);
+    ctx->companion_clip = wl_owned();
     if (wl.active) {
         target[0]=a[0]; target[2]=a[2];
-        buddy_face=0; face_player=1; idle_frames=0;
+        ctx->buddy_face=0; ctx->face_player=1;
     }
-#endif
+
+    ctx->safe = safe;
+    ctx->watch_throw = watch_throw;
+}
+
+static void step_duel_contact(struct step_ctx *ctx) {
+    uint64_t frame = ctx->frame;
+    uintptr_t player = ctx->player;
+    int coop = ctx->coop;
+    float *p = ctx->p;
+    float fx = ctx->fx, fz = ctx->fz, moved_p = ctx->moved_p;
+    char *all = ctx->all;
+    int hp = ctx->hp;
+    float *a = lonk_anchor;
+    float *target = ctx->target;
+    float speed = ctx->speed;
+    int entering = ctx->entering;
+    float off = ctx->off;
+    int grounded_low = ctx->grounded_low, side_step = ctx->side_step, flip = ctx->flip;
+    int dueling = ctx->dueling, cut = ctx->cut, shot = ctx->shot, locking = ctx->locking;
+
     /* you keep shoving him (in his 1.1 m, moving): he sulks */
     static unsigned shoved;
     if (hypotf(p[0] - a[0], p[2] - a[2]) < 1.2f && player_speed > 1) shoved += lonk_ticks;
@@ -2565,6 +3174,32 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (rv.phase==RV_LOST || rv.phase==RV_WARN || rv.phase==RV_WON) { target[0]=a[0]; target[2]=a[2]; speed=0; }
     }
 #endif
+
+    ctx->speed = speed; ctx->dueling = dueling; ctx->cut = cut; ctx->shot = shot;
+    ctx->locking = locking;
+}
+
+static void step_steer(struct step_ctx *ctx) {
+    uint64_t frame = ctx->frame;
+    int coop = ctx->coop, medic = ctx->medic;
+    float *p = ctx->p;
+    float fx = ctx->fx, fz = ctx->fz;
+    int bow_time = ctx->bow_time;
+    float moved_p = ctx->moved_p;
+    char *all = ctx->all;
+    struct travel_input travel = ctx->travel;
+    float pvx = ctx->pvx, pvz = ctx->pvz;
+    int discontinuity = ctx->discontinuity, escort = ctx->escort, ride_run = ctx->ride_run;
+    int passage = ctx->passage, roll = ctx->roll;
+    float *a = lonk_anchor;
+    float *target = ctx->target;
+    float speed = ctx->speed, stop = ctx->stop;
+    int face_player = ctx->face_player, buddy_face = ctx->buddy_face, relocated = ctx->relocated;
+    const struct coop_profile *profile = ctx->profile;
+    float ready = ctx->ready, range_to_foe = ctx->range_to_foe;
+    int companion_clip = ctx->companion_clip, grounded_low = ctx->grounded_low;
+    int side_step = ctx->side_step, dueling = ctx->dueling, safe = ctx->safe;
+
     if (lonk_emote_left) {
         /* an emote's time counts once it plays (waiting for his loop to come round ate up to 40 of its frames), or after
            a second of waiting anyway; a jump's always counts (it's only there in case he never lands) */
@@ -2658,7 +3293,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         brake_set=0;
         speed=lonk_v=0;
     }
-    if (dueling && duel.committed && !lonk_air) {
+    if (coop && coop_plan.hold) {
+        brake_set=0;
+        if (!coop_plan.spin || wl_dist(target,a)<.01f) {
+            memcpy(target,a,12);
+            lonk_v=speed=0;
+        }
+    } else if (dueling && duel.committed && !lonk_air) {
         float travel = rival_travel(duel.move,duel.heavy,duel.clock-ready);
         float stride = fminf(fmaxf(0,travel-duel.travel),fmaxf(0,range_to_foe-profile->limit));
         duel.travel = travel;
@@ -2689,7 +3330,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #endif
     float floor_y=0,flight_y=0;
     int flying=0,touchdown=0;
-    static int deep_fall;
     if (!lonk_air || lonk_dive || lonk_swim || lonk_climb || relocated) deep_fall=0;
     if (!discontinuity && lonk_you_glide && !diving && !plunge_time && !relocated && isfinite(a[1]) &&
         (sail.side || (vy<0 && (lonk_air || lonk_falling>12))) &&
@@ -3004,7 +3644,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
     /* Never through the player: overlapping Link reads as a low ceiling and forces a crouch, so keep 1.1 m and slide round */
     float ox = a[0] - p[0], oz = a[2] - p[2], od = hypotf(ox, oz);
-    static unsigned pushed_left;   /* you've been shoving him along: his gait follows how fast he really goes */
     pushed_left = tick_down(pushed_left);
     /* beside you he keeps 1.4 m: running round you in circles he cut in to 1.1 and it looked too close (tested) */
     float keep = lonk_kind == LONK_BUDDY ? 1.4f : 1.1f;
@@ -3045,6 +3684,97 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
        sidestep came in, and he turned 30-40 degrees toward it for a frame and back: the shake meter's facing flicks) */
     if (moved < 2) { mv[0] += (mx / lonk_dt - mv[0]) * ease(0.25f); mv[1] += (mz / lonk_dt - mv[1]) * ease(0.25f); }
     if (lonk_speed > 0.8f && moved > 0.001f && hypotf(mv[0], mv[1]) > 0.3f) { face_player = 0; dx = mv[0]; dz = mv[1]; }
+
+    ctx->face_player = face_player; ctx->buddy_face = buddy_face; ctx->planted = planted;
+    ctx->speed_before = speed_before; ctx->dx = dx; ctx->dz = dz; ctx->want_v = want_v;
+    ctx->room = room; ctx->launch_dive = launch_dive; ctx->floor_y = floor_y;
+    ctx->flight_y = flight_y; ctx->flying = flying; ctx->touchdown = touchdown;
+    ctx->stopping = stopping; ctx->braking = braking; ctx->settling = settling; ctx->mx = mx;
+    ctx->mz = mz; ctx->moved = moved;
+}
+
+static void step_sample_water(const struct step_ctx *ctx) {
+    float *a = lonk_anchor;
+    const float *p = ctx->p;
+    int relocated = ctx->relocated;
+    uint64_t frame = ctx->frame;
+    if (ground_mode == GROUND_TERRAIN) {
+        float feet = relocated || !isfinite(a[1]) ? p[1] : a[1];
+        if (relocated) { clear_water_offset(); water_look = shore_samples = lonk_swim = 0; }
+        if (lonk_climb) {
+            lonk_swim = water_look = shore_samples = 0;
+            plunge_time = 0;
+            clear_water_offset();
+        }
+        else if (lonk_dive || plunge_time > 0 || shore_samples || out_wait || !(water_look = tick_down(water_look))) {
+            float wh = water_at, fh = 0;
+            water_look = 4;
+            int wet = water_surface(a[0], a[2], feet + (plunge_time > 0 ? 4.0f : 2.5f), feet - 4, &wh), bottom = wet && ray_floor(a[0], a[2], wh + 0.5f, wh - 60, &fh, NULL);
+            /* (and the surface at his feet to get in: it's looked for down to 4 m under them, and on a bridge over a river
+               he'd have counted as swimming and dropped to it) */
+            int deep = shore_state(lonk_swim, wet && (lonk_swim || wh > feet - .3f),
+                                   bottom ? wh - fh : 61.f, lonk_dive && vy < 0);
+            if (wet && bottom && fabsf(wh-fh-1.6f) < .5f) water_look = 0;
+            if (deep != lonk_swim) lonk_say("[survey] lonk: %s (surface %.2f, floor %s%.2f, feet %.2f)\n", deep ? "in the water, swims" : "out of the water",
+                                           wet ? wh : 0.0f, bottom ? "" : "none ", bottom ? fh : 0.0f, feet);
+            if (lonk_swim && !deep) {
+                sink_wait = 0;
+                if (lonk_swim_sink < 0) out_wait = (unsigned)lonk_out_frames;
+                if (!out_wait) { a[1] += lonk_swim_sink; clear_water_offset(); }
+            }
+            if (deep && !lonk_swim) {
+                if (out_wait) { a[1] += lonk_swim_sink; feet = a[1]; }
+                clear_water_offset();
+            }
+            /* into the water from a jump: the jump's over (it ends on landing, and water isn't one: he swam along in his
+               take-off pose 1.4 s, off a lily pad, the user) */
+            if (deep && !lonk_swim && lonk_emote_left > 1 && lonk_emote == GAIT_JUMP) lonk_emote_left = 1;
+            if (deep && lonk_dive && !lonk_swim && vy < 0) {
+                /* A previous swim may have left the 1.5 m stroke offset set.
+                   Both the held dive and tread use the unshifted anchor. */
+                clear_water_offset();
+                plunge_start = feet - wh;
+                plunge_depth = 3.1f;
+                plunge_time = 0.00001f;
+            }
+            if (plunge_time > 0) {
+                if (!deep) { plunge_time = 0; lonk_air = lonk_dive = 0; }
+                else if (bottom) plunge_depth = fminf(plunge_depth, fmaxf(1.4f, wh - fh - 0.35f));
+            }
+            if (deep && !lonk_swim && !relocated && !lonk_climb) sound_cue(S_SWIM,frame);
+            lonk_swim = deep;
+            if (deep && wet) water_at = wh;
+        }
+    }
+}
+
+static void step_gait_and_facing(struct step_ctx *ctx) {
+    uint64_t frame = ctx->frame;
+    int coop = ctx->coop;
+    float *p = ctx->p;
+    float fx = ctx->fx, fz = ctx->fz;
+    int bow_time = ctx->bow_time;
+    char *all = ctx->all;
+    struct travel_input travel = ctx->travel;
+    int discontinuity = ctx->discontinuity;
+    float *lens = ctx->lens;
+    int lens_ok = ctx->lens_ok, roll = ctx->roll, combat_mood = ctx->combat_mood;
+    int reset_team = ctx->reset_team;
+    float *a = lonk_anchor;
+    int face_player = ctx->face_player, buddy_face = ctx->buddy_face, relocated = ctx->relocated;
+    const float *foe = ctx->foe;
+    float range_to_foe = ctx->range_to_foe;
+    int grounded_low = ctx->grounded_low, dueling = ctx->dueling;
+    const char *attack = ctx->attack;
+    int cut = ctx->cut, heavy = ctx->heavy, airborne_cut = ctx->airborne_cut, bow = ctx->bow;
+    int air_bow = ctx->air_bow, shot = ctx->shot, locking = ctx->locking;
+    int watch_throw = ctx->watch_throw, planted = ctx->planted;
+    float dx = ctx->dx, dz = ctx->dz, want_v = ctx->want_v, room = ctx->room;
+    float floor_y = ctx->floor_y, flight_y = ctx->flight_y;
+    int flying = ctx->flying, touchdown = ctx->touchdown, stopping = ctx->stopping;
+    int settling = ctx->settling;
+    float mx = ctx->mx, mz = ctx->mz, moved = ctx->moved;
+
 #if defined(TOTK_GAME_V143)
     /* coming down: his fall (a jump past its top, or more than a fifth of a second off a ledge; a step down he just walks off) */
     /* the gait from the speed he means to go (lonk_v, not smoothed: that lagged 20 frames behind every stop), beside you
@@ -3124,54 +3854,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         else move_gait = stride;
     }
     /* Query once at the steered position. Gait and vertical motion consume the same water sample. */
-    if (ground_mode == GROUND_TERRAIN) {
-        float feet = relocated || !isfinite(a[1]) ? p[1] : a[1];
-        if (relocated) { clear_water_offset(); water_look = shore_samples = lonk_swim = 0; }
-        if (lonk_climb) {
-            lonk_swim = water_look = shore_samples = 0;
-            plunge_time = 0;
-            clear_water_offset();
-        }
-        else if (lonk_dive || plunge_time > 0 || shore_samples || out_wait || !(water_look = tick_down(water_look))) {
-            float wh = water_at, fh = 0;
-            water_look = 4;
-            int wet = water_surface(a[0], a[2], feet + (plunge_time > 0 ? 4.0f : 2.5f), feet - 4, &wh), bottom = wet && ray_floor(a[0], a[2], wh + 0.5f, wh - 60, &fh, NULL);
-            /* (and the surface at his feet to get in: it's looked for down to 4 m under them, and on a bridge over a river
-               he'd have counted as swimming and dropped to it) */
-            int deep = shore_state(lonk_swim, wet && (lonk_swim || wh > feet - .3f),
-                                   bottom ? wh - fh : 61.f, lonk_dive && vy < 0);
-            if (wet && bottom && fabsf(wh-fh-1.6f) < .5f) water_look = 0;
-            if (deep != lonk_swim) lonk_say("[survey] lonk: %s (surface %.2f, floor %s%.2f, feet %.2f)\n", deep ? "in the water, swims" : "out of the water",
-                                           wet ? wh : 0.0f, bottom ? "" : "none ", bottom ? fh : 0.0f, feet);
-            if (lonk_swim && !deep) {
-                sink_wait = 0;
-                if (lonk_swim_sink < 0) out_wait = (unsigned)lonk_out_frames;
-                if (!out_wait) { a[1] += lonk_swim_sink; clear_water_offset(); }
-            }
-            if (deep && !lonk_swim) {
-                if (out_wait) { a[1] += lonk_swim_sink; feet = a[1]; }
-                clear_water_offset();
-            }
-            /* into the water from a jump: the jump's over (it ends on landing, and water isn't one: he swam along in his
-               take-off pose 1.4 s, off a lily pad, the user) */
-            if (deep && !lonk_swim && lonk_emote_left > 1 && lonk_emote == GAIT_JUMP) lonk_emote_left = 1;
-            if (deep && lonk_dive && !lonk_swim && vy < 0) {
-                /* A previous swim may have left the 1.5 m stroke offset set.
-                   Both the held dive and tread use the unshifted anchor. */
-                clear_water_offset();
-                plunge_start = feet - wh;
-                plunge_depth = 3.1f;
-                plunge_time = 0.00001f;
-            }
-            if (plunge_time > 0) {
-                if (!deep) { plunge_time = 0; lonk_air = lonk_dive = 0; }
-                else if (bottom) plunge_depth = fminf(plunge_depth, fmaxf(1.4f, wh - fh - 0.35f));
-            }
-            if (deep && !lonk_swim && !relocated && !lonk_climb) sound_cue(S_SWIM,frame);
-            lonk_swim = deep;
-            if (deep && wet) water_at = wh;
-        }
-    }
+    step_sample_water(ctx);
     if (lonk_swim || lonk_dive || lonk_climb || plunge_time) {
         flying=touchdown=0;
         sail=(struct flight){0};
@@ -3247,6 +3930,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     int requested = flying ? (feet_ready ? move_gait : GAIT_GLIDE) : special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? GAIT_FALL : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
                lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_armed && lonk_v < 0.5f ? GAIT_SWING :
                move_gait;
+    if (ctx->soul_gait && !flying && !falls && !lonk_swim && !lonk_climb && !dodge)
+        requested=ctx->soul_gait;
     float playback = pushed_left ? fmaxf(lonk_v, lonk_speed) : lonk_v;
     if (!relocated && !discontinuity && !pushed_left)
         playback=guard_stride(frame,&requested,mx,mz,aim_x,aim_z,playback);
@@ -3267,8 +3952,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     else if (wl.active==WL_VIEW || wl.active==WL_SCOPE || wl.active==WL_CAMP) { hx=fx; hz=fz; }
     if (lens_ok && lonk_kind == LONK_PHOTO && !locking && !dodge && !cut && !shot && !heavy && grounded_low) {
         hx = lens[0] - a[0]; hz = lens[1] - a[2];
+        if (ctx->look_away) { float x=hx; hx=hz; hz=-x; }
     }
 #endif
+    if (ctx->soul_gait==GAIT_LOW && wl.prop.key) {
+        hx=wl.prop.at[0]-a[0]; hz=wl.prop.at[2]-a[2];
+    }
     if (watch_throw) {
         hx=fx; hz=fz;
         /* Turn toward the hand during material selection, then follow the release. */
@@ -3312,7 +4001,17 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
 #endif
     face[0] = hx; face[1] = hz;
-#if defined(TOTK_GAME_V143)
+
+    ctx->cut = cut; ctx->flying = flying; ctx->touchdown = touchdown;
+    ctx->lift_cut = lift_cut; ctx->hx = hx; ctx->hz = hz; ctx->prior_yaw = prior_yaw;
+}
+
+static void step_climb(struct step_ctx *ctx) {
+    uint64_t frame = ctx->frame;
+    float *p = ctx->p;
+    float *a = lonk_anchor;
+    float hx = ctx->hx, hz = ctx->hz, prior_yaw = ctx->prior_yaw;
+
     /* on the wall: lonk_climb_gap off it (a ray 1.4 m up finds it each frame and follows its turns, eased in: he slides
        onto it), sliding sideways towards you at up to 1 m/s, facing it. Up and down with you, 1 m below your feet (he went
        on up past you when you stopped, and stayed up when you climbed down, walking down the wall's face, seen); the ray
@@ -3580,11 +4279,65 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         climb_vy = climb_side_v = climb_fit_d = climb_fit_t = 0;
         regrab_delay = .35f;
     }
-    if (lonk_climb) { no_gain = 0; lonk_no_gain = 0; }   /* (waiting below you on the wall isn't "no way to you") */
-#endif
+    if (lonk_climb) { lonk_no_gain = 0; }   /* (waiting below you on the wall isn't "no way to you") */
+
+    ctx->hx = hx; ctx->hz = hz;
+}
+
+/* Apply pitch after contact has established the support correction. */
+static void step_bow_pitch(const struct step_ctx *ctx) {
+    int shot = ctx->shot;
+    uint64_t frame = ctx->frame;
+    const float *p = ctx->p;
+    float hx = ctx->hx, hz = ctx->hz;
+    /* Once the string is taut, the line between the player's wrists
+       follows the shot. Pivot around his hips and use the existing
+       contact correction to keep both feet under the moving torso. */
+    static float bow_pitch;
+    int drawing = shot == GAIT_BOW_AIM || shot == GAIT_BOW_AIR_AIM;
+    int releasing = shot == GAIT_BOW_SHOOT || shot == GAIT_BOW_AIR_SHOOT;
+    float pitch = releasing ? bow_pitch : 0;
+    if (drawing) {
+        float cell[3], l[3], r[3];
+        int src;
+        for (int j = 0; j < 3; j++) cell[j] = 10 * floorf(p[j] / 10);
+        if (body_bone(0, 1, cell, frame, l, &src) && body_bone(0, 4, cell, frame, r, &src)) {
+            float span = hypotf(l[0]-r[0], l[2]-r[2]);
+            float height = r[1]-l[1], length = hypotf(span, height);
+            if (length > .68f && length < .92f && isfinite(span))
+                pitch = fminf(.26f, fmaxf(-.22f, atan2f(height, span) - .025f));
+        } else pitch = bow_pitch;
+    }
+    bow_pitch += (pitch - bow_pitch) * ease(.23f);
+    if ((!shot && lonk_gait != GAIT_BOW_READY && lonk_gait != GAIT_BOW_CARRY) || lonk_swim || lonk_climb)
+        bow_pitch = 0;
+    if (fabsf(bow_pitch) > .004f && !foot_ik_off && contact.plant == 0) {
+        contact.lean += bow_pitch;
+        contact.back += .88f * sinf(bow_pitch);
+        contact.drop += .88f * (1 - cosf(bow_pitch));
+        contact.fx = hx;
+        contact.fz = hz;
+    }
+}
+
+static void step_water_and_ground(struct step_ctx *ctx) {
+    uint64_t frame = ctx->frame;
+    int coop = ctx->coop;
+    float *p = ctx->p;
+    float fx = ctx->fx, fz = ctx->fz, bow_dy = ctx->bow_dy;
+    int bow_time = ctx->bow_time, escort = ctx->escort;
+    float *a = lonk_anchor;
+    int relocated = ctx->relocated, cut = ctx->cut;
+    float speed_before = ctx->speed_before;
+    int launch_dive = ctx->launch_dive;
+    float floor_y = ctx->floor_y, flight_y = ctx->flight_y;
+    int flying = ctx->flying, touchdown = ctx->touchdown, braking = ctx->braking;
+    float mx = ctx->mx, mz = ctx->mz, moved = ctx->moved;
+    int lift_cut = ctx->lift_cut;
+    float hx = ctx->hx, hz = ctx->hz;
+
     float ground = ground_mode == GROUND_TRAIL || ground_mode == GROUND_TERRAIN ? trail_height(a[0], a[2], p[1]) : p[1];
-    static const char *ground_src;
-    ground_src = "footsteps";
+    const char *ground_src = "footsteps";
 #if defined(TOTK_GAME_V143)
     int feet_mode = 0;
     if (ground_mode == GROUND_TERRAIN) {
@@ -3754,34 +4507,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                                   !strcmp(ground_src, "step up")) && up > 0.45f;
         contact_step(snap ? 0 : -incoming, speed_before, braking && !pushed_left, grounded && dry_weight >= 1 && !lonk_sneak, hx, hz, frame, a);
 #if defined(TOTK_GAME_V143)
-        /* Once the string is taut, the line between the player's wrists
-           follows the shot. Pivot around his hips and use the existing
-           contact correction to keep both feet under the moving torso. */
-        static float bow_pitch;
-        int drawing = shot == GAIT_BOW_AIM || shot == GAIT_BOW_AIR_AIM;
-        int releasing = shot == GAIT_BOW_SHOOT || shot == GAIT_BOW_AIR_SHOOT;
-        float pitch = releasing ? bow_pitch : 0;
-        if (drawing) {
-            float cell[3], l[3], r[3];
-            int src;
-            for (int j = 0; j < 3; j++) cell[j] = 10 * floorf(p[j] / 10);
-            if (body_bone(0, 1, cell, frame, l, &src) && body_bone(0, 4, cell, frame, r, &src)) {
-                float span = hypotf(l[0]-r[0], l[2]-r[2]);
-                float height = r[1]-l[1], length = hypotf(span, height);
-                if (length > .68f && length < .92f && isfinite(span))
-                    pitch = fminf(.26f, fmaxf(-.22f, atan2f(height, span) - .025f));
-            } else pitch = bow_pitch;
-        }
-        bow_pitch += (pitch - bow_pitch) * ease(.23f);
-        if ((!shot && lonk_gait != GAIT_BOW_READY && lonk_gait != GAIT_BOW_CARRY) || lonk_swim || lonk_climb)
-            bow_pitch = 0;
-        if (fabsf(bow_pitch) > .004f && !foot_ik_off && contact.plant == 0) {
-            contact.lean += bow_pitch;
-            contact.back += .88f * sinf(bow_pitch);
-            contact.drop += .88f * (1 - cosf(bow_pitch));
-            contact.fx = hx;
-            contact.fz = hz;
-        }
+        step_bow_pitch(ctx);
 #endif
         ground = feet;
         /* lost for 3 s (5 m above or below you or 30 m away and not getting anywhere, 60 m away, stuck against something, or
@@ -3811,6 +4537,19 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #endif
     /* ease toward the new height (no pops when the nearest footstep changes); a teleport snaps */
     if (!feet_mode && !relocated && isfinite(a[1]) && fabsf(ground - a[1]) < 30) ground = a[1] + (ground - a[1]) * 0.15f;
+
+    ctx->ground = ground; ctx->ground_src = ground_src;
+}
+
+static void step_pose_and_transform(struct step_ctx *ctx) {
+    uint64_t frame = ctx->frame;
+    uintptr_t player = ctx->player;
+    float *p = ctx->p;
+    float fx = ctx->fx, fz = ctx->fz;
+    float *a = lonk_anchor;
+    float hx = ctx->hx, hz = ctx->hz, ground = ctx->ground;
+    const char *ground_src = ctx->ground_src;
+
     for (unsigned i = 0; i < stalker_count; i++) {
         float y = ground;
 #if defined(TOTK_GAME_V143)
@@ -4031,6 +4770,23 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                 (unsigned long long)frame, lonk_names[lonk_kind], ground_names[ground_mode], ground_src, hypotf(p[0] - a[0], p[2] - a[2]), ground,
                 p[1], rh, th, a[0], a[2], !!lonk_brain);
     }
+}
+
+static void lonk_step(uint64_t frame, uintptr_t player) {
+    struct step_ctx ctx;
+    ctx.frame = frame;
+    ctx.player = player;
+    if (!step_clock_and_player(&ctx)) return;
+    if (!step_ride_and_surf(&ctx)) return;
+    step_choose_target(&ctx);
+    step_player_actions(&ctx);
+    step_world_life_and_soul(&ctx);
+    step_duel_contact(&ctx);
+    step_steer(&ctx);
+    step_gait_and_facing(&ctx);
+    step_climb(&ctx);
+    step_water_and_ground(&ctx);
+    step_pose_and_transform(&ctx);
 }
 
 #if defined(TOTK_GAME_V143)

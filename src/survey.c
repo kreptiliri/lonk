@@ -53,6 +53,17 @@ static int survey_command_locked(const char *line) {
     }
     /* "survey lonk <brain|stalk|block|behind|wander|gift|flee> <frames>", "survey lonk stop", "survey ground <player|physics|trail|terrain>" */
     char word[16] = {0};
+    if (!kind && !strncmp(line, "survey lonk pillion ", 20)) {
+        used = 0;
+        if (sscanf(line + 20, "%15s %n", word, &used) != 1 || !used || line[20 + used] ||
+            (strcmp(word, "on") && strcmp(word, "off"))) {
+            lonk_say("[survey] usage: survey lonk pillion on|off\n");
+            return 1;
+        }
+        lonk_pillion = !strcmp(word, "on");
+        lonk_say("[survey] lonk: pillion %s\n", word);
+        return 1;
+    }
     if (!kind && (used = 0, sscanf(line, "survey ground %15s %n", word, &used)) == 1 && used && !line[used]) {
         int mode = -1;
         for (int g = 0; g < GROUND_MODES; g++) if (!strcmp(word, ground_names[g])) mode = g;
@@ -63,6 +74,13 @@ static int survey_command_locked(const char *line) {
     }
     /* "survey pouch": make spawned PouchPlayers draw; "survey height": log the terrain height under the player */
     if (!kind && !strncmp(line, "survey peek ", 12)) {
+#ifndef LONK_DEBUG_PROBES
+        if (sscanf(line + 12, "%15s", word) == 1 &&
+            (!strcmp(word, "hunt") || !strcmp(word, "find") || !strcmp(word, "moving"))) {
+            lonk_say("[survey] peek %s requires a build with -DLONK_DEBUG_PROBES\n", word);
+            return 1;
+        }
+#endif
         snprintf(peek_request, sizeof peek_request, "%s", line + 12);
         peek_request[strcspn(peek_request, "\r\n")] = 0;
         atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);

@@ -28,7 +28,8 @@ your own dump of 1.4.3 and a copy of your profile. It's single player. The [floa
   commands. If you die he comes back a couple of seconds after you do.
 - **He can hurt things.** His sword has its own attack body. I turn it on for the part of the swing that
   hits. Corner him with two monsters and he can spin through both. He dodges out of a tight spot,
-  comes straight back swinging and draws his bow for flyers.
+  comes straight back swinging and draws his bow for flyers. A monster can hurt him too. He can
+  block a blow or an arrow, parry a swing and hop out of the way of a heavy one.
 - **He can hurt you too.** Hold ZL in a duel and you can lock onto him, block and parry. His cuts and arrows
   can kill you. I use `survey lonk ff off` for practice.
 
@@ -70,7 +71,7 @@ While he's following you he watches you too.
 
 - Target an enemy and he turns to face it. He can join in, circle round a big enemy or try a clear bow
   shot at a flying one. If something closes in on you he can switch targets. Sneak and he holds back.
-- He copies your side hops, flips, one- and two-handed attacks and bow shots, even in the air. He fires
+- He copies your side hops, flips, sword cuts, spear thrusts and bow shots, even in the air. He fires
   real arrows you can pick up. He has six of his own to reuse, copies only two physical fuses and
   leaves your pouch alone. Throw something and he'll turn to watch it go.
 - He crouches and follows your footsteps through low passages. On a jump he watches how fast your rise
@@ -86,7 +87,8 @@ While he's following you he watches you too.
 
 ## Where he's going
 
-I'd like to give him a paraglider of his own and have him know when a monster actually hits him.
+I'd like to give him a paraglider of his own. I've got the clips for riding pillion now too.
+Keeping him in the right spot behind you on a moving horse is the part I still want to see in play.
 
 ## What I built
 
@@ -96,9 +98,10 @@ This repo contains my runtime sources, an integration patch and tools. You suppl
 - `patches/lonk.patch`: the ordered includes in `world_survey.c` and address definitions in `game_version.h`.
 - `patches/BASE_COMMIT`: the MacNativeGames commit the patch applies to.
 - `apply.sh`: applies the patch and copies the modules into `games/totk/runtime/lonk/`.
-- [mod/make_mod.py](mod/make_mod.py) builds an [eight-file RomFS overlay](docs/how-it-works.md#picking-a-body)
+- [mod/make_mod.py](mod/make_mod.py) builds a [nine-file RomFS overlay](docs/how-it-works.md#picking-a-body)
   from your dump. Lonk gets his own actor (`zzLonkActor`), animations and shooter. The inventory keeps
-  the stock `PouchPlayer` for equip previews.
+  the stock `PouchPlayer` for equip previews. The [433-node tree](docs/how-it-works.md#room-for-more-animations)
+  in `lonkmod63` includes spears (`3070–3086`) and riding pillion (`3090–3101`).
 - `tools/plugin.sh`: builds his code as a hot-reload plugin (see below).
 - `tools/lonk_panel.swift`: a floating control panel (see below).
 - `tools/observatory/`: the readers for the whole-session recordings (`lens.py`, python 3, nothing to install).
@@ -154,6 +157,21 @@ printf 'scratch=%s\n' "$scratch"
 ### Each time you play
 
 If you've closed that tab, set `app`, `profile` and `scratch` again using the same paths.
+I use [play.sh](tools/play.sh) to launch the game and the panel together.
+
+```sh
+./tools/play.sh --app "$app" --profile "$profile" --mod "$scratch/mod"
+```
+
+That makes a fresh commands file, starts the game at 60 fps and builds the panel if it needs it.
+Load your save, click **Spawn twin**, then **Buddy**. If you used `--no-panel`, keep the file
+path the launcher prints and send `survey lonk twin` followed by `survey lonk start buddy`.
+Friendly fire starts on **Auto**. For practice, click **Off** before starting a duel.
+Add `--obs` to record, `--no-panel` to play without the HUD or `--dry-run` to see what it'll run.
+
+### Starting by hand
+
+Skip this if you used the launcher. Here's how I do the same setup in Terminal with friendly fire off.
 `TOTK_ROMFS_MODS` points to the folder containing `manifest.tsv`. Use `lonk` for the slot owner.
 The port accepts lowercase `a–z`, digits, `-` and `_`. The survey refuses `user`.
 
@@ -228,8 +246,8 @@ the result. Whistle to end either, or use `survey lonk nemesis off` to end a hun
 
 ### Floating HUD
 
-I use [this little panel](tools/lonk_panel.swift) to append the same lines while I play. In the Terminal
-tab you launched from, run the following from the Lonk checkout.
+I use [this little panel](tools/lonk_panel.swift) to append the same lines while I play. The launcher
+opens it for you. If you started by hand, run this in the same Terminal tab from the Lonk checkout.
 
 ```sh
 xcrun swiftc -O tools/lonk_panel.swift -o "$scratch/lonk_panel" &&
@@ -239,7 +257,8 @@ xcrun swiftc -O tools/lonk_panel.swift -o "$scratch/lonk_panel" &&
 The translucent panel floats over the game, even in full screen. The game keeps the keyboard. Release
 the camera with the backtick key (`` ` ``) to click or drag the panel. **⌥L** hides and shows it. **Mini** folds it down
 to **Expand**. If the shortcut is unavailable, the panel shows **⌨  Keys**. Use Mini and Expand.
-The top right button changes from Hide to Quit.
+The top right button changes from Hide to Quit. Click **⌨ ⌥L** or **⌨ Keys** to give the panel
+the keyboard. Then **S** opens or closes Style & more and **Esc** folds it down.
 
 - **Buddy** keeps him beside you. **Fight** sends him after monsters. **Brain** lets him choose and
   **Guard** tells him to stay. **Call Buddy** calls him back, spawning him if he's missing.
@@ -256,8 +275,9 @@ The top right button changes from Hide to Quit.
   **Surf** starts or stops a short shield ride. **Elemental VFX** switches dragon-part effects on or off.
   **Obs** starts full or **Lite** session recording or turns it off.
 
-The strip shows his mode, friendly fire (**FF**), **SFX** and how fresh the log is. The highlights
-follow the log too. **Live** means it changed in the last 8 s. **Stale** or **Offline** means you
+The strip shows his mode, friendly fire (**FF**), **SFX**, **Obs: Lite**, **Obs: On** or **Obs: Off**
+and how fresh the log is. A dash means the panel hasn't seen that setting yet. Send `survey lonk obs`
+to get the current one. **Live** means the log changed in the last 8 s. **Stale** or **Offline** means you
 can't count on those settings being current. In Mini, hover over **Expand** for the same readout.
 
 The first argument defaults to `TOTK_INPUT_FILE`. A second can point at a different log. Otherwise
@@ -271,6 +291,7 @@ the panel uses `TOTK_LOG_FILE` or the port's usual `totk.log`. **Sent** means it
 | `survey lonk rec on\|off` / `survey lonk alarms on\|off` | switch the short recorder or its glitch alarms on or off |
 | `survey lonk shake on\|off` | measure how hard each part of both Links jerks each frame |
 | `survey lonk obs [on\|lite\|off]` | report status or choose full, lighter or no session recording. `TOTK_LONK_OBS=1` starts it at launch |
+| `survey lonk simrec [on\|off]` | check or switch the extra frames for offline replay. On starts the session too. Off leaves the rest of the recording running |
 | `survey lonk scan you\|him` | ask the session recorder for a scan around you or him |
 | `survey lonk trace` | toggle the position log and binary trace |
 
@@ -278,6 +299,9 @@ The whole-session recorder is off by default. It writes both Links' 127 bones, g
 nearby actors and scans of the ground to `lonk_session_<time>.obs` (about 120 MB an hour at 30 fps).
 Keep it private. [lens.py](tools/observatory/lens.py) reads it back. I use `odd` to find what looked least
 like Link, `find in rock` to find where he got into a wall and `compare feet` to see how he walked.
+
+For a long run I use `survey lonk obs lite`. I still get both Links and can ask for a ground scan
+when I need one. It skips the automatic scans. [Here's what I record for replay](docs/how-it-works.md#seeing-what-he-does).
 
 ### Trying a pose or a move
 
@@ -302,20 +326,32 @@ runtime. If you reopened Terminal, set `port`, `tree` and `scratch` first.
 ./tools/plugin.sh "$port" "$tree" "$scratch/lonk.dylib"
 ```
 
-Add `--env "TOTK_LONK_PLUGIN=$scratch/lonk.dylib"` to the same `open` command above. The game checks
-for a new build every 30 game frames and before each command. His position, mood and clothes carry
-over. `survey reload` forces a reload.
+Add `--plugin "$scratch/lonk.dylib"` to the launcher or `--env "TOTK_LONK_PLUGIN=$scratch/lonk.dylib"`
+to the `open` command. The game checks for a new build every 30 game frames and on survey commands.
+The host waits for calls in progress before swapping builds. His position, mood and clothes carry
+over through [`KEEP_REG`](docs/how-it-works.md#how-the-nine-files-build). `survey reload` asks for a reload on the next tick.
 Changes to the RomFS mod need a new mod build and a restart.
+
+### Before a release
+
+[preflight.sh](tools/preflight.sh) checks the diff, scans tracked and staged files for private details,
+checks the shell and Python scripts and compiles the panel. I run it with both paths to check the
+installed patch and build a throwaway plugin too. It doesn't launch the game.
+
+```sh
+./tools/preflight.sh --macnative "$port" --build "$tree"
+```
+
+Leave off `--build "$tree"` to skip the plugin or run `./tools/preflight.sh` in the Lonk checkout alone.
 
 ## Known issues
 
-- **Fighting.** Flurry Rush doesn't trigger on his attacks. Outside a duel his shield is a pose. He can
-  guess the wrong target in a crowd. I still need real fights to check boss spacing, shots at flying
+- **Fighting.** Flurry Rush doesn't trigger on his attacks. He can guess the wrong target in a crowd.
+  I still need real fights to check the timing of his blocks and parries, boss spacing, shots at flying
   targets, switches between enemies, victory and the opening after a dodge. Heavy finishers can jerk.
   Long bow shots, ZL release at a distance, the Yiga challenge, duel rewards and Nemesis need more play.
 - **Weapons.** He reaches for them standing still. Moving, they switch straight between his hands and back.
-  He holds a two-hander in one hand at rest. He doesn't copy spear attacks yet and his armed spear run
-  has no leg stride.
+  He holds a two-hander in one hand at rest. I still want to check his stride with a spear out.
 - **Getting around.** Thin fences, trees and tight turns under low ceilings can catch him. He can sink a
   foot into the ground on a hard landing. Downhill or armed he keeps his flat-ground stride. Stranded
   for a few seconds, he can pop back beside you.

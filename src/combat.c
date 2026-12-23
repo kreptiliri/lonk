@@ -1424,6 +1424,89 @@ static struct pack_read coop_pack(const float *a) {
     }
     return pack;
 }
+/* Read the last sweep only. Return an index so the caller can pass the
+   winner through coop_select without changing any track here. */
+static int coop_live_track(const struct coop_track *t) {
+    return t->actor && t->seen && t->life>0 && t->age<=.35f && t->kind>C_NONE && t->kind<=C_FLY;
+}
+
+static int __attribute__((unused)) coop_overwatch_rusher(const float *p, float fx, float fz, float bow_hold) {
+    float gaze=hypotf(fx,fz), best=INFINITY;
+    if (bow_hold<=.35f || gaze<.001f) return -1;
+    int pick=-1;
+    for (int i=0;i<8;i++) {
+        const struct coop_track *t=&team.tracks[i];
+        if (!coop_live_track(t) || !spacing[t->kind].close || fabsf(t->pos[1]-p[1])>1.6f) continue;
+        float x=t->pos[0]-p[0], z=t->pos[2]-p[2], d=hypotf(x,z);
+        /* Leave the narrow cone around the shot to Link unless the foe is rushing him. */
+        if (d>8 || d>=best || (!t->closing && x*fx+z*fz>=.95f*d*gaze)) continue;
+        best=d;
+        pick=i;
+    }
+    return pick;
+}
+
+static int __attribute__((unused)) coop_pack_split(const float *p, float fx, float fz, int focus) {
+    float gaze=hypotf(fx,fz), best=INFINITY;
+    if (!focus || gaze<.001f) return -1;
+    int locked=0, pick=-1;
+    for (int i=0;i<8;i++) {
+        const struct coop_track *t=&team.tracks[i];
+        if (!coop_live_track(t)) continue;
+        /* Only split off if a focus ray actually found a live opponent. */
+        if (t->focused) { locked=1; continue; }
+        float x=t->pos[0]-p[0], z=t->pos[2]-p[2], d=hypotf(x,z);
+        if (d>9 || d>=best || x*fx+z*fz>=.25f*d*gaze) continue;
+        best=d;
+        pick=i;
+    }
+    return locked ? pick : -1;
+}
+
+/* These are destinations. The caller still checks the route and can take
+   an arc around a body instead of walking through it. */
+static int __attribute__((unused)) coop_pincer_point(const float *enemy_pos, const float *link_pos,
+                                                     float standoff_radius, float *out) {
+    float x=enemy_pos[0]-link_pos[0], z=enemy_pos[2]-link_pos[2], d=hypotf(x,z);
+    if (d<.001f || standoff_radius<=0) return 0;
+    out[0]=enemy_pos[0]+standoff_radius*x/d;
+    out[1]=enemy_pos[1];
+    out[2]=enemy_pos[2]+standoff_radius*z/d;
+    return 1;
+}
+
+static int __attribute__((unused)) coop_rescue_chord(const float *p, const float *e, float *out) {
+    float x=e[0]-p[0], z=e[2]-p[2], d=hypotf(x,z);
+    if (d<1.2f) return 0;  /* No room to step between them. */
+    float t=fminf(2.2f,fmaxf(1.2f,d*.5f))/d;
+    out[0]=p[0]+t*x;
+    out[1]=p[1]+t*(e[1]-p[1]);
+    out[2]=p[2]+t*z;
+    return 1;
+}
+
+/* Spin wins if both windows overlap. A throw just stops the approach,
+   leaving the weapon choice alone. On a miss neither output changes. */
+static int __attribute__((unused)) coop_hazard_hold(const float *a, const float *p, const float *target,
+                                                   int link_spin, float throw_hold, float tx, float tz,
+                                                   float *out, int *want_bow) {
+    if (link_spin) {
+        float x=a[0]-p[0], z=a[2]-p[2], d=hypotf(x,z);
+        if (d<.001f) { x=1; z=0; d=1; }
+        float r=fmaxf(4,d);
+        out[0]=p[0]+r*x/d;
+        out[1]=a[1];
+        out[2]=p[2]+r*z/d;
+        *want_bow=1;
+        return 1;
+    }
+    if (throw_hold<=0) return 0;
+    float x=target[0]-p[0], z=target[2]-p[2], len=hypotf(tx,tz);
+    if (len<.001f || hypotf(x,z)>9 || x*tx+z*tz<=.5f*len || fabsf(x*tz-z*tx)>2.6f*len) return 0;
+    memmove(out,a,3*sizeof(float));
+    return 1;
+}
+
 static int coop_segment(const float *a, const float *b, const float *p) {
     if (!coop_clear(a,b,p,1.4f)) return 0;
     for (unsigned i=0;i<8;i++) {

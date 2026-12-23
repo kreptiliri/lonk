@@ -113,6 +113,6 @@ else
 fi
 
 print -r -- "After loading your save, run:"
-print -r -- "printf '%s\\n' 'survey lonk twin' 'survey lonk start' 'survey lonk buddy' >> ${(q+)input}"
+print -r -- "printf '%s\\n' 'survey lonk twin' 'survey lonk start buddy' >> ${(q+)input}"
 # The runtime reads this file continuously. Append commands without replacing it.
 if (( ! dry )); then input=''; fi

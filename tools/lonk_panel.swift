@@ -118,6 +118,7 @@ final class Panel: NSObject, NSApplicationDelegate {
     var brain = false
     var fire = ""
     var sound = ""
+    var observation = ""
     var nemesis = false
     var freshness = "Offline"
     var logID: UInt64?
@@ -250,16 +251,17 @@ final class Panel: NSObject, NSApplicationDelegate {
             expand = pill("Expand", 80, 7, 59, "Expand HUD") { [weak self] in self?.compact = false; self?.layoutHUD() }
         } else {
             pill(hotKey == nil ? "⌨  Keys" : "⌨   ⌥L", 91, 7, 88,
-                 "⌥L shows or hides HUD. Click for keyboard focus · S style · Esc mini") { [weak self] in
+                 (hotKey == nil ? "⌥L unavailable." : "⌥L shows or hides the HUD.") +
+                 " Click here first for S (Style & more) or Esc (Mini).") { [weak self] in
                 self?.panel.keyboardMode = true
                 self?.panel.makeKey()
                 self?.toast("Keyboard  ·  S for style  ·  Esc for Mini")
             }
-            pill("Mini", 191, 7, 52, "Collapse HUD") { [weak self] in self?.collapse() }
+            pill("Mini", 191, 7, 52, "Fold up the HUD. Esc with keyboard focus. Hover over Expand for status.") { [weak self] in self?.collapse() }
             pill(hotKey == nil ? "Quit" : "Hide", 249, 7, 59, "Hide HUD with ⌥L if available") { [weak self] in
                 if self?.hotKey == nil { NSApp.terminate(nil) } else { self?.panel.orderOut(nil) }
             }
-            badge.frame = NSMakeRect(14, 38, 96, 18)
+            badge.frame = NSMakeRect(14, 38, 80, 18)
             badge.font = .systemFont(ofSize: 11, weight: .semibold)
             badge.alignment = .center
             badge.textColor = mint
@@ -267,27 +269,30 @@ final class Panel: NSObject, NSApplicationDelegate {
             badge.layer?.cornerRadius = 9
             badge.layer?.backgroundColor = mint.withAlphaComponent(0.10).cgColor
             glass.addSubview(badge)
-            settings.frame = NSMakeRect(116, 40, 192, 17)
-            settings.font = .systemFont(ofSize: 11, weight: .medium)
+            settings.frame = NSMakeRect(98, 40, 210, 17)
+            settings.font = .systemFont(ofSize: 10.5, weight: .medium)
             settings.textColor = .secondaryLabelColor
             settings.alignment = .right
             glass.addSubview(settings)
             row(61, [("Buddy", "buddy \(duration)"), ("Fight", "fight \(duration)"), ("Duel · 1v1", "duel \(duration)"), ("Nemesis", "nemesis on")])
             row(93, [("Brain", "brain \(duration)"), ("Guard", "stay \(duration)"), ("Call Buddy", "start buddy")])
-            choices["fight \(duration)"]?.toolTip = "Hunt nearby enemies alongside you"
+            choices["buddy \(duration)"]?.toolTip = "Stay close and help in fights. Whistle to call him back."
+            choices["fight \(duration)"]?.toolTip = "Hunt monsters out to 32 m. Whistle for a 15 s break."
+            choices["duel \(duration)"]?.toolTip = "Fight Lonk. Hold ZL to target him. Auto allows damage. Whistle to stop."
+            choices["nemesis on"]?.toolTip = "Let Lonk hide and hunt you. Auto allows damage. Whistle to call it off."
             choices["start buddy"]?.toolTip = "Call or spawn Buddy. Medic brings food after low-health hits with friendly fire inactive."
-            choices["brain \(duration)"]?.toolTip = "Let Lonk choose his own mood"
+            choices["brain \(duration)"]?.toolTip = "Let Lonk pick his next mood. Stand still to give him time to play."
             label("FRIENDLY FIRE", 14, 135)
             for (i, mode) in ["auto", "on", "off"].enumerated() {
                 choices["ff " + mode] = pill(mode.capitalized, 116 + CGFloat(i) * 66, 128, 60,
                     mode == "auto" ? "Damage in duels only" : "Friendly fire " + mode) { [weak self] in self?.send("ff " + mode) }
             }
             label("ENEMIES", 14, 169)
-            pill("Random Foe", 70, 162, 94, "Spawn a skirmish enemy 10 m ahead") { [weak self] in
+            pill("Random Foe", 70, 162, 94, "Spawn one random ground enemy 10 m ahead. Face open ground.") { [weak self] in
                 guard let enemy = Enemy.skirmish.randomElement() else { return }
                 self?.enqueue([Spawn(enemy: enemy, offset: "10 0 0.5")])
             }
-            pill("Wave ×3", 170, 162, 68, "Spawn three different enemies in a staggered line") { [weak self] in
+            pill("Wave ×3", 170, 162, 68, "Spawn three different foes, one at a time, 10–12 m ahead.") { [weak self] in
                 self?.enqueue(Spawn.wave())
             }
             let spawn = pill("Spawn  ▾", 244, 162, 64, "Choose an enemy") {}
@@ -295,8 +300,8 @@ final class Panel: NSObject, NSApplicationDelegate {
                 if let spawn { self?.showEnemies(at: spawn) }
             }
             row(198, [("Spawn twin", "twin\nstart"), ("Stop", "stop"), ("Save 15s", "mark")])
-            choices["mark"]?.toolTip = "That was weird! Save the last 15 seconds of movement."
-            pill(more ? "Style & more   ▴" : "Style & more   ▾", 14, 231, 294, "Outfits, emotes and settings") { [weak self] in
+            choices["mark"]?.toolTip = "Save the last 15 seconds of both Links’ movement beside the game log."
+            pill(more ? "Style & more   ▴" : "Style & more   ▾", 14, 231, 294, "Outfits, emotes and settings. S with keyboard focus.") { [weak self] in
                 self?.more.toggle()
                 self?.layoutHUD()
             }
@@ -304,7 +309,12 @@ final class Panel: NSObject, NSApplicationDelegate {
                 row(265, [("Twins", "twin"), ("Yiga", "outfit yiga"), ("Wild", "outfit wild"), ("Random", "outfit random")])
                 func menu(_ name: String, _ x: CGFloat, _ y: CGFloat, _ items: [(String, String)]) {
                     let w: CGFloat = ["Surf": 78, "Elemental VFX": 126, "Obs": 78][name] ?? 144
-                    let b = pill(name + "  ▾", x, y, w, name == "Obs" ? "Observatory recording" : name) {}
+                    let hint = [
+                        "Surf": "Try a 5 s ride or stop it. Use Buddy with a copied shield on clear ground.",
+                        "Elemental VFX": "Show or hide effects on dragon-part fuses. Damage stays the same.",
+                        "Obs": "Record the session. Lite skips automatic terrain scans. Off stops recording."
+                    ][name] ?? name
+                    let b = pill(name + "  ▾", x, y, w, hint) {}
                     b.performClickAction = { [weak self, weak b] in
                         guard let b else { return }
                         let menu = NSMenu()
@@ -461,7 +471,8 @@ final class Panel: NSObject, NSApplicationDelegate {
     }
 
     func isSelected(_ command: String) -> Bool {
-        command == (nemesis ? "nemesis on" : brain ? "brain " + duration : mood) || command == fire || command == sound
+        command == (nemesis ? "nemesis on" : brain ? "brain " + duration : mood) ||
+            command == fire || command == sound || command == "obs " + observation
     }
 
     func highlight() {
@@ -471,7 +482,8 @@ final class Panel: NSObject, NSApplicationDelegate {
         let ff = fire.split(separator: " ").last?.capitalized ?? "—"
         let sfx = sound.split(separator: " ").last?.capitalized ?? "—"
         badge.stringValue = mode
-        settings.stringValue = "FF  \(ff)     ·     SFX  \(sfx)     ·     \(freshness)"
+        let obs = observation.isEmpty ? "—" : observation.capitalized
+        settings.stringValue = "FF \(ff) · SFX \(sfx) · Obs: \(obs) · \(freshness)"
         dot.textColor = freshness == "Live" ? mint : freshness == "Stale" ? .systemOrange : .secondaryLabelColor
         let summary = mode + "  ·  " + settings.stringValue
         dot.toolTip = summary
@@ -545,6 +557,7 @@ final class Panel: NSObject, NSApplicationDelegate {
         brain = false
         fire = ""
         sound = ""
+        observation = ""
         nemesis = false
         recent.removeAll()
     }
@@ -600,6 +613,18 @@ final class Panel: NSObject, NSApplicationDelegate {
     }
 
     func consume(_ line: Substring) {
+        if line.hasPrefix("[obs] session ") {
+            switch line {
+            case "[obs] session recording lite": observation = "lite"
+            case "[obs] session recording on": observation = "on"
+            case "[obs] session recording off": observation = "off"
+            default:
+                if line.hasPrefix("[obs] session lite:") { observation = "lite" }
+                else if line.hasPrefix("[obs] session on:") { observation = "on" }
+                else if line.hasPrefix("[obs] session OFF:") { observation = "off" }
+            }
+            return
+        }
         if line.hasPrefix("[mark] wrote ") {
             recent.append("Saved the last 15 seconds")
             return

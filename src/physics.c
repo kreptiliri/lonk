@@ -306,10 +306,11 @@ static void bones_scan(uintptr_t base, const float pos[3], int depth, char *path
     }
 }
 /* (the walks below: what's been seen, how deep, how many more pointers) */
-static float limbs_origin[3];   /* (world-space arrays: near where he stands) */
 static uintptr_t limbs_seen[1 << 16];
 static unsigned char limbs_seen_depth[1 << 16];   /* (seen with that many steps left: again only with more) */
 static unsigned limbs_budget;
+#ifdef LONK_DEBUG_PROBES
+static float limbs_origin[3];   /* (world-space arrays: near where he stands) */
 /* "survey peek moving [player|pouch]": every block (1 KB) his model's pointers reach within 4 steps, 16 sums of 64 bytes
    each; called again, the blocks that changed in many places and hold mostly body-sized floats (-3 to 3 m, or near
    where he stands): where a live pose might be */
@@ -379,6 +380,7 @@ static void moving_report(uintptr_t model, uintptr_t actor) {
     }
     fprintf(stderr, "[survey] moving: %u shown\n", shown);
 }
+#endif
 /* "survey peek findstr <text> [player|pouch]": pointers within 4 steps of the model to that text (or to a length then
    the text, the way bfres keeps names): where its bone names are */
 static unsigned findstr_hits;
