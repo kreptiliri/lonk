@@ -1070,9 +1070,8 @@ static void rec_take(uintptr_t player, uint64_t frame) {
         obs_rock_parts(r);
         obs_scan_step(r);
         r->player_life = melee_life(player);
-        char enemy_name[64];
-        r->enemy_life = lonk_enemy_left && melee_enemy && actor_name_at(melee_enemy, enemy_name) &&
-                        !strncmp(enemy_name, "Enemy_", 6) ? melee_life(melee_enemy) : -1;
+        float enemy_pos[3];
+        r->enemy_life = lonk_enemy_left && melee_enemy ? coop_read(team.selected,enemy_pos) : -1;
         r->melee_contacts = melee_contacts;
         r->melee_active = melee_weapon != 0;
         r->friendly_fire = melee_friendly();

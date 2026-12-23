@@ -778,7 +778,9 @@ static void twin_reset(void) {
     lonk_winding = 0;
     if (lonk_emote == GAIT_EQUIP) lonk_emote_left = 0;
 }
+static int player_drawn;
 static void twin_draw(uintptr_t player) {
+    player_drawn=0;
     static const uint32_t w_draw[] = {0xd102c3ff, 0xa9067bfd, 0xa90767fa, 0xa9085ff8, 0xa90957f6, 0xa90a4ff4};
     static const uint32_t w_drawn[] = {0xd101c3ff, 0xa9017bfd, 0xf90013fb, 0xa90367fa, 0xa9045ff8, 0xa90557f6};
     static const uint32_t w_sheathe[] = {0xd10183ff, 0xa9017bfd, 0xf90013f9, 0xa9035ff8, 0xa90457f6, 0xa9054ff4};
@@ -790,6 +792,7 @@ static void twin_draw(uintptr_t player) {
     /* Guarding with an empty sword hand still draws the shield. Keep the
        sword's reach animation and armed poses independent of that hand. */
     int yours = drawn(pe, 0), shield = drawn(pe, 4);
+    player_drawn=yours || drawn(pe,3);
     if (test_lock && !yours && !drawn(pe, 3)) {
         shield = 1;
         if (test_guard_sword && (!strcmp(lonk_arm_kind, "Sword") || (test_combo && !strcmp(lonk_arm_kind, "Lsword")))) yours = 1;
@@ -806,7 +809,7 @@ static void twin_draw(uintptr_t player) {
         for (unsigned i = 0; i < stalker_count; i++) {
             if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
             uintptr_t eu = pouch_eu(stalkers[i].actor);
-            available = eu && eu != pe && eu_link_actor(eu,0);
+            available = eu && eu != pe && eu_link_actor(eu,0) && eu_link_actor(eu,0)!=eu_link_actor(pe,0);
             break;
         }
         if (!available) yours = 0;

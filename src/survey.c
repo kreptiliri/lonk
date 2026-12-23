@@ -609,6 +609,13 @@ static KEEP uintptr_t duel_node, duel_param, duel_zoom;
 /* Append retained match storage after the existing camera symbols. */
 static KEEP struct rival_session rival_v1;
 static struct rival_session *rival_state(void) { return &rival_v1; }
+static uintptr_t duel_proxy(void) { return duel_link.actor; }
+static int duel_locked(void) {
+    uintptr_t node=duel_node, target=duel_proxy();
+    if (!target || !node || read_ptr(node)!=survey_main+0x3793170 || !coop_id(target,duel_link.id)) return 0;
+    uintptr_t camera=read_ptr(node+0x20);
+    return camera && eu_link_actor(camera+0x4c0,0)==target;
+}
 static void duel_camera(uintptr_t player, uintptr_t target, uint64_t frame) {
     if (!duel_node && !target) return;
     if (target && !obs_cam_actor && player && !(frame % 120)) obs_cam_find(player);

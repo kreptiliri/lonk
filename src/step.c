@@ -257,6 +257,57 @@ static void wl_tick(uintptr_t player,const float *a,const float *p,float fx,floa
 }
 #endif
 
+/* Keep the decision at the command boundary. Recorded heavy sweeps
+   pass centre around clip frames 9 and 13, well inside the body windows. */
+static int heavy_miss(float elapsed, int outside, int *decided) {
+    if (*decided || elapsed<.36f+.80f) return 0;
+    *decided=1;
+    return outside;
+}
+
+/* One dodge edge, one owned blade and one continuous sweep. A delayed
+   hit or guard wins before granting the unguarded recovery. */
+struct missed_swing {
+    int prior, step, escaped, hp, gait;
+    unsigned sequence;
+    uint64_t frame;
+    float before[3], fx, fz, age, delay;
+};
+static int duel_escape(struct missed_swing *m, int step, int eligible, int hp,
+                       unsigned sequence, uint64_t frame, const float *p, float fx, float fz,
+                       int active, int gait, int crossed, float dt) {
+    int edge=step && !m->prior && frame==m->frame+1;
+    m->prior=step;
+    if (!eligible || hp<=0 || frame!=m->frame+1 || (m->step && (m->hp!=hp || sequence!=m->sequence)))
+        m->step=0;
+    m->frame=frame;
+    if (!eligible || hp<=0) return 0;
+    if (edge && !m->step) {
+        m->step=step; m->sequence=sequence; m->hp=hp;
+        for (int k=0;k<3;k++) m->before[k]=p[k];
+        m->fx=fx; m->fz=fz;
+        m->age=m->delay=0;
+        m->escaped=m->gait=0;
+    }
+    if (!m->step) return 0;
+    float x=p[0]-m->before[0], z=p[2]-m->before[2];
+    float side=fabsf(x*m->fz-z*m->fx), back=-x*m->fx-z*m->fz;
+    if (hypotf(x,z)>1+11*m->age || (active && m->gait && gait!=m->gait)) {
+        m->step=0;
+        return 0;
+    }
+    if (active) m->gait=gait;
+    if (!m->escaped && m->age>.16f) m->step=0;
+    if (m->step && active && crossed && (m->step==2 ? back>.25f : side>.25f && side>fabsf(back)))
+        m->escaped=1;
+    m->age+=dt;
+    if (m->escaped && !active && (m->delay+=dt)>=.05f) {
+        m->step=0;
+        return 1;
+    }
+    return 0;
+}
+
 enum { RIVAL_COMBO, RIVAL_DASH, RIVAL_JUMP, RIVAL_SPIN, RIVAL_MOVES };
 static const char *rival_move(int move, int heavy, float t) {
     if (move == RIVAL_SPIN) {
@@ -543,6 +594,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         carry += lonk_dt * 60;
         lonk_ticks = (unsigned)carry; carry -= (float)lonk_ticks;
     }
+    int coop=0, medic=0;
     float p[3], rot[9];
     if (!read_mem(player + ACTOR_POS, p, sizeof p) || !read_mem(player + ACTOR_ROT, rot, sizeof rot)) return;
     float fx = rot[2], fz = rot[8], flen = sqrtf(fx * fx + fz * fz);
@@ -555,6 +607,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     static uint32_t last_id;
     uint32_t id;
     if (!valid_xyz(p) || !read_mem(player + 0x10, &id, sizeof id)) return;
+    static struct missed_swing miss;
+    if (resume_world) memset(&miss,0,sizeof miss);
     if (resume_world || last_player != player || last_id != id) {
         resume_world = 0;
         memcpy(last_p, p, sizeof last_p);
@@ -656,16 +710,84 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     int camera=cues.camera;
     float lens[2] = {0};
     int lens_ok = 0;
+    int roll = !strncmp(all,"FrontRoll",9) || test_step;
+    int crouch = !strncmp(all,"Crouch",6) || roll || test_sneak;
+    float low_target[3]={p[0],p[1],p[2]};
+    int passage=(lonk_kind==LONK_BUDDY || lonk_kind==LONK_STALK || lonk_kind==LONK_BEHIND) &&
+                !lonk_air && !lonk_swim && !lonk_climb && !lonk_falling && !lonk_jump &&
+                ground_mode==GROUND_TERRAIN && sneak_path(p,lonk_anchor,crouch,low_target);
+    uintptr_t buddy=0;
+    for (unsigned i=0;i<stalker_count;i++)
+        if (!strcmp(stalkers[i].name,"PouchPlayer")) buddy=stalkers[i].actor;
+    static struct rival_health ally_health;
+    static float ally_reload, pressure_delay, clear_time;
+    static int last_life, last_mode;
+    static int previous_hp, prank;
+    static unsigned aid_left, aid_cooldown;
+    static uintptr_t patient;
+    int hp = melee_life(player);
+    int support = !rv.phase && lonk_kind != LONK_DUEL && lonk_kind != LONK_MAD && lonk_kind != LONK_STAY &&
+                  !melee_friendly() && !lonk_fake_enemy && !test_combo && !test_lock;
+    aid_left = tick_down(aid_left);
+    aid_cooldown = tick_down(aid_cooldown);
+    if (patient != player || !support || hp <= 0 || hp > 16) aid_left = 0;
+    else if (previous_hp > hp && !aid_cooldown && !aid_left) {
+        aid_left = 600;
+        lonk_say("[survey] medic: coming hp=%d frame=%llu\n",hp,(unsigned long long)frame);
+    }
+    patient = player;
+    previous_hp = hp;
+    medic = aid_left != 0;
+    int combat_mood = !rv.phase && (lonk_kind == LONK_BUDDY || lonk_kind == LONK_SPAR || lonk_kind == LONK_FIGHT);
+
+    int reset_team=player!=team.player || id!=team.player_id || buddy!=team.twin ||
+                   moved_p>15 || fabsf(bow_dy)>15 || hp==0 || (last_mode==LONK_DUEL)!=(lonk_kind==LONK_DUEL);
+    if (reset_team) {
+        aid_left=medic=0;
+        memset(&team,0,sizeof team);
+        team.player=player; team.player_id=id; team.twin=buddy;
+        coop_select(NULL);
+        lonk_enemy_left=0;
+        memset(&ally_health,0,sizeof ally_health);
+        ally_reload=pressure_delay=clear_time=0;
+        last_life=hp;
+    }
+    last_mode=lonk_kind;
+    int recall=strstr(all,"HorseCall") || strstr(all,"CallComeon");
+    int quiet=crouch || passage || recall || lonk_kind==LONK_STAY || !buddy || hp<=0 ||
+              test_combo || test_lock || lonk_fake_enemy || lonk_swim || lonk_climb || lonk_you_moved;
+    team.quiet=quiet ? (recall ? 2 : .5f) : fmaxf(0,team.quiet-lonk_dt);
+    team.hurt=!team.quiet && hp>0 && last_life>hp && strstr(all,"Damage") ?
+              .6f : fmaxf(0,team.hurt-lonk_dt);
+    last_life=hp;
+    team.armed=player_drawn;
+    team.hold=fmaxf(0,team.hold-lonk_dt);
+    team.peel_left=team.quiet ? 0 : fmaxf(0,team.peel_left-lonk_dt);
+    if (!team.peel_left) team.peel_id=0;
+    team.side_left=fmaxf(0,team.side_left-lonk_dt);
+    pressure_delay=fmaxf(0,pressure_delay-lonk_dt);
+    ally_reload=fmaxf(0,ally_reload-lonk_dt);
+    for (unsigned i=0;i<8;i++) {
+        struct coop_track *t=&team.tracks[i];
+        if (!t->actor) continue;
+        t->age+=lonk_dt;
+        t->intent=team.quiet ? 0 : fmaxf(0,t->intent-lonk_dt);
+        if (team.quiet) t->closing=t->engaged=0;
+        if (team.peel_left && t->engaged && t->kind>C_NORMAL && t->id!=team.peel_id)
+            t->intent=fmaxf(t->intent,team.peel_left+.5f);
+    }
     int focus = !strncmp(all,"LockOn",6) || strstr(all,"Bow") || !strncmp(all,"Cut",3);
     /* he keeps an eye out: an enemy seen in the last 3 s, and (with his brain on, once every 25 s) he picks a fight, or
        one time in three hides behind you */
     lonk_fight_cooldown = tick_down(lonk_fight_cooldown);
     lonk_enemy_left = tick_down(lonk_enemy_left);
     if (lonk_fake_enemy) { lonk_fake_enemy = tick_down(lonk_fake_enemy); memcpy(lonk_enemy, lonk_fake_at, sizeof lonk_enemy); lonk_enemy_left = 180; }
-    if (frame % 15 == 0 && ground_mode == GROUND_TERRAIN && isfinite(lonk_anchor[1])) {
+    team.scan-=lonk_dt;
+    if (team.scan<=0 && !lonk_fake_enemy && ground_mode==GROUND_TERRAIN && isfinite(lonk_anchor[1])) {
+        team.scan=fmaxf(0,team.scan+.25f);
         char seen[64];
         float e[3];
-        if (lonk_look_enemy(lonk_anchor, p, fx, fz, focus, frame, e, seen)) {
+        if (lonk_look_enemy(lonk_anchor, p, fx, fz, focus, ++team.serial, e, seen)) {
             if (!lonk_enemy_left) lonk_say("[survey] lonk: spotted %s, %.1f m away\n", seen, hypotf(e[0] - lonk_anchor[0], e[2] - lonk_anchor[2]));
             memcpy(lonk_enemy, e, sizeof e); lonk_enemy_left = 180;
         }
@@ -674,7 +796,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         rv.strike = 0;
         if (rv.nemesis && rv.phase != RV_LOST && rv.phase != RV_WON) rival_end();
     }
-    if (lonk_brain && !coop_active && lonk_kind != LONK_DUEL && lonk_enemy_left && !lonk_fight_cooldown && lonk_kind != LONK_FIGHT && lonk_kind != LONK_GIFT &&
+    if (!team.quiet && team.selected && team.selected->intent && lonk_brain && !coop_active && lonk_kind != LONK_DUEL && lonk_enemy_left && !lonk_fight_cooldown && lonk_kind != LONK_FIGHT && lonk_kind != LONK_GIFT &&
         lonk_kind != LONK_PARTY && lonk_kind != LONK_FLEE && lonk_kind != LONK_SPAR && lonk_kind != LONK_STAY) {
         if (arc4random_uniform(3) == 0) {   /* or not: sometimes he hides behind you instead */
             lonk_say("[survey] lonk: hides behind you\n");
@@ -700,64 +822,61 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         int reverse, reaction, hits, tagged, committed, move, evade, dead;
         struct rival_health health;
         float cooldown, draw, reload, opening, heading[2], travel;
-        int disengage, heavy;
+        int disengage, heavy, finish, punished;
+        unsigned sequence;
         uintptr_t owner, twin;
         uint32_t target_id;
     } duel;
-    int coop = 0, medic = 0;
 #if defined(TOTK_GAME_V143)
-    static int previous_hp, prank;
-    static unsigned aid_left, aid_cooldown, cheer;
-    static uintptr_t patient;
-    int hp = melee_life(player);
-    int support = !rv.phase && lonk_kind != LONK_DUEL && lonk_kind != LONK_MAD && lonk_kind != LONK_STAY &&
-                  !melee_friendly() && !lonk_fake_enemy && !test_combo && !test_lock;
-    aid_left = tick_down(aid_left);
-    aid_cooldown = tick_down(aid_cooldown);
-    if (patient != player || !support || hp <= 0 || hp > 16) aid_left = 0;
-    else if (previous_hp > hp && !aid_cooldown && !aid_left) {
-        aid_left = 600;
-        lonk_say("[survey] medic: coming hp=%d frame=%llu\n",hp,(unsigned long long)frame);
-    }
-    patient = player;
-    previous_hp = hp;
-    medic = aid_left != 0;
-    int combat_mood = !rv.phase && (lonk_kind == LONK_BUDDY || lonk_kind == LONK_SPAR || lonk_kind == LONK_FIGHT);
     if (!medic && entering) prank = lonk_kind == LONK_FIGHT && !lonk_fight_cooldown && !arc4random_uniform(5);
-    if (lonk_enemy_left && !lonk_fake_enemy && melee_enemy && combat_mood) {
-        char name[64];
-        uint32_t id;
-        float pos[3];
-        int valid = read_mem(melee_enemy+0x10,&id,4) && id == enemy_id &&
-                    actor_name_at(melee_enemy,name) && !strncmp(name,"Enemy_",6) &&
-                    read_mem(melee_enemy+ACTOR_POS,pos,sizeof pos) && valid_xyz(pos);
-        int life = valid ? melee_life(melee_enemy) : -1;
-        if (life <= 0) {
-            if (!life && coop_active) cheer = 42;
-            lonk_enemy_left = 0;
+    struct coop_track *foe_track=team.selected;
+    float pressure=coop_pressure(a);
+    if (team.quiet || ally_health.retreat || (coop_active && duel.recovery)) medic=0;
+    if (foe_track && lonk_enemy_left && !team.quiet && combat_mood && foe_track->age<=.35f) {
+        int life=coop_read(foe_track,lonk_enemy);
+        if (life<=0) {
+            coop_drop(foe_track,life);
+            team.scan=0;
         } else {
-            memcpy(lonk_enemy,pos,sizeof pos);
-            float range = hypotf(pos[0]-p[0],pos[2]-p[2]);
-            if (range < 8 || off < 8 || fabsf(pos[1]-a[1]) > 2) prank = 0;
-            coop = !medic && !prank && hp > 0 && off < 36 && range < 36 &&
-                   (coop_active || lonk_kind != LONK_BUDDY || focus || range < 10);
+            float range=hypotf(lonk_enemy[0]-p[0],lonk_enemy[2]-p[2]);
+            if (range<8 || off<8 || foe_track->kind!=C_NORMAL || fabsf(lonk_enemy[1]-a[1])>2) prank=0;
+            coop=!medic && !prank && off<36 && range<36 &&
+                 (foe_track->intent>0 || lonk_kind==LONK_FIGHT ||
+                  (coop_active && foe_track->engaged && (duel.committed || duel.draw || duel.recovery ||
+                   ally_health.retreat || pressure<2 || (foe_track->gap<4 && foe_track->closing))));
+            if (coop) {
+                if (!foe_track->engaged) foe_track->intent=fmaxf(foe_track->intent,3);
+                foe_track->engaged=1;
+                memcpy(foe_track->pos,lonk_enemy,12);
+            }
         }
     }
-    if (coop || medic || !combat_mood || hp <= 0) cheer = 0;
-    if (cheer && !(cheer = tick_down(cheer)) && !lonk_enemy_left && !lonk_air && !lonk_climb && !lonk_swim) {
-        if (lonk_armed) {
-            if (lonk_emote_start(GAIT_JUMP)) lonk_jump = LONK_JUMP;
-        } else if (lonk_emote_start(GAIT_PARTY)) lonk_emote_left = 65;
+    if (coop || medic || !combat_mood || team.quiet || team.selected || lonk_air || lonk_falling)
+        team.celebration=0;
+    if (team.celebration>0) {
+        team.celebration=fmaxf(0,team.celebration-lonk_dt);
+        if (team.clear_scans>=2 && team.celebration<=(team.boss ? 2.5f : 3.3f)) {
+            if (lonk_armed) {
+                if (!low_roof(a,3) && lonk_emote_start(GAIT_JUMP)) lonk_jump=LONK_JUMP;
+            } else if (lonk_emote_start(GAIT_PARTY)) lonk_emote_left=team.boss ? 110 : 65;
+            team.celebration=0;
+        }
     }
+    if (!team.celebration) team.boss=0;
+    if (team.quiet || !combat_mood) team.busy=0;
+    clear_time=coop || team.selected || ally_health.retreat ? 0 : clear_time+lonk_dt;
+    if (clear_time>=3) memset(&ally_health,0,sizeof ally_health);
+    if (!coop && ally_health.retreat && combat_mood && !team.quiet && !lonk_air && !lonk_falling && pressure>3)
+        rival_heal(&ally_health,pressure,1,lonk_dt);
+    if (reset_team) entering=1;
     if (coop != coop_active) {
         entering = 1;
         lonk_say("[survey] coop: %s frame=%llu\n",coop ? "engage" : "end",(unsigned long long)frame);
     }
     coop_active = coop;
-    if (coop) {
-        memcpy(coop_aim,lonk_enemy,sizeof coop_aim);
-        lonk_sparring = 0;
-    }
+    if (coop) lonk_sparring=0;
+    else team.draw_id=0;
+    const struct coop_profile *profile=&spacing[coop ? foe_track->kind : C_NORMAL];
 #endif
     const float *foe = coop ? lonk_enemy : p;
     float range_to_foe = coop ? hypotf(foe[0]-a[0],foe[2]-a[2]) : off;
@@ -915,7 +1034,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         float ux = range_to_foe > .01f ? (a[0]-foe[0])/range_to_foe : fx;
         float uz = range_to_foe > .01f ? (a[2]-foe[2])/range_to_foe : fz;
 #if defined(TOTK_GAME_V143)
-        int life = melee_life(player);
+        int life = hp;
         uintptr_t twin = 0;
         for (unsigned i = 0; i < stalker_count; i++)
             if (!strcmp(stalkers[i].name,"PouchPlayer")) twin = stalkers[i].actor;
@@ -930,15 +1049,21 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             duel.target_id = enemy_id;
             duel.committed = duel.tagged = duel_bow = 0;
             duel.clock = duel.travel = duel.draw = 0;
+            duel.disengage=duel.finish=0;
         }
         if (!coop) duel.health = rv.health;
-        else duel.health.apples = -1;
+        else {
+            duel.health=ally_health;
+            duel.health.apples=-1;
+            duel.reload=ally_reload;
+            team.ranged=coop_ranged(foe_track->kind,range_to_foe,foe[1]-a[1],team.ranged);
+        }
         duel.dead = life == 0 || (duel.dead && life < 0);
         if (!duel.health.max && life > 0) duel.health.hp = duel.health.max = life;
         duel_bow = 0;
         duel.opening = fmaxf(0,duel.opening-lonk_dt);
         duel.cooldown = fmaxf(0,duel.cooldown-lonk_dt);
-        duel.reload = fmaxf(0,duel.reload-lonk_dt);
+        if (!coop) duel.reload = fmaxf(0,duel.reload-lonk_dt);
         if (duel.dead) { duel.draw = 0; duel.committed = 0; speed = 0; break; }
 #endif
         duel.recovery = fmaxf(0, duel.recovery-lonk_dt);
@@ -957,12 +1082,15 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (duel.pressure || duel.read_charge > .12f) { side = 0; radius = 2.35f; }
         /* Sustained crowding is a pressure proxy. PouchPlayer has no
            reliable monster damage event. Allow an uncontested combo. */
+#if defined(TOTK_GAME_V143)
         static float crowded;
-        if (!coop || entering || range_to_foe > 1.55f || duel.recovery || duel.health.retreat ||
+        if (!coop || pressure_delay || pressure > 1.55f || duel.recovery || duel.health.retreat ||
             duel.committed || lonk_air || lonk_jump) crowded = 0;
         else if ((crowded += lonk_dt) >= .55f) {
             crowded = 0;
+            pressure_delay=1.25f;
             rival_damage(&duel.health,4);
+            if (duel.health.hp<=duel.health.max/4) duel.health.retreat=1;
             duel.reaction = GAIT_HURT;
             duel.duration = duel.recovery = .48f;
             duel.recoil[0] = a[0]+ux*1.25f;
@@ -971,6 +1099,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             duel.draw = 0;
             lonk_say("[survey] coop: crowded hp=%d frame=%llu\n",duel.health.hp,(unsigned long long)frame);
         }
+        if (coop && crowded>=.30f) {
+            duel.draw=0;
+            coop_steer(a,p,foe,target,0,1);
+            speed=LONK_RUN; stop=.05f;
+            break;
+        }
+#endif
         if (duel.recovery) {
             /* Recoil relative to the contact point, never chase a
                retreating opponent while staggered. */
@@ -983,7 +1118,9 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #if defined(TOTK_GAME_V143)
         if (duel.health.retreat) {
             int before = duel.health.retreat;
-            rival_heal(&duel.health,range_to_foe,!lonk_air && !lonk_swim && !lonk_climb,lonk_dt);
+            if (coop && (pressure<=3 || lonk_air || lonk_falling)) {
+                duel.health.retreat=1; duel.health.elapsed=0;
+            } else rival_heal(&duel.health,coop ? pressure : range_to_foe,!lonk_air && !lonk_swim && !lonk_climb,lonk_dt);
             if (before != duel.health.retreat)
                 lonk_say("[survey] duel: apple %s hp=%d frame=%llu\n",duel.health.retreat ? "eat" : "done",
                          duel.health.hp,(unsigned long long)frame);
@@ -998,11 +1135,17 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         }
         uintptr_t equipment = pouch_eu(player);
         int ambush = !coop && rv.nemesis;
-        if ((!coop && !melee_friendly()) || !equipment || range_to_foe < 4 || range_to_foe > 35 ||
+        float origin[]={a[0],a[1]+1.2f,a[2]}, aim[3], direction[3];
+        int lane=coop && team.ranged && !duel.committed && !duel.reload && equipment &&
+                 eu_link_actor(equipment,3) && !lonk_air && !lonk_falling &&
+                 range_to_foe>=fmaxf(4,profile->close ? profile->limit+1 : profile->ring*.75f) && range_to_foe<=35 &&
+                 coop_lane(origin,foe,foe_track,aim) && rival_aim(direction,origin,aim,1) && arrow_clear(origin,direction,p);
+        if (duel.opening || (coop && !lane) || (!coop && !melee_friendly()) || !equipment || range_to_foe < 4 || range_to_foe > 35 ||
             duel.pressure || !eu_link_actor(equipment,3) || (ambush && (rv.shot || rv.elapsed>2 || !rival_clear(a,p)))) {
             if (ambush && duel.draw) rv.shot = 1;
             duel.draw = 0;
-        } else if (!duel.committed && !duel.reload && (range_to_foe > 6 || (coop && fabsf(foe[1]-a[1]) > 1.6f) || duel.draw)) {
+        } else if (!duel.committed && !duel.reload && (lane || range_to_foe > 6 || duel.draw)) {
+            if (coop) team.draw_id=enemy_id;
             duel.draw += lonk_dt;
             if (duel.draw >= 1.55f) { duel.draw = 0; duel.reload = 4; if (ambush) rv.shot = 1; }
             else {
@@ -1010,6 +1153,15 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                 target[0] = a[0]; target[2] = a[2]; stop = .1f;
                 break;
             }
+        }
+        if (coop) {
+            float ring=!profile->close ? profile->ring :
+                       team.ranged && fabsf(a[1]-foe[1])>1.2f ? 9 :
+                       beat<2.12f ? profile->ring : profile->close;
+            coop_steer(a,p,foe,target,ring,0);
+            speed=range_to_foe>5 ? LONK_RUN : 4.7f;
+            stop=.09f;
+            break;
         }
 #endif
         target[0] = foe[0]+ux*radius-uz*side;
@@ -1178,7 +1330,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
     case LONK_FIGHT:   /* runs at the enemy, plants a bomb barrel between them, and legs it (lost sight of it: back to you) */
         /* Stay available between sightings. Only an elected opener can spawn. */
-        if (!lonk_enemy_left || lonk_fight_cooldown || !prank || hp <= 0 || off >= 36 ||
+        if (team.quiet || !team.selected || team.selected->kind!=C_NORMAL || !lonk_enemy_left || lonk_fight_cooldown || !prank || hp <= 0 || off >= 36 ||
             hypotf(lonk_enemy[0]-p[0],lonk_enemy[2]-p[2]) >= 36 || lonk_fake_enemy) break;
         target[0] = lonk_enemy[0]; target[2] = lonk_enemy[2]; speed = LONK_SPRINT; stop = 3; face_player = 0;
         if (hypotf(lonk_enemy[0] - a[0], lonk_enemy[2] - a[2]) < 3.4f && !spawn_left) {
@@ -1305,15 +1457,17 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         } else if (lonk_kind == LONK_BEHIND && (lonk_brain || lonk_home != -1) && !entering && ll > 0.5f && ll < 4 && (fx * lx + fz * lz) / ll > 0.8f) lonk_emote_start(GAIT_SURPRISE);
         if (lonk_emote_left) lonk_emoted = 1;
     }
-    if (coop && !duel.committed && !duel.health.retreat && !duel.recovery) {
-        /* Flank when the direct approach crosses your position or sightline. */
-        float x = target[0]-p[0], z = target[2]-p[2];
-        if (hypotf(x,z) < 1.65f || (x*fx+z*fz > 0 && fabsf(x*fz-z*fx) < .85f && off < 5)) {
-            float side = (a[0]-p[0])*fz-(a[2]-p[2])*fx < 0 ? -1 : 1;
-            target[0] += 1.75f*side*fz;
-            target[2] -= 1.75f*side*fx;
-        }
+#if defined(TOTK_GAME_V143)
+    if (coop) {
+        ally_health=duel.health;
+        ally_reload=duel.reload;
+        if (!duel.draw) team.draw_id=0;
+        if (duel.recovery || duel.health.retreat==1) coop_steer(a,p,foe,target,0,1);
+    } else if (combat_mood && ally_health.retreat==2 && !team.quiet) {
+        memcpy(target,a,12);
+        speed=0;
     }
+#endif
     static float face[2] = {0, 1};
     int companion_clip=0;
     /* standing about with you for a while (buddy, both still), now and then he looks up or around, or has a snack */
@@ -1328,8 +1482,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     static char your_cmds[4][48];   /* body slots 0 to 3 (lower, upper, ...); 4 on is the face, skin, arm */
     char *cur = all;
     int follows_low = !coop && !medic && (lonk_kind == LONK_BUDDY || lonk_kind == LONK_STALK || lonk_kind == LONK_BEHIND);
-    int roll = !strncmp(all, "FrontRoll", 9) || test_step;
-    int crouch = !strncmp(all, "Crouch", 6) || roll || test_sneak;
     test_step = tick_down(test_step);
     test_sneak = tick_down(test_sneak);
     /* A dodge launches in the same tick it is selected. If a block or
@@ -1341,7 +1493,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         lonk_jump = 0;
     }
     int grounded_low = !lonk_air && !lonk_swim && !lonk_climb && !lonk_falling && !lonk_jump && isfinite(a[1]);
-    int passage = follows_low && grounded_low && ground_mode == GROUND_TERRAIN && sneak_path(p, a, crouch, target);
+    passage=passage && follows_low && grounded_low;
+    if (passage) memcpy(target,low_target,sizeof target);
     lonk_sneak = grounded_low && ((follows_low && crouch) || passage || test_sneak || test_step);
     /* FrontRoll is a low step. The feet lift inside the clip, while the
        player's ground point travels about 3.7 m without a ballistic jump. */
@@ -1376,6 +1529,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     const char *attack = all;
     if (dueling) {
         attack = "";
+        float reach=range_to_foe;
+        if (coop && !team.ranged && (duel.committed || duel.clock>=2.6f)) {
+            float start[]={a[0],a[1]+1,a[2]}, hit[3];
+            if (!coop_lane(start,foe,foe_track,hit) || fabsf(hit[1]-a[1])>=2) reach=100;
+            else if (foe_track->kind!=C_NORMAL) reach=hypotf(hit[0]-a[0],hit[2]-a[2]);
+        }
         int charging = !coop && (!strncmp(all,"ChargeWait",10) || !strncmp(all,"ChargeMove",10));
         duel.read_charge = charging && range_to_foe < 3.5f ? duel.read_charge+lonk_dt : 0;
         /* Read a held wind-up, then parry the release. Quick combo
@@ -1383,9 +1542,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         duel.counter = duel.read_charge >= .55f ? .32f : fmaxf(0,duel.counter-lonk_dt);
         if (!duel.recovery && !duel.pressure && !duel.health.retreat && !duel.dead &&
             !dodge && !recover && grounded_low && !duel_bow && !duel.committed && duel.clock >= 2.6f &&
-            range_to_foe > .1f && range_to_foe < (duel.move == RIVAL_DASH ? 3.05f : 2.05f) &&
+            !duel.opening && (!coop || (!team.ranged && range_to_foe>=profile->limit)) &&
+            range_to_foe > .1f && reach < (duel.move == RIVAL_DASH ? 3.05f : 2.05f) &&
             !duel.counter && !duel.read_charge && lonk_armed) {
             duel.committed = 1;
+            duel.finish = 0;
+            ++duel.sequence;
             duel.heavy = !strcmp(lonk_arm_kind,"Lsword");
             duel.travel = 0;
             duel.heading[0] = (foe[0]-a[0])/range_to_foe;
@@ -1396,14 +1558,15 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             attack = rival_move(duel.move,duel.heavy,t);
             /* Cancel only between combo links. Never drag an active
                blade after a retreating opponent. */
-            int whiff = duel.move == RIVAL_COMBO && t > .6f &&
-                        (range_to_foe > 2.65f || (foe[0]-a[0])*duel.heading[0]+(foe[2]-a[2])*duel.heading[1] < .35f*range_to_foe) &&
-                        (duel.heavy ? t >= 1.16f : !strcmp(attack,"ChargeWait"));
+            int outside=reach>2.65f || (foe[0]-a[0])*duel.heading[0]+(foe[2]-a[2])*duel.heading[1]<.35f*range_to_foe;
+            int whiff=duel.move==RIVAL_COMBO && (duel.heavy ? heavy_miss(t,outside,&duel.finish) :
+                      t>.6f && outside && !strcmp(attack,"ChargeWait"));
             if (!*attack || whiff || !lonk_armed || duel.heavy != !strcmp(lonk_arm_kind,"Lsword")) {
                 attack = "";
                 duel.disengage = range_to_foe < 3.1f;
                 duel.committed = 0;
-                duel.opening = duel.move == RIVAL_SPIN ? .8f : .45f;
+                duel.opening = duel.move == RIVAL_SPIN ? (duel.heavy ? .9f : .8f) :
+                               duel.heavy && whiff ? .65f : .45f;
                 if (!coop && rv.nemesis) ++rv.moves;
                 duel.move = (duel.move+1)%RIVAL_MOVES;
                 duel.clock = 0;
@@ -1499,7 +1662,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
     int incoming_cut = coop ? range_to_foe < 1.45f : !strncmp(all,"Cut",3) || !strncmp(all,"ChargeAttack",12);
     int reset_hop = duel.disengage && !duel.opening && duel.clock < 1.35f;
-    int evade = dueling && !duel.cooldown && !duel.recovery && !duel.health.retreat &&
+    int evade = dueling && !duel.opening && !duel.cooldown && !duel.recovery && !duel.health.retreat &&
                 !duel.committed && !duel.dead && !duel_bow && !recover && grounded_low &&
                 ((duel.pressure && range_to_foe < 2.8f) || (incoming_cut && range_to_foe < 3.2f) ||
                  (reset_hop && range_to_foe < 4.2f));
@@ -1521,7 +1684,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                 ux = dir == 2 ? (a[0]-foe[0])/range_to_foe : (a[2]-foe[2])*dir/range_to_foe;
                 uz = dir == 2 ? (a[2]-foe[2])/range_to_foe : (foe[0]-a[0])*dir/range_to_foe;
             }
-            if (!low_roof(a, 2.85f) && !ray_blocked(a, ux, uz, .65f)) {
+            float landing[]={a[0]+ux*2.5f,a[1],a[2]+uz*2.5f};
+            if ((!coop || coop_route(a,landing,p)) && !low_roof(a, 2.85f) && !ray_blocked(a, ux, uz, .65f)) {
                 dodge = dir == 2 ? GAIT_FLIP : dir < 0 ? GAIT_HOP_L : dir > 0 ? GAIT_HOP_R : GAIT_HOP_F;
                 float pace = dir == 2 ? 4.6f : 5.55f;
                 launch[0] = ux*pace; launch[1] = uz*pace;
@@ -1599,7 +1763,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             lonk_say("[survey] lonk: you swung at him (%s)\n", cmd);
             lonk_enter(LONK_MAD, 600); lonk_emote_start(GAIT_SURPRISE);
         } else if ((!strncmp(cmd, "CutS", 4) || !strcmp(cmd, "CutDash") || !strncmp(cmd, "ChargeAttack", 12) || !strcmp(cmd, "ChargeLSwordSpin")) &&
-                   lonk_enemy_left && lonk_kind != LONK_MAD) {   /* you're fighting something he's seen: he joins in */
+                   !team.quiet && !coop && lonk_enemy_left && lonk_kind != LONK_MAD) {   /* you're fighting something he's seen: he joins in */
             lonk_you_swung = 0;
             if (lonk_kind != LONK_SPAR) { lonk_say("[survey] lonk: fights beside you\n"); lonk_enter(LONK_SPAR, 1800); }
         } else if (!strcmp(cmd, "HorseCall") || !strcmp(cmd, "CallComeon")) {   /* you whistled: he comes; whistle again right after: he stays */
@@ -1678,6 +1842,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         int striking = mock || (lonk_body && read_mem(lonk_body+0x1ec,&strike_clock,4) &&
                                 melee_window(lonk_gait,strike_clock));
         if (!striking) duel.tagged = 0;
+        int crossed=0;
+        int clean=duel.committed && !rv.nemesis && !test_combo && !test_impact && !test_lock &&
+                  !lonk_fake_enemy && !guarding_now && !strstr(all,"Damage") && !duel.recovery &&
+                  !duel.tagged && !melee_contacts && lonk_armed && moved_p<1 &&
+                  (duel.move==RIVAL_COMBO || duel.move==RIVAL_DASH) && duel_locked();
         int native_guard = melee_weapon && melee_gait == lonk_gait && melee_contacts &&
                            melee.friendly && guarding_now && duel.guard_age <= .24f;
         if (striking && (duel.tagged != lonk_gait || native_guard)) {
@@ -1692,7 +1861,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             }
             for (unsigned i = 0; i < stalker_count; i++) {
                 if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
-                int touch = duel_blade(stalkers[i].actor,p,cover,!strcmp(lonk_arm_kind,"Lsword") ? 1.55f : 1.05f,frame,1);
+                int touch = duel_blade(stalkers[i].actor,p,cover,!strcmp(lonk_arm_kind,"Lsword") ? 1.55f : 1.05f,frame,1,miss.step ? miss.before : NULL,&crossed);
                 if (native_guard) touch = 1;
                 if (!touch) break;
                 duel.tagged = lonk_gait;
@@ -1711,6 +1880,17 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             }
         }
         int arrow, hit = duel_incoming(player,frame,all,a,shield,&arrow,entering);
+        if (duel_escape(&miss,flip ? 2 : side_step,clean && !hit && !duel.tagged &&
+                        (!crossed || !melee_friendly() || (melee_weapon && melee.friendly && melee_gait==lonk_gait)),
+                        hp,duel.sequence,frame,p,fx,fz,striking,lonk_gait,crossed,lonk_dt)) {
+            duel.committed=duel_bow=cut=locking=0;
+            duel.clock=duel.counter=duel.draw=0;
+            duel.duration=duel.recovery=duel.opening=.75f;
+            duel.reaction=GAIT_BREAK;
+            duel.punished=1;
+            duel.recoil[0]=a[0]; duel.recoil[1]=a[2];
+            lonk_say("[survey] duel: missed swing frame=%llu\n",(unsigned long long)frame);
+        }
         /* Course on Lonk alone. No spawned weapon or projectile. */
         int simulated = 0;
         if (test_impact) {
@@ -1748,6 +1928,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                 rival_damage(&duel.health,damage);
                 lonk_say("[survey] duel: hp=%d/%d frame=%llu\n",duel.health.hp,duel.health.max,(unsigned long long)frame);
             }
+            duel.punished=0;
             duel.draw = duel_bow = 0;
             duel.pressure = hit == 1 && !broken && !parry ? 1.35f : 0;
             duel.reaction = hit == 2 ? GAIT_HURT : broken ? GAIT_BREAK : parry ? GAIT_PARRY :
@@ -1763,6 +1944,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             lonk_say("[survey] duel: %s %s frame=%llu\n", simulated ? (arrow ? "test-arrow" : "test-blade") : arrow ? "arrow" : "blade", gait_names[duel.reaction], (unsigned long long)frame);
         }
     }
+    else memset(&miss,0,sizeof miss);
+    if (!duel.recovery) duel.punished=0;
     if (!coop && rv.phase==RV_ACTIVE) {
         rv.health=duel.health;
         if (rv.health.max && !rv.health.hp) {
@@ -1857,9 +2040,14 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (frame - said > 300) { lonk_say("[survey] lonk: swims to you (you're %.1f m up, out of the water)\n", p[1] - a[1]); said = frame; }
     }
 #if defined(TOTK_GAME_V143)
+    if (dueling && duel.punished) {
+        memcpy(target,a,12);
+        brake_set=0;
+        speed=lonk_v=0;
+    }
     if (dueling && duel.committed && !lonk_air) {
         float travel = rival_travel(duel.move,duel.heavy,duel.clock-2.6f);
-        float stride = fminf(fmaxf(0,travel-duel.travel),fmaxf(0,range_to_foe-1.18f));
+        float stride = fminf(fmaxf(0,travel-duel.travel),fmaxf(0,range_to_foe-profile->limit));
         duel.travel = travel;
         brake_set = 0;
         lonk_v = 0;
@@ -1963,6 +2151,10 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             if (found) { steer = -steer; detour[0] = ux; detour[1] = uz; detour_left = 20; lonk_stat_detour++; }   /* undo the flip the loop did after the side that worked */
             else { step = 0; detour_left = 0; lonk_stat_boxed++; lonk_v = 0; }
         } else { detour_left = 0; if (!straight_blocked) blocked_run = 0; }
+#endif
+#if defined(TOTK_GAME_V143)
+        float next[]={a[0]+ux*step,a[1],a[2]+uz*step};
+        if (coop && step && !coop_segment(a,next,p)) step=lonk_v=0;
 #endif
         a[0] += ux * step; a[2] += uz * step;
     } else lonk_v = 0;
@@ -2222,10 +2414,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         move_gait = roll ? GAIT_STEP : low_move;
     }
     float aim_x = fx, aim_z = fz;
+    static float seen[3], visible, probe;
+    if (reset_team || dueling || team.quiet) visible=probe=0;
     if (!dueling && (locking || dodge)) {
         /* Only converge on a recently sighted enemy on your sightline.
            Otherwise stay parallel, including when you hold ZL in the open. */
-        static float seen[3], visible, probe;
+
         visible -= lonk_dt; probe -= lonk_dt;
         if (probe <= 0 || (!dodge && lonk_gait < GAIT_LOCK)) {
             probe = .08f;
@@ -2235,8 +2429,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             ray_layers = 0xfffcffff00000003ull;
             uintptr_t who = ray_cast(start,end,hit,NULL) ? ray_hit_actor() : 0;
             ray_layers = keep;
-            char name[7] = {0};
-            if (who && read_mem(read_ptr(who+GAME_ACTOR_NAME),name,6) && !strcmp(name,"Enemy_") &&
+            char name[64];
+            if (who && who!=duel_proxy() && actor_name_at(who,name) && coop_class(name) && melee_life(who)>0 &&
                 read_mem(who+ACTOR_POS,pos,sizeof pos) && valid_xyz(pos)) {
                 memcpy(seen,pos,sizeof seen);
                 visible = .30f;
@@ -2244,7 +2438,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         }
         const float *enemy = visible > 0 ? seen : lonk_enemy;
         float ex = enemy[0]-p[0], ez = enemy[2]-p[2];
-        if ((visible > 0 || lonk_enemy_left > 150) && ex*fx+ez*fz > .4f && fabsf(ez*fx-ex*fz) < .8f) {
+        if ((visible > 0 || (team.selected && lonk_enemy_left > 150)) && ex*fx+ez*fz > .4f && fabsf(ez*fx-ex*fz) < .8f) {
             float tx = enemy[0]-a[0], tz = enemy[2]-a[2], len = hypotf(tx,tz);
             if (len > .4f) { aim_x = tx/len; aim_z = tz/len; }
         }
@@ -2253,7 +2447,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         aim_x = (foe[0]-a[0])/range_to_foe;
         aim_z = (foe[2]-a[2])/range_to_foe;
     }
-    if (dueling && duel.committed) { aim_x = duel.heading[0]; aim_z = duel.heading[1]; }
+    if (dueling && (duel.committed || duel.punished)) { aim_x = duel.heading[0]; aim_z = duel.heading[1]; }
     int charge_walk = cut == GAIT_CHARGE_FWD || cut == GAIT_CHARGE_L_FWD;
     if ((locking || charge_walk) && !dodge) {
         if (lonk_gait >= GAIT_HOP_L && moved < 2) { mv[0] = mx/lonk_dt; mv[1] = mz/lonk_dt; }
@@ -2357,6 +2551,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (dodge) { dodge = 0; lonk_jump = 0; }
         special = duel.reaction;
     }
+    team.busy=coop && (duel.committed || duel.draw || duel.recovery);
+    if (!dueling && combat_mood && !team.quiet && grounded_low && ally_health.retreat==2) special=GAIT_EAT;
     if (dueling && grounded_low && duel.health.retreat == 2) special = GAIT_EAT;
     if (bow && special < 0 && !lonk_emote_left && !dodge && !lonk_climb && !lonk_swim) {
         if (air_bow && shot) special = shot;
@@ -2385,7 +2581,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                                      (moved <= 0.001f && !lonk_air && !lonk_climb && !lonk_swim));
     if (match_facing) { dx = fx; dz = fz; }   /* standing beside you: same way you face */
 #if defined(TOTK_GAME_V143)
-    if ((dueling && duel.committed) || locking || dodge || cut >= GAIT_CHARGE) { face_player = 0; dx = aim_x; dz = aim_z; }
+    if ((dueling && (duel.committed || duel.punished)) || locking || dodge || cut >= GAIT_CHARGE) { face_player = 0; dx = aim_x; dz = aim_z; }
 #endif
     if (lonk_kind != LONK_SPAR) lonk_sparring = 0;
     if (lonk_sparring) { face_player = 0; dx = lonk_enemy[0] - a[0]; dz = lonk_enemy[2] - a[2]; }   /* (facing what he swings at) */
