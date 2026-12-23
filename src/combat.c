@@ -841,6 +841,9 @@ static int lonk_flee_from_set;
 /* Any enemy around him? 16 chest-high rays out to 18 m (turned half a step every other look, so they cover the gaps),
    with characters included (bit 1 of the low word), and the nearest hit actor named Enemy_* within 6 m of his height. */
 static uintptr_t melee_enemy;
+/* Borrow hit actors only within the current tick. */
+static uintptr_t camp_hits[16];
+static int camp_hit_count;
 static uint32_t enemy_id;
 static int melee_life(uintptr_t actor);
 static int lonk_look_enemy(const float a[3], const float p[3], float fx, float fz, int focus, uint64_t frame, float out[3], char name[64]) {
@@ -857,6 +860,7 @@ static int lonk_look_enemy(const float a[3], const float p[3], float fx, float f
         }
         if (!ray_cast(st, en, hit, NULL)) continue;
         uintptr_t who = ray_hit_actor();
+        if (who && k>=0 && camp_hit_count<16) camp_hits[camp_hit_count++]=who;
         char text[64] = {0};
         if (!who || !read_mem(read_ptr(who + GAME_ACTOR_NAME), text, sizeof text - 1) || strncmp(text, "Enemy_", 6) ||
             !read_mem(who + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos) || fabsf(pos[1] - a[1]) > 6) continue;
@@ -870,6 +874,7 @@ static int lonk_look_enemy(const float a[3], const float p[3], float fx, float f
 }
 #endif
 /* how long each emote lasts (frames); a jump lasts till he lands (this is just in case he never does) */
+static unsigned emote_serial;
 static int lonk_emote_start(int gait) {   /* (1: it started) */
     /* (in 60ths of a second; the clip's own end usually comes first now: these are in case it never does, except the
        party, which holds its last pose till this runs out, and the jump, which ends when he lands) */
@@ -878,6 +883,7 @@ static int lonk_emote_start(int gait) {   /* (1: it started) */
     if (lonk_air && gait != GAIT_JUMP) return 0;   /* in the air he's busy (a mood change used to start one mid-jump) */
     if ((lonk_swim || lonk_climb) && gait != GAIT_JUMP) return 0;   /* (and swimming, climbing: a snack treading water stood him still, and he stopped following, seen) */
     if (lonk_armed && gait != GAIT_JUMP && gait != GAIT_EQUIP) return 0;   /* weapons out, no emotes: Link doesn't, and the menu's clips put his sword and shield through him (the user) */
+    ++emote_serial;
     lonk_emote = gait; lonk_emote_left = frames[gait] ? frames[gait] : 120; lonk_emote_late = 0;
     lonk_say("[survey] lonk: emote %s\n", gait_names[gait]);
     return 1;

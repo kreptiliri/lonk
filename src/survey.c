@@ -400,6 +400,20 @@ int runtime_survey_command(const char *line) {
         return 1;
     }
 #if defined(TOTK_GAME_V143)
+    if (!strncmp(line,"survey lonk worldlife",21)) {
+        char arg[16];
+        int request=0;
+        if (line[21]==' ' && sscanf(line+21," %15[a-z] %n",arg,&used)==1 && !line[21+used]) {
+            for (int i=1;i<WL_IDLE;++i) if (!strcmp(arg,wl_names[i])) request=i;
+            if (!strcmp(arg,"hot")) request=WL_COUNT;
+            if (!strcmp(arg,"cancel")) request=-1;
+        }
+        pthread_mutex_lock(&survey_lock);
+        if (request) wl.request=request;
+        else lonk_say("[survey] worldlife: unknown request\n");
+        pthread_mutex_unlock(&survey_lock);
+        return 1;
+    }
     int toggle = (used=0, sscanf(line,"survey lonk nemesis %n",&used)) == 0 && used && !line[used];
     if (!kind && (toggle || ((used=0, sscanf(line,"survey lonk nemesis %15s %n",word,&used)) == 1 &&
                             used && !line[used] && (!strcmp(word,"on") || !strcmp(word,"off") || !strcmp(word,"status"))))) {

@@ -1,3 +1,262 @@
+#if defined(TOTK_GAME_V143)
+/* Companion observations. Clocks use simulation ticks. No state survives a plugin reload. */
+enum { WL_NONE, WL_COOK, WL_ASCEND, WL_RECALL, WL_GATE, WL_BUILD, WL_SCOPE,
+       WL_CAMP, WL_CLIMATE, WL_VIEW, WL_IDLE, WL_COUNT };
+static const char *const wl_names[] = {"cancel","badcook","ascend","recall","gate","build","scope","camp","cold","overlook","idle"};
+static const unsigned wl_seconds[] = {0,20,30,30,30,24,45,90,120,150,12};
+struct wl_input { unsigned bits; int gait[WL_COUNT], camera, low, busy, hand; };
+static struct wl_input wl_read(const char *s) {
+    static const struct { const char *name; int family, gait; } cues[] = {
+        {"GetCookingBad",WL_COOK,GAIT_YUCK}, {"GetCookingGood",WL_COOK,GAIT_EAT},
+        {"GetCookingVeryGood",WL_COOK,GAIT_MEAL},
+        {"WarpHeightIn",WL_ASCEND,GAIT_LOOKUP}, {"WarpHeightInJump",WL_ASCEND,GAIT_LOOKUP},
+        {"ModorecoStart",WL_RECALL,GAIT_SURPRISE}, {"ModorecoStartLower",WL_RECALL,GAIT_SURPRISE},
+        {"OpenCDungeonGate",WL_GATE,GAIT_LOOKUP}, {"OpenTreasureBox",WL_GATE,GAIT_LOOK},
+        {"OpenTreasureBoxWithKick",WL_GATE,GAIT_LOOK}, {"OpenTreasureBoxWithZonau",WL_GATE,GAIT_LOOK},
+        {"OpenTreasureBoxWithPainfulKick",WL_GATE,GAIT_SURPRISE},
+        {"UltraHandStart",WL_BUILD,GAIT_LOOK}, {"UltraHandStartLower",WL_BUILD,GAIT_LOOK},
+        {"AutoBuilderStart",WL_BUILD,GAIT_LOOK}, {"AutoBuilderStartLower",WL_BUILD,GAIT_LOOK},
+        {"ItemScopeReady",WL_SCOPE,GAIT_LOOK}, {"MapOpenLookAround",WL_SCOPE,GAIT_LOOK}
+    };
+    struct wl_input in = {0};
+    for (int i=0; i<4 && s; ++i) {
+        size_t n = strcspn(s,"|");
+        char cmd[48];
+        if (n >= sizeof cmd-1) in.busy = 1;
+        else {
+            memcpy(cmd,s,n); cmd[n]=0;
+            for (unsigned j=0; j<sizeof cues/sizeof *cues; ++j)
+                if (!strcmp(cmd,cues[j].name)) {
+                    int f=cues[j].family;
+                    in.bits |= 1u<<f;
+                    in.gait[f]=cues[j].gait;
+                }
+            if (!strcmp(cmd,"SelfCameraPose")) in.camera=2;
+            if (!strcmp(cmd,"LookPad") && !in.camera) in.camera=1;
+            if (!strncmp(cmd,"Crouch",6) || !strcmp(cmd,"FrontRoll")) in.low=1;
+            if (!strncmp(cmd,"UltraHand",9) || !strncmp(cmd,"AutoBuilder",11)) in.hand=1;
+            static const char *const busy[] = {"Damage","Swim","Surfing","Fall","Jump","Land","Climb","Glide",
+                "Parasail","Horse","CallComeon","Cut","Guard","LockOn","Bow","Charge","Dead","Freeze","Ladder","WaterDive"};
+            for (unsigned j=0; j<sizeof busy/sizeof *busy; ++j)
+                if (!strncmp(cmd,busy[j],strlen(busy[j]))) in.busy=1;
+        }
+        s=s[n] ? s+n+1 : NULL;
+    }
+    if (in.camera==1 && (in.bits & (1u<<WL_SCOPE))) in.camera=0;
+    return in;
+}
+
+struct wl_prop { uint32_t key,id; int type; float at[3]; };
+static const char *const wl_props[] = {"","FireWood","FireWoodFromBundle","Item_CookSet","Item_CookSet_C",
+                                       "Item_CookSetOnFire","Item_CookSetOnFire_C"};
+static struct {
+    unsigned previous, absent[WL_COUNT], cool[WL_COUNT], gap, get, age, serial, scan, still, sample, neutral;
+    int primed, active, gait, request, fake, climate, streak, used, view, low;
+    float anchor[3], vista[3];
+    struct wl_prop prop;
+    unsigned sightings, away;
+    uint32_t visited;
+} wl;
+
+static float wl_dist(const float *a,const float *b) { return hypotf(a[0]-b[0],a[2]-b[2]); }
+static unsigned wl_edges(unsigned bits) {
+    unsigned edges=0;
+    for (int i=1; i<WL_COUNT; ++i) {
+        unsigned b=1u<<i;
+        if (bits & b) {
+            if (wl.primed && !(wl.previous & b) && wl.absent[i]>=30) edges |= b;
+            wl.absent[i]=0;
+        } else if (!wl.primed) wl.absent[i]=30;
+        else if (wl.absent[i]<30) wl.absent[i]+=lonk_ticks;
+        wl.cool[i]=tick_down(wl.cool[i]);
+    }
+    wl.primed=1;
+    wl.previous=bits;
+    wl.gap=tick_down(wl.gap);
+    wl.get=(bits & (1u<<WL_GATE)) ? 300 : tick_down(wl.get);
+    return edges;
+}
+static void wl_weather(int bits) {
+    if (bits!=1 && bits!=2) {
+        if (bits==0) wl.neutral+=60; else wl.neutral=0;
+        if (wl.neutral>=600) { wl.neutral=600; wl.used=0; }
+        wl.climate=wl.streak=0;
+        return;
+    }
+    wl.neutral=0;
+    if (wl.climate!=bits) wl.streak=0;
+    wl.climate=bits;
+    if (wl.streak<3) ++wl.streak;
+}
+static int wl_clear(const float *a,const float *b,const float *c) {
+    float x=b[0]-a[0],z=b[2]-a[2],d=x*x+z*z;
+    float t=d>0 ? fminf(1,fmaxf(0,((c[0]-a[0])*x+(c[2]-a[2])*z)/d)) : 0;
+    float near=hypotf(a[0]+t*x-c[0],a[2]+t*z-c[2]);
+    return near>=1.75f || (t==0 && wl_dist(b,c)>wl_dist(a,c));
+}
+static int wl_allowed(int rival,int combat,int travel,int stealth,int busy) {
+    return !rival && !combat && !travel && !stealth && !busy;
+}
+static int wl_drop(float y,float h1,float h2) { return y-h1>=3 && y-h2>=3 && isfinite(h1) && isfinite(h2); }
+static int wl_type(const char *s) {
+    for (unsigned i=1; i<sizeof wl_props/sizeof *wl_props; ++i) if (!strcmp(s,wl_props[i])) return (int)i;
+    return 0;
+}
+/* End of pure observations. */
+
+static int wl_resolve(uintptr_t player,struct wl_prop *q) {
+    if (!q->key) return 0;
+    uintptr_t actor=fuse_lookup(player+0x390,q->key);
+    char name[64];
+    float pos[3];
+    uint32_t id;
+    return actor && read_mem(actor+0x10,&id,4) && id==q->id && actor_name_at(actor,name) &&
+           wl_type(name)==q->type && read_mem(actor+ACTOR_POS,pos,sizeof pos) && valid_xyz(pos) &&
+           wl_dist(pos,q->at)<.1f && fabsf(pos[1]-q->at[1])<.1f;
+}
+static void wl_scan(uintptr_t player,const float *a,const float *p) {
+    static unsigned turn;
+    struct wl_prop best={0};
+    uint64_t saved=ray_layers;
+    ray_layers=0xfffcffff00000003ull;
+    for (int i=-4; i<camp_hit_count; ++i) {
+        uintptr_t actor;
+        if (i<0) {
+            float r=(turn++%16)*.39269908f,hit[3],from[3]={p[0],p[1]+.35f,p[2]};
+            float to[3]={p[0]+4.5f*cosf(r),from[1],p[2]+4.5f*sinf(r)};
+            if (!ray_cast(from,to,hit,NULL)) continue;
+            actor=ray_hit_actor();
+        } else actor=camp_hits[i];
+        char name[64];
+        struct wl_prop q={0};
+        if (!actor || !actor_name_at(actor,name) || !(q.type=wl_type(name)) ||
+            !read_mem(actor+ACTOR_POS,q.at,sizeof q.at) || !valid_xyz(q.at) ||
+            wl_dist(q.at,p)>4 || wl_dist(q.at,a)>5 || fabsf(q.at[1]-a[1])>.6f || fabsf(q.at[1]-p[1])>.6f) continue;
+        q.key=fuse_key(actor+0x390);
+        if (!q.key || fuse_lookup(player+0x390,q.key)!=actor || !read_mem(actor+0x10,&q.id,4)) continue;
+        if (!best.key || wl_dist(q.at,p)<wl_dist(best.at,p)) best=q;
+    }
+    ray_layers=saved;
+    if (!best.key) return;
+    if (wl.prop.key==best.key && wl.prop.id==best.id && wl.prop.type==best.type) wl.sightings=2;
+    else { wl.prop=best; wl.sightings=1; }
+}
+static int wl_overlook(const float *a,float fx,float fz) {
+    float h1,h2;
+    return !ray_blocked(a,fx,fz,5) &&
+           ray_floor(a[0]+3*fx,a[2]+3*fz,a[1]+1,a[1]-80,&h1,NULL) &&
+           ray_floor(a[0]+5*fx,a[2]+5*fz,a[1]+1,a[1]-80,&h2,NULL) && wl_drop(a[1],h1,h2);
+}
+static int wl_owned(void) {
+    return wl.active && wl.serial==emote_serial && wl.gait==lonk_emote && lonk_emote_left;
+}
+static void wl_stop(void) {
+    if (wl_owned()) lonk_emote_left=0;
+    if (wl.active) lonk_say("[survey] worldlife: end %s ticks=%u\n",wl_names[wl.active],wl.age);
+    wl.active=wl.low=wl.fake=wl.gait=0;
+    wl.age=wl.serial=0;
+}
+static void wl_tick(uintptr_t player,const float *a,const float *p,float fx,float fz,
+                    struct wl_input in,unsigned edges,int allow,int idle,int aligned) {
+    int req=wl.request, hot=req==WL_COUNT;
+    wl.request=0;
+    float d=wl_dist(a,p);
+    if (wl.prop.key && (d>10 || wl_dist(a,wl.prop.at)>7 || !wl_resolve(player,&wl.prop))) {
+        wl.prop.key=wl.sightings=0;
+        if (wl.active==WL_CAMP && !wl.fake) wl_stop();
+    }
+    if (wl.active==WL_CAMP && !wl.fake && (wl_dist(a,wl.prop.at)<1.75f || wl_dist(a,wl.prop.at)>2.2f)) wl_stop();
+    if (wl.view && wl_dist(p,wl.vista)>=5) wl.view=0;
+    if (wl.visited && (!wl.prop.key || wl_dist(p,wl.prop.at)>6)) {
+        if ((wl.away+=lonk_ticks)>=300) wl.visited=0;
+    } else wl.away=0;
+    if (!allow || !isfinite(d) || d>7 || (lonk_emote_left && !wl_owned()) || (wl.active && wl_dist(p,wl.anchor)>.45f)) {
+        wl_stop(); wl.still=0;
+        if (req) lonk_say("[survey] worldlife: veto request=%d allow=%d distance=%.2f emote=%u\n",req,allow,d,lonk_emote_left);
+        return;
+    }
+    if (wl.still<600) wl.still+=lonk_ticks;
+    if (req<0) {
+        if (wl.fake) {
+            wl.cool[wl.active]=0;
+            wl_stop();
+        }
+        return;
+    }
+    if (req) {
+        if (req==WL_COUNT) req=WL_CLIMATE;
+        edges=1u<<req;
+        static const int fake_gait[]={0,GAIT_YUCK,GAIT_LOOKUP,GAIT_SURPRISE,GAIT_LOOKUP,GAIT_LOOK,GAIT_LOOK,0,0,GAIT_LOOKUP};
+        in.gait[req]=fake_gait[req];
+    }
+    int override=wl.active==WL_CAMP && !wl.gait && (edges & (1u<<WL_COOK)) && !wl.cool[WL_COOK];
+    if (override) wl_stop();
+    if (wl.active) {
+        if (!wl.fake && ((in.hand && wl.active!=WL_BUILD) || (in.bits & ~(1u<<wl.active)))) {
+            wl_stop();
+            return;
+        }
+        if (req) lonk_say("[survey] worldlife: occupied %s\n",wl_names[wl.active]);
+        wl.age+=lonk_ticks;
+        if (wl.gait) {
+            if (!wl_owned() || wl.age>=(wl.active==WL_BUILD ? 120u : 180u)) wl_stop();
+        } else if (wl.active==WL_CAMP) {
+            wl.low=wl.age>=60 && wl.age<210;
+            if (wl.age>=228) {
+                wl.gait=wl.fake || wl.prop.type>=3 ? GAIT_EAT : GAIT_LOOK;
+                if (lonk_emote_start(wl.gait)) { wl.serial=emote_serial; wl.age=0; }
+                else wl_stop();
+            }
+        } else if (wl.age>=120) wl_stop();
+        return;
+    }
+    if (wl.gap && !override) {
+        if (req) lonk_say("[survey] worldlife: gap=%u\n",wl.gap);
+        return;
+    }
+    int f=0;
+    for (int i=1; i<WL_COUNT; ++i) if (edges & (1u<<i)) { f=i; break; }
+    /* Keep out of the work area. Test cues only exercise the stationary pose. */
+    if (!req && f==WL_BUILD && (d<2.5f || (a[0]-p[0])*fx+(a[2]-p[2])*fz>.5f*d)) return;
+    if (!f && (in.bits || in.hand)) return;
+    if (!f && wl.still>=120) {
+        wl.scan=tick_down(wl.scan);
+        if (!wl.scan) {
+            wl.scan=15;
+            wl_scan(player,a,p);
+            /* No approach until the prop pivots have been measured. Rest only on the near ring. */
+            if (wl.sightings>=2 && wl.prop.key!=wl.visited && !wl.cool[WL_CAMP] &&
+                wl_dist(a,wl.prop.at)>=1.8f && wl_dist(a,wl.prop.at)<=2.1f && wl_dist(p,wl.prop.at)<=4 &&
+                !ray_blocked(a,(wl.prop.at[0]-a[0])/wl_dist(a,wl.prop.at),(wl.prop.at[2]-a[2])/wl_dist(a,wl.prop.at),1.4f))
+                f=WL_CAMP;
+            else if (wl.still>=600 && aligned && !wl.view && !wl.cool[WL_VIEW] && wl_overlook(a,fx,fz)) f=WL_VIEW;
+        }
+        if (!f && wl.streak==3 && !wl.used && !wl.cool[WL_CLIMATE]) f=WL_CLIMATE;
+        if (!f && idle) f=WL_IDLE;
+    }
+    if (!f || wl.cool[f]) {
+        if (req) lonk_say("[survey] worldlife: cooldown=%u\n",wl.cool[f]);
+        return;
+    }
+    int gait=in.gait[f];
+    if (f==WL_CLIMATE) gait=hot || (wl.climate==2 && !req) ? GAIT_EAT : 0;
+    if (f==WL_VIEW) gait=GAIT_LOOKUP;
+    if (f==WL_IDLE) {
+        static const int pick[]={GAIT_LOOKUP,GAIT_LOOK,GAIT_EAT,GAIT_MEAL};
+        gait=pick[arc4random_uniform(4)];
+    }
+    if (gait && !lonk_emote_start(gait)) return;
+    wl.active=f; wl.fake=req!=0; wl.gait=gait; wl.low=f==WL_CLIMATE && !gait;
+    wl.serial=gait ? emote_serial : 0;
+    memcpy(wl.anchor,p,sizeof wl.anchor);
+    wl.cool[f]=60*wl_seconds[f]; wl.gap=720;
+    if (!req && f==WL_CLIMATE) wl.used=1;
+    if (!req && f==WL_CAMP) wl.visited=wl.prop.key;
+    if (!req && f==WL_VIEW) { wl.view=1; memcpy(wl.vista,p,sizeof wl.vista); }
+    lonk_say("[survey] worldlife: start %s gait=%d fake=%d distance=%.2f\n",wl_names[f],gait,wl.fake,d);
+}
+#endif
+
 enum { RIVAL_COMBO, RIVAL_DASH, RIVAL_JUMP, RIVAL_SPIN, RIVAL_MOVES };
 static const char *rival_move(int move, int heavy, float t) {
     if (move == RIVAL_SPIN) {
@@ -306,6 +565,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         lonk_you_moved = whistle_left = whistle_debounce = 0;
 #if defined(TOTK_GAME_V143)
         rv.strike = 0;
+        wl_stop();
+        wl.primed=wl.prop.key=wl.sightings=wl.still=wl.request=0;
 #endif
     }
     float bow_dy = p[1] - last_p[1];
@@ -333,10 +594,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     lonk_pace += (player_speed - lonk_pace) * ease(0.01f);
     lonk_still = player_speed < 0.3f ? lonk_still + lonk_ticks : 0;
 #if defined(TOTK_GAME_V143)
-    if (frame % 60 == 0) {
+    if (!(wl.sample=tick_down(wl.sample))) {
+        wl.sample=60;
         uintptr_t global = read_ptr(survey_main + 0x395ea40), state = global ? read_ptr(global) : 0;
         uint64_t flags = 0;
-        lonk_climate = state && read_mem(state + 0x658, &flags, sizeof flags) && (flags >> 39 & 3);
+        int bits=state && read_mem(state + 0x658, &flags, sizeof flags) ? (int)(flags >> 39 & 3) : -1;
+        lonk_climate=bits>0;
+        wl_weather(bits);
     }
 #endif
     /* your sprint counts from a tenth of a second of sprint speed, not from your half-second pace (that left him a second
@@ -381,7 +645,15 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #if defined(TOTK_GAME_V143)
     char all[256];
     anim_cmds(player, all, sizeof all);
-    int camera = strstr(all, "SelfCamera") ? 2 : strstr(all, "LookPad") ? 1 : 0;
+    struct wl_input cues=wl_read(all);
+    if (moved_p>2 || fabsf(bow_dy)>2) {
+        wl_stop();
+        wl.primed=wl.prop.key=wl.sightings=wl.still=wl.request=0;
+    }
+    unsigned edges=wl_edges(cues.bits);
+    if (!*all) wl.primed=0;
+    camp_hit_count=0;
+    int camera=cues.camera;
     float lens[2] = {0};
     int lens_ok = 0;
     int focus = !strncmp(all,"LockOn",6) || strstr(all,"Bow") || !strncmp(all,"Cut",3);
@@ -1042,15 +1314,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             target[2] -= 1.75f*side*fx;
         }
     }
+    static float face[2] = {0, 1};
+    int companion_clip=0;
     /* standing about with you for a while (buddy, both still), now and then he looks up or around, or has a snack */
     static unsigned idle_frames;
     if (!coop && !medic && lonk_kind == LONK_BUDDY && player_speed < 0.3f && hypotf(target[0] - a[0], target[2] - a[2]) < 0.3f) idle_frames += lonk_ticks;
     else idle_frames = 0;
-    if (idle_frames > 420 && !lonk_emote_left && arc4random_uniform(800) < lonk_ticks) {
-        static const int pick[] = {GAIT_LOOKUP, GAIT_LOOKUP, GAIT_LOOK, GAIT_LOOK, GAIT_EAT, GAIT_MEAL};
-        lonk_emote_start(pick[arc4random_uniform(sizeof pick / sizeof *pick)]);
-        idle_frames = 240;
-    }
 #if defined(TOTK_GAME_V143)
     /* he watches what you do (your body slot's command, when it changes): you jump (or flip, or roll), he jumps a beat
        later; you get hit (frozen, eaten), he startles; you swing at him, he's mad (LONK_MAD); you whistle, he comes; you open a chest,
@@ -1281,8 +1550,14 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     lonk_you_climb = strstr(all, "Climb") != NULL || lonk_fake_climb;
     lonk_fake_climbjump = tick_down(lonk_fake_climbjump);
     lonk_you_climbjump = strstr(all, "ClimbJump") != NULL || lonk_fake_climbjump;
+    int companion=lonk_kind==LONK_BUDDY || (lonk_brain && lonk_kind==LONK_STALK && !lonk_no_buddy);
+    int safe=wl_allowed(rv.phase || dueling, coop_active || medic || lonk_enemy_left || cut || shot ||
+                        locking || dodge || focus || lonk_armed || hp<=0,
+                        !grounded_low || lonk_you_climb || lonk_you_glide || cues.busy,
+                        lonk_sneak || crouch || cues.low || passage || (sneak_release>0 && !wl.active),
+                        lonk_pose>=0 || !*all || ground_mode!=GROUND_TERRAIN);
     {   /* your camera comes out (the pad up, or a selfie): he photobombs it */
-        if (!rv.phase && !dueling && !medic && !lonk_enemy_left && lonk_kind != LONK_PHOTO &&
+        if (safe && lonk_kind != LONK_PHOTO &&
             !(lonk_kind == LONK_WANDER && to_goto) && camera && !lonk_you_camera && hypotf(p[0] - a[0], p[2] - a[2]) < 30 && lonk_kind != LONK_FIGHT && lonk_kind != LONK_MAD &&
             lonk_kind != LONK_STAY && lonk_kind != LONK_SPAR &&   /* (staying means staying) */
             !lonk_air && !lonk_swim && !lonk_climb) {
@@ -1344,6 +1619,9 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         else if (!strncmp(cmd, "OpenTreasureBox", 15) || !strcmp(cmd, "Get") || !strcmp(cmd, "GetCookingVeryGood") || !strcmp(cmd, "GetCookingGood")) react = GAIT_JUMP;
         else if (!strcmp(cmd, "GetCookingBad")) react = GAIT_YUCK;
         else if (!strncmp(cmd, "Climb", 5) || !strcmp(cmd, "Glide") || !strcmp(cmd, "ParasailGlide")) react = GAIT_LOOKUP;
+        if (companion && (!strcmp(cmd,"UltraHandStart") || !strncmp(cmd,"OpenTreasureBox",15) ||
+            !strncmp(cmd,"GetCooking",10) || (!strcmp(cmd,"Get") && (wl.get || wl.gap || cues.bits)))) continue;
+        if (companion && (react==GAIT_LOOK || !strcmp(cmd,"Get")) && (!safe || wl.gap || cues.bits || wl.active)) continue;
         int jumping = lonk_emote_left && lonk_emote == GAIT_JUMP;
         if (react == GAIT_JUMP && (jumping || lonk_jump > 0)) react = -1;   /* one jump per jump of yours: the slots report it more than once */
         if (lonk_sneak && (react != GAIT_JUMP || low_roof(a, 2.7f))) react = -1;
@@ -1351,10 +1629,21 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (react >= 0 && near && (!lonk_emote_left || react == GAIT_SURPRISE)) {
             lonk_say("[survey] lonk: you %s\n", cmd);
             if (lonk_emote_start(react)) {
+                if (companion && react==GAIT_LOOK) wl.gap=720;
                 if (react == GAIT_JUMP) lonk_jump = LONK_JUMP;
                 if (react == GAIT_PARTY) lonk_emote_left = 150;
             }
         }
+    }
+    int available=safe && companion && (lonk_kind==LONK_BUDDY || lonk_kind==LONK_STALK) &&
+                  !rv.phase && !camera && !whistle_consumed && player_speed<.3f && lonk_speed<.2f &&
+                  !strstr(all,"Swim") && moved_p<.1f && fabsf(bow_dy)<.1f && !lonk_jump && !lonk_you_moved;
+    wl_tick(player,a,p,fx,fz,cues,edges,available,
+            idle_frames>420 && arc4random_uniform(800)<lonk_ticks, face[0]*fx+face[1]*fz>.81915f);
+    companion_clip=wl_owned();
+    if (wl.active) {
+        target[0]=a[0]; target[2]=a[2];
+        buddy_face=0; face_player=1; idle_frames=0;
     }
 #endif
     /* you keep shoving him (in his 1.1 m, moving): he sulks */
@@ -1362,8 +1651,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     if (hypotf(p[0] - a[0], p[2] - a[2]) < 1.2f && player_speed > 1) shoved += lonk_ticks;
     else shoved = tick_down(shoved);
     if (!rv.phase && lonk_kind != LONK_DUEL && shoved > 90 && !lonk_emote_left) { lonk_emote_start(GAIT_SULK); shoved = 0; }
-    /* the way he faces (eased; set further down) */
-    static float face[2] = {0, 1};
+
 #if defined(TOTK_GAME_V143)
     int practice_finish = 0;
     if (coop || !dueling || entering) test_impact = 0;
@@ -1515,7 +1803,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                     spot_near(p, fx, fz, at); a[0] = at[0]; a[2] = at[1]; a[1] = p[1]; lonk_jump_tries = 0;
                 } else if (p[1] - a[1] <= 0.6f) lonk_jump_tries = 0;
             }
-            if (lonk_emote == GAIT_EAT && arc4random_uniform(3) == 0) lonk_emote_start(GAIT_YUCK);   /* ew */
+            if (lonk_emote == GAIT_EAT && !companion_clip && arc4random_uniform(3) == 0) lonk_emote_start(GAIT_YUCK);   /* ew */
         }
         if (lonk_emote != GAIT_JUMP) { target[0] = a[0]; target[2] = a[2]; }   /* he jumps on the go */
         else if (lonk_jump_aimed) { target[0] = lonk_jump_to[0]; target[2] = lonk_jump_to[1]; stop = 0; }   /* up a ledge: straight over */
@@ -1890,6 +2178,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             if (shove > 0.02f && lonk_emote_left > 1 && lonk_emote != GAIT_JUMP) lonk_emote_left = 1;
         }
     }
+#if defined(TOTK_GAME_V143)
+    /* Keep the first buddy step back from the fire, including side corrections. */
+    if (wl.prop.key && safe && lonk_kind==LONK_BUDDY && !lonk_air && !lonk_jump && !pushed_left &&
+        fabsf(a[1]-wl.prop.at[1])<.8f && !wl_clear((float[3]){before[0],a[1],before[1]},a,wl.prop.at)) {
+        a[0]=before[0]; a[2]=before[1]; lonk_v=0;
+    }
+#endif
     /* Beside a stopping player the 30 cm lead shrinks back through his
        position. That's a correction to his spot, not a command to turn back.
        Smoothed speed takes several more frames to catch up with still feet. */
@@ -2080,6 +2375,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         special = lonk_pose;
         bow_legs = lonk_pose == GAIT_BOW_CARRY ? GAIT_IDLE : lonk_pose_left > 150 ? GAIT_ADVANCE : GAIT_LEFT;
     }
+    if (wl.low && special<0 && !pushed_left && !lonk_emote_left && grounded_low && !lonk_sneak) move_gait=GAIT_LOW;
     pouch_gait(special >= 0 ? special : lonk_climb == 3 ? GAIT_FALL : lonk_climb ? GAIT_CLIMB : falls ? (lonk_you_glide ? GAIT_GLIDE : GAIT_FALL) : lonk_swim && !(lonk_emote_left && lonk_emote == GAIT_JUMP) ? swim_g :
                lonk_emote_left ? lonk_emote : lonk_pose >= 0 ? lonk_pose : lonk_sparring && lonk_armed && lonk_v < 0.5f ? GAIT_SWING :
                move_gait,
@@ -2095,6 +2391,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     if (lonk_sparring) { face_player = 0; dx = lonk_enemy[0] - a[0]; dz = lonk_enemy[2] - a[2]; }   /* (facing what he swings at) */
     float hx = face_player ? p[0] - a[0] : dx, hz = face_player ? p[2] - a[2] : dz;
 #if defined(TOTK_GAME_V143)
+    if (wl.active==WL_CAMP && !wl.fake) { hx=wl.prop.at[0]-a[0]; hz=wl.prop.at[2]-a[2]; }
+    else if (wl.active==WL_VIEW || wl.active==WL_SCOPE || wl.active==WL_CAMP) { hx=fx; hz=fz; }
     if (lens_ok && lonk_kind == LONK_PHOTO && !locking && !dodge && !cut && !shot && !heavy && grounded_low) {
         hx = lens[0] - a[0]; hz = lens[1] - a[2];
     }
