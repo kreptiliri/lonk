@@ -2308,8 +2308,8 @@ static KEEP struct {
     float clock;
 } sfx;
 
-/* Only the Player bank is guaranteed resident at boot. A ready SLink
-   call table does not establish residency of either collision bank. */
+/* Player and M_Col_Static (651/652/657-659) are verified resident and clean
+   live; keep ReactionHit (650 GuardJust) gated after starts=0 in live probe. */
 enum { BANK_PLAYER=1, BANK_REACTION=2, BANK_MCOL=4 };
 enum { S_JUST=650, S_GUARD, S_ARROW_GUARD, S_SWIM, S_CALL, S_SCRAPE, S_HOP,
        S_METAL, S_WOOD, S_STONE, S_END };
@@ -2334,7 +2334,7 @@ static struct {
     SoundStats stats[S_END-S_JUST];
     uint64_t frame, scrape_frame;
     unsigned cue, active, whistle_wait, bank_mask, calls;
-} sfx_ext={.bank_mask=BANK_PLAYER};
+} sfx_ext={.bank_mask=BANK_PLAYER|BANK_MCOL};
 static const SoundSpec *sound_spec(unsigned id) {
     return id>=S_JUST && id<S_END ? &sound_specs[id-S_JUST] : NULL;
 }
