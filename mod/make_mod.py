@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds Lonk's RomFS mod from your own game files: his animations and arrow pool.
+"""Builds Lonk's RomFS mod from your own game files: his animations, arrow pool and combat effects.
 
 The inventory Link (PouchPlayer) has one full-body animation command, the pause menu's PauseMenuWait. Its tree starts
 with a selector on the ASB blackboard int "HoldAnimationType" (the weapon he holds in the menu): 1 to 5 go to the weapon
@@ -11,9 +11,9 @@ carrying him around (below). Adding new commands or nodes to the ASB crashes the
 (Side effect: with the mod installed, the inventory Link walks, runs, sprints, celebrates or falls when you hold a
 weapon in the menu.)
 
-Nothing from the game is in this repo. The script reads AS/PouchPlayer.root.asb.zs and Pack/Actor/PouchPlayer.pack.zs from the RomFS
-that MacNativeGames prepared (extracted/v143/romfs: romfs.bin + index.json), edits the tree with dt-12345's ASB tool, and writes
-a mod folder for TOTK_ROMFS_MODS, then runs MacNativeGames' make_mod_manifest.py on it.
+The builder reads the v143 RomFS prepared by MacNativeGames (romfs.bin + index.json). It edits the animation
+tree with dt-12345's ASB tool, adds the Player blur references to PouchPlayer, extends PauseMenuPlayer's ELink
+calls and updates the resource size table. It writes a TOTK_ROMFS_MODS folder and generates its manifest.
 
 usage: make_mod.py <MacNativeGames checkout> <extracted/v143/romfs folder> <dt-12345/asb checkout> <output mod folder>
 needs: pip install zstandard mmh3
@@ -22,6 +22,7 @@ import json
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 import zstandard
@@ -172,13 +173,80 @@ def sarc(blob):
     return files
 
 
-def arrow_pool(read, dictionaries, out):
+def pack_actor(files):
+    """Little-endian SARC with named entries, sorted by SFAT hash."""
+    def key(name):
+        h = 0
+        for byte in name.encode():
+            h = (101*h + byte) & 0xffffffff
+        return h
+
+    nodes, names, data = bytearray(), bytearray(), bytearray()
+    for name in sorted(files, key=key):
+        data.extend(bytes(-len(data) % 8))
+        nodes.extend(struct.pack('<4I', key(name), 0x1000000 | (len(names) // 4),
+                                 len(data), len(data) + len(files[name])))
+        names.extend(name.encode() + b'\0')
+        names.extend(bytes(-len(names) % 4))
+        data.extend(files[name])
+    base = (40 + len(nodes) + len(names) + 127) & ~127
+    header = struct.pack('<4sHHIIHH4sHHI', b'SARC', 20, 0xfeff, base + len(data), base,
+                         0x100, 0, b'SFAT', 12, len(files), 101)
+    return (header + nodes + b'SFNT\x08\0\0\0' + names).ljust(base, b'\0') + data
+
+
+def blur_refs(actor, param):
+    """Rebuild the two string tables and flat Components map of the v143 actor BYML."""
+    if zlib.crc32(actor) != 0x89d6cc1e:
+        raise ValueError('unexpected PouchPlayer actor parameters')
+
+    def strings(at):
+        n = struct.unpack_from('<I', actor, at)[0] >> 8
+        offsets = struct.unpack_from(f'<{n+1}I', actor, at + 4)
+        return [actor[at+i:at+j-1] for i, j in zip(offsets, offsets[1:])]
+
+    def table(values):
+        body = bytearray()
+        offsets = []
+        for value in values:
+            offsets.append(len(body))
+            body.extend(value + b'\0')
+        offsets.append(len(body))
+        size = 4 * (len(values) + 2)
+        return (struct.pack('<I', 0xc2 | len(values) << 8) +
+                struct.pack(f'<{len(offsets)}I', *(size + i for i in offsets)) +
+                body + bytes(-len(body) % 4))
+
+    kt, st, root = struct.unpack_from('<3I', actor, 4)
+    keys, values = strings(kt), strings(st)
+    components = struct.unpack_from('<I', actor, root + 16)[0]
+    refs = {keys[k & 0xffffff]: values[v] for k, v in struct.iter_unpack('<II', actor[components+4:])}
+    refs[b'SwordBlurRef'] = b'?' + param.encode()
+    refs[b'EffectBlur'] = b'?Effect/Blur/Player.wbr'
+    category = values[struct.unpack_from('<I', actor, root + 8)[0]]
+    keys = sorted([*refs, b'Category', b'Components'])
+    values = sorted({*refs.values(), category})
+    kt, st = table(keys), table(values)
+    root = 16 + len(kt) + len(st)
+    out = bytearray(struct.pack('<4s3I', actor[:4], 16, 16 + len(kt), root) + kt + st)
+    out.extend(struct.pack('<6I', 0x2c1, 0xa0000000 | keys.index(b'Category'), values.index(category),
+                           0xc1000000 | keys.index(b'Components'), root + 20, 0xc1 | len(refs) << 8))
+    for key in sorted(refs):
+        out.extend(struct.pack('<II', 0xa0000000 | keys.index(key), values.index(refs[key])))
+    return bytes(out)
+
+
+def actor_pack(read, dictionaries, out):
     """Allow several of his shots in flight. Keep the menu scene for idle arrows."""
     path = 'Pack/Actor/PouchPlayer.pack.zs'
     dictionary = zstandard.ZstdCompressionDict(dictionaries['pack.zsdic'])
     pack = zstandard.ZstdDecompressor(dict_data=dictionary).decompress(read(path), max_output_size=1 << 26)
-    params = sarc(pack)['Component/ShooterParam/PouchPlayer.game__component__ShooterParam.bgyml']
-    # Edit only the two existing BYML integer values, preserving archive layout.
+    if zlib.crc32(pack) != 0x90293d11:
+        raise ValueError('unexpected v143 PouchPlayer pack')
+    files = sarc(pack)
+    shooter = 'Component/ShooterParam/PouchPlayer.game__component__ShooterParam.bgyml'
+    params = files[shooter]
+    # Preserve all other shooter settings.
     def word(offset):
         return struct.unpack_from('<I', params, offset)[0]
 
@@ -203,9 +271,113 @@ def arrow_pool(read, dictionaries, out):
         if word(offset) != 1:
             raise ValueError('unexpected arrow pool size')
         struct.pack_into('<I', edited, offset, 6)
+    files[shooter] = edited
+    actor = 'Actor/PouchPlayer.engine__actor__ActorParam.bgyml'
+    param = 'Component/SwordBlurParam/Player.game__component__SwordBlurParam.bgyml'
+    player = zstandard.ZstdDecompressor(dict_data=dictionary).decompress(
+        read('Pack/Actor/Player.pack.zs'), max_output_size=1 << 26)
+    files[param] = sarc(player)[param]
+    original_size = len(files[actor])
+    files[actor] = blur_refs(files[actor], param)
+    rebuilt = pack_actor(files)
+    if sarc(rebuilt) != files:
+        raise ValueError('actor pack round trip failed')
     target = out / path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(zstandard.ZstdCompressor(level=16, dict_data=dictionary).compress(pack.replace(params, edited)))
+    target.write_bytes(zstandard.ZstdCompressor(level=16, dict_data=dictionary).compress(rebuilt))
+    # Preserve the original pack overhead. Round the actor's growth up to 32 bytes.
+    growth = len(files[actor]) - original_size
+    return {path[:-3]: (123136, 384 + ((len(rebuilt) + 31) & ~31)),
+            actor: (8520, 8520 + ((growth + 31) & ~31))}
+
+
+def combat_effects(blob):
+    """Expose six visual leaves to PauseMenuPlayer. Leave triggers and original call indices intact."""
+    # Offsets below are for the v143 ELink2 Product.140 table only.
+    if blob[:4] != b'XLNK' or zlib.crc32(blob) != 0x466edf34:
+        raise ValueError('unexpected v143 ELink table')
+
+    def word(data, offset):
+        return struct.unpack_from('<I', data, offset)[0]
+
+    def name(data, call):
+        start = word(data, 0x58) + word(call, 0)
+        return data[start:data.index(b'\0', start)]
+
+    def calls(data, user):
+        count = word(data, user + 8)
+        # User header, local property names, nine parameters, sorted u16 indices, calls.
+        index = user + 56 + 8 * (word(data, user + 4) & 0xffff) + 36
+        start = index + 4 * ((count + 1) // 2)
+        records = [data[start + 48*i:start + 48*(i+1)] for i in range(count)]
+        keys = [name(data, record) for record in records]
+        order = struct.unpack_from(f'<{count}H', data, index)
+        assets = sorted(word(r, 8) & 0xffff for r in records if word(r, 8) & 0xffff != 0xffff)
+        if (sorted(order) != list(range(count)) or [keys[i] for i in order] != sorted(keys)
+                or assets != list(range(word(data, user + 12)))):
+            raise ValueError(f'invalid ELink user at {user:#x}')
+        return index, start + 48 * count, records
+
+    users = word(blob, 0x48)
+    offsets = 0x60 + users * 4
+    hashes = struct.unpack_from(f'<{users}I', blob, 0x60)
+    target = word(blob, offsets + 8 * hashes.index(zlib.crc32(b'PauseMenuPlayer')))
+    index, end, records = calls(blob, target)
+    # Large ring, dust, contact flash, small sparks, then left and right spins.
+    keys = ('大_衝撃波', '大_煙', '大_火花とヒット', '小_火花', 'Kaitengiri_1_L', 'Kaitengiri_1')
+    sources = (0x109ac4, 0x109af4, 0x109b24, 0x109b54, 0x1c232c, 0x1c23bc)
+    assets = word(blob, target + 12)
+    for key, offset in zip(keys, sources):
+        leaf = bytearray(blob[offset:offset + 48])
+        if name(blob, leaf) != key.encode() or word(leaf, 8) >= 0xffff or word(leaf, 40) != 0xffffffff:
+            raise ValueError(f'unexpected effect leaf {key}')
+        struct.pack_into('<I', leaf, 8, assets)
+        struct.pack_into('<i', leaf, 16, -1)  # direct call, no parent selector
+        records.append(leaf)
+        assets += 1
+
+    order = sorted(range(len(records)), key=lambda i: name(blob, records[i]))
+    block = struct.pack(f'<{len(order)}H', *order) + b''.join(records)
+    delta = len(block) - (end - index)
+    edited = bytearray(blob[:index] + block + blob[end:])
+    struct.pack_into('<II', edited, target + 8, len(records), assets)
+    # Only the file length, absolute table offsets and this user's trigger offset move.
+    pointers = range(offsets, offsets + users * 8, 8)
+    for at in [4, 0x50, 0x58, target + 0x30] + [p for p in pointers if word(blob, p) > target]:
+        struct.pack_into('<I', edited, at, word(blob, at) + delta)
+    for at in pointers:
+        old = calls(blob, word(blob, at))[2]
+        new = calls(edited, word(edited, at))[2]
+        if old != new[:len(old)] or any(name(blob, r) != name(edited, r) for r in old):
+            raise ValueError('changed an existing ELink call')
+    return bytes(edited)
+
+
+def write_effects(read, zs, out, allocations):
+    path = 'ELink2/elink2.Product.140.belnk.zs'
+    original = zstandard.ZstdDecompressor(dict_data=zs).decompress(read(path), max_output_size=1 << 24)
+    edited = combat_effects(original)
+    # The loader allocates from the uncompressed size table before creating
+    # any ELink users. Keep its original overhead and 32-byte alignment.
+    sizes = 'System/Resource/ResourceSizeTable.Product.143.Nin_NX_NVN.rsizetable.zs'
+    table = bytearray(zstandard.ZstdDecompressor().decompress(read(sizes), max_output_size=1 << 25))
+    if table[:10] != b'RESTBL\x01\x00\x00\x00':
+        raise ValueError('unexpected resource table format')
+    count = struct.unpack_from('<I', table, 14)[0]
+    allocations[path[:-3]] = ((len(original) + 0x11f) & ~31, (len(edited) + 0x11f) & ~31)
+    pending = {zlib.crc32(name.encode()): sizes for name, sizes in allocations.items()}
+    for at in range(22, 22 + count * 8, 8):
+        key, size = struct.unpack_from('<II', table, at)
+        if key in pending:
+            old, new = pending.pop(key)
+            if size != old or new < old:
+                raise ValueError(f'unexpected resource allocation {key:#x}')
+            struct.pack_into('<I', table, at + 4, new)
+    if pending:
+        raise ValueError('missing resource allocation')
+    for name, data, dictionary in ((path, edited, zs), (sizes, table, None)):
+        (out / name).parent.mkdir(parents=True, exist_ok=True)
+        (out / name).write_bytes(zstandard.ZstdCompressor(level=16, dict_data=dictionary).compress(data))
 
 
 def main():
@@ -661,7 +833,8 @@ def main():
     AsbFile.from_dict(doc).to_binary(str(work) + '/')
     edited = (work / 'PouchPlayer.root.asb').read_bytes()
 
-    arrow_pool(read, dictionaries, out)
+    allocations = actor_pack(read, dictionaries, out)
+    write_effects(read, zs, out, allocations)
     target = out / ASB
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(zstandard.ZstdCompressor(level=16, dict_data=zs).compress(edited))

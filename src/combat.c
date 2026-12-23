@@ -1248,3 +1248,210 @@ static void melee_update(uintptr_t player, uint64_t frame) {
     melee_gait = g;
 }
 #endif
+
+#if defined(TOTK_GAME_V143)
+/* ELink uses the first of two handles. Mode zero never emits sound.
+   Only the native stop routine resolves retained handles on cancellation. */
+typedef struct { int8_t pool; uint8_t pad; int16_t slot; uint32_t generation; } VfxHandle;
+_Static_assert(sizeof(VfxHandle) == 8, "XLink handle");
+/* Slot zero follows the weapon. The remaining slots hold either a spin
+   or the ring, dust and flash from one floor contact. */
+enum { VFX_TRAIL = 1, VFX_BURST = 2 };
+static KEEP struct {
+    VfxHandle handles[4];
+    unsigned active, teleports;
+    uintptr_t owner, weapon;
+    uint32_t owner_id, weapon_id;
+    int gait, fired;
+    float clock;
+    uint64_t frame;
+} vfx;
+
+/* Handles survive a plugin reload, native entry points never do. */
+static int vfx_loaded;
+static struct {
+    void (*sleep_user)(uintptr_t, unsigned, int);
+    void (*emit)(uintptr_t, const char **, VfxHandle *, int);
+    void (*position)(VfxHandle *, const float *);
+    uintptr_t (*data)(VfxHandle *);
+    void (*link)(uintptr_t, uintptr_t, int);
+    void (*stop)(VfxHandle *);
+    void (*up)(float *,const float *,const float *);
+    void (*matrix)(VfxHandle *,const float *);
+} fx;
+
+static int vfx_ready(void) {
+    static int checked;
+    if (!checked) {
+        checked = 1;
+        fx.sleep_user = game_fn(0x2eaf8c,(uint32_t[]){0xa9ba7bfd,0xa9016ffc,0xa90267fa,0xa9035ff8,0xa90457f6},5);
+        fx.emit = game_fn(0x6d24a4,(uint32_t[]){0xa9bd7bfd,0xa90157f6,0xa9024ff4,0x910003fd,0xaa0303f6},5);
+        fx.position = game_fn(0x6d25f4,(uint32_t[]){0x79800408,0xb100051f,0x54000380,0xb0019469,0xb001946b},5);
+        fx.data = game_fn(0x1c1d84c,(uint32_t[]){0x79800408,0xb100051f,0x54000061,0xaa1f03e0,0xd65f03c0},5);
+        fx.link = game_fn(0x155ec,(uint32_t[]){0x39405008,0x340010e8,0xa9bc7bfd,0xf9000bf7,0xa90257f6},5);
+        fx.stop = game_fn(0xc89fb4,(uint32_t[]){0x79800408,0xb100051f,0x54000041,0xd65f03c0,0xd00166a9},5);
+        fx.up = game_fn(0x18d9764,(uint32_t[]){0xd10143ff,0xa9027bfd,0xf9001bf5,0xa9044ff4,0x910083fd},5);
+        fx.matrix = game_fn(0x18d91ac,(uint32_t[]){0x79800408,0xb100051f,0x540003c0,0xd0010429,0xd001042b},5);
+    }
+    return fx.emit && fx.position && fx.data && fx.link && fx.stop && fx.up && fx.matrix;
+}
+
+static uintptr_t vfx_xlink(uintptr_t actor, uintptr_t *user) {
+    uintptr_t t = actor ? read_ptr(actor+0x228) : 0;
+    uintptr_t x = t ? read_ptr(t+0x68) : 0;
+    if (!x || read_ptr(x) != survey_main+0x3956b78 || read_ptr(x+0x10) != actor) return 0;
+    uintptr_t u = read_ptr(x+0x70);
+    if (!u || read_ptr(u) != survey_main+0x3917e88) return 0;
+    if (user) *user = u;
+    return x;
+}
+
+static void vfx_stop(unsigned mask) {
+    for (unsigned i=0; i<4; i++) {
+        unsigned bit = 1u<<i;
+        if (!(mask & vfx.active & bit)) continue;
+        fx.stop(&vfx.handles[i]);
+        vfx.active &= ~bit;
+    }
+}
+
+static int vfx_emit(uintptr_t x, const char *key, unsigned i) {
+    if (!x || i >= 4) return 0;
+    VfxHandle pair[2] = {{-1,0,-1,0},{-1,0,-1,0}};
+    fx.emit(x,&key,pair,0);
+    if (pair[0].pool != 0 || pair[0].slot < 0) return 0;
+    vfx.handles[i] = pair[0];
+    vfx.active |= 1u<<i;
+    return 1;
+}
+
+static int vfx_window(int g, float t) {
+    switch (g) {
+    case GAIT_SWING: case GAIT_CUT1: case GAIT_CUT2: return t < 5;
+    case GAIT_CUT3: return t < 4;
+    case GAIT_FINISH: return lonk_arm_blunt ? t >= 10 && t < 17 : t >= 8 && t < 15;
+    case GAIT_DASH_CUT: return t < 8;
+    case GAIT_JUMP_CUT: return t >= 12 && t < 35;
+    case GAIT_CUT_LAND: case GAIT_HEAVY_LAND: return t < 3;
+    case GAIT_HEAVY_CUT: return t >= 15 && t < 22;
+    case GAIT_HEAVY_FINISH: return t >= 10 && t < 20;
+    case GAIT_HEAVY_DASH: case GAIT_HEAVY_SLAM: return t < 15;
+    case GAIT_HEAVY_JUMP: return t >= 17 && t < 39;
+    case GAIT_HEAVY_DROP: return t < 24;
+    default: return 0;
+    }
+}
+
+static int vfx_impact(uintptr_t owner, uintptr_t w, const float p[3]) {
+    float r[9], feet[3], hit[3], n[3], m[12];
+    if (!read_mem(owner+ACTOR_POS,feet,sizeof feet) || !valid_xyz(feet) ||
+        !read_mem(w+ACTOR_ROT,r,sizeof r)) return 0;
+    float reach = !strcmp(lonk_arm_kind,"Lsword") ? 1.55f : 1.05f;
+    /* A clip window alone can fire overhead. Require both a low blade
+       tip and walkable terrain directly below its measured position. */
+    float x = p[0]+reach*r[2], y = p[1]+reach*r[5], z = p[2]+reach*r[8];
+    if (lonk_air || !isfinite(y) || fabsf(y-feet[1]) > .5f) return 0;
+    if (!isfinite(x) || !isfinite(z) || hypotf(x-feet[0],z-feet[2]) > 3 ||
+        !ray_cast((float[]){x,feet[1]+.75f,z},(float[]){x,feet[1]-.75f,z},hit,n) ||
+        !walkable_n(n) || !valid_xyz(hit) || fabsf(y-hit[1])>.55f) return 0;
+    float len = sqrtf(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
+    if (!isfinite(len) || len < .001f) return 0;
+    for (unsigned k=0;k<3;k++) n[k] /= len;
+    fx.up(m,n,hit);
+    static const char *const keys[] = {"大_衝撃波","大_煙","大_火花とヒット"};
+    uintptr_t xlink = vfx_xlink(owner,NULL);
+    if (!xlink) return 0;
+    for (unsigned i=0;i<3;i++)
+        if (vfx_emit(xlink,keys[i],i+1)) fx.matrix(&vfx.handles[i+1],m);
+    return 1;
+}
+
+static void vfx_trail(uintptr_t owner, uintptr_t w, const float p[3]) {
+    uintptr_t components = read_ptr(owner+0x228);
+    uintptr_t blur = components ? read_ptr(components+0x4a8) : 0;
+    if (!blur || !read_ptr(components+0x218) || !read_ptr(blur+0xc0)) return;
+
+    uintptr_t u = 0, x = vfx_xlink(w,&u);
+    uint32_t flags, mask;
+    if (!x || !u || !read_mem(u+0x18,&flags,4) || !read_mem(u+0x1c,&mask,4)) return;
+    /* A freshly equipped weapon can still be asleep with no outstanding
+       sleep request. Cycle our bit only when no other system owns one. */
+    if ((flags & 16) || mask) return;
+    if (flags & 8) {
+        if (!fx.sleep_user || !read_ptr(u+0x30)) return;
+        fx.sleep_user(u,1,1);
+        fx.sleep_user(u,1,0);
+    }
+    if (!vfx_emit(x,"Blur_Default",0)) return;
+    fx.position(vfx.handles,p);
+    uintptr_t data = fx.data(vfx.handles);
+    if (data) fx.link(data+8,owner,0);
+    else vfx_stop(VFX_TRAIL);
+}
+
+static void vfx_update(uintptr_t player, uint64_t frame) {
+    if (!vfx_ready()) {
+        if (fx.stop) vfx_stop(~0u);
+        return;
+    }
+    if (!vfx_loaded) {
+        vfx_loaded = 1;
+        vfx_stop(~0u);
+    }
+    int g = lonk_gait;
+    int attack = (g == GAIT_SWING && lonk_sparring) || (g >= GAIT_CUT1 && g <= GAIT_CUT_LAND) ||
+                 g == GAIT_SPIN || g == GAIT_SPIN_L || (g >= GAIT_HEAVY_SPIN && g <= GAIT_HEAVY_LAND);
+    float t;
+    if (!attack) vfx.gait = 0;
+    if (!player || !stalk_left || !lonk_twin || lonk_paused || !lonk_armed || lonk_bow ||
+        !lonk_body || lonk_pose >= 0 || !attack ||
+        (strcmp(lonk_arm_kind,"Sword") && strcmp(lonk_arm_kind,"Lsword")) ||
+        !read_mem(lonk_body+0x1ec,&t,sizeof t) || !isfinite(t) || t < 0) goto cancel;
+    if (g == GAIT_SWING) {
+        if (!read_mem(lonk_body+0x1e0,&t,sizeof t) || !(t >= 0 && t <= 1)) goto cancel;
+        t *= 21;
+    }
+    uintptr_t owner=0;
+    for (unsigned i=0; i<stalker_count; i++)
+        if (!strcmp(stalkers[i].name,"PouchPlayer")) owner=stalkers[i].actor;
+    if (!owner || owner == player) goto cancel;
+    uintptr_t eu = pouch_eu(owner), pe = pouch_eu(player);
+    uintptr_t w = eu && pe && eu != pe ? eu_link_actor(eu,0) : 0;
+    uintptr_t c = w ? read_ptr(w+0x228) : 0, wc = c ? read_ptr(c+0x508) : 0;
+    uint32_t oid, wid, state;
+    float p[3];
+    if (!wc || w == player || w == owner || w == eu_link_actor(pe,0) || read_ptr(wc) != survey_main+0x367f250 ||
+        read_ptr(wc+0x18) != w || !read_mem(w+0x24,&state,4) || state != 4 ||
+        !read_mem(owner+0x10,&oid,4) || !read_mem(w+0x10,&wid,4) ||
+        !read_mem(w+ACTOR_POS,p,sizeof p) || !valid_xyz(p)) goto cancel;
+    if (owner != vfx.owner || w != vfx.weapon || oid != vfx.owner_id || wid != vfx.weapon_id ||
+        frame < vfx.frame || frame > vfx.frame+3 || lonk_teleports != vfx.teleports) {
+        vfx_stop(~0u);
+        vfx.owner=owner; vfx.weapon=w; vfx.owner_id=oid; vfx.weapon_id=wid;
+        vfx.teleports=lonk_teleports;
+    }
+    if (g != vfx.gait || t < vfx.clock-.5f) {
+        vfx_stop(~0u);
+        vfx.gait=g; vfx.fired=0;
+    }
+    vfx.clock=t; vfx.frame=frame;
+    if (!vfx_window(g,t)) vfx_stop(VFX_TRAIL);
+    else if (!(vfx.fired & VFX_TRAIL)) {
+        vfx.fired |= VFX_TRAIL;
+        vfx_trail(owner,w,p);
+    }
+    if (!(vfx.fired & VFX_BURST) && (g==GAIT_SPIN || g==GAIT_SPIN_L) && t>=1 && t<7) {
+        vfx.fired |= VFX_BURST;
+        vfx_emit(vfx_xlink(owner,NULL),g==GAIT_SPIN ? "Kaitengiri_1" : "Kaitengiri_1_L",1);
+    }
+    if (!(vfx.fired & VFX_BURST) && ((g==GAIT_HEAVY_SLAM && t>=13 && t<18) ||
+        ((g==GAIT_HEAVY_LAND || g==GAIT_CUT_LAND) && t>=1 && t<6))) {
+        if (vfx_impact(owner,w,p)) vfx.fired |= VFX_BURST;
+    }
+    return;
+cancel:
+    /* Retain the consumed pass through pauses, gear changes and reloads.
+       Only leaving the attack or wrapping the clip rearms it. */
+    vfx_stop(~0u);
+}
+#endif

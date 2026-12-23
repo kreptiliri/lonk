@@ -408,6 +408,13 @@ int runtime_survey_command(const char *line) {
         pthread_mutex_unlock(&survey_lock);
         return 1;
     }
+    if (!kind && (used = 0, sscanf(line, "survey lonk vfx %n", &used)) == 0 && used && !line[used]) {
+        pthread_mutex_lock(&survey_lock);
+        lonk_say("[survey] lonk: vfx active=%u gait=%d clock=%.1f fired=%d\n",
+                 vfx.active, vfx.gait, vfx.clock, vfx.fired);
+        pthread_mutex_unlock(&survey_lock);
+        return 1;
+    }
     if (!kind && (!strcmp(line, "survey lonk ff") ||
         ((used = 0, sscanf(line, "survey lonk ff %15s %n", word, &used)) == 1 && used && !line[used]))) {
         pthread_mutex_lock(&survey_lock);
@@ -721,6 +728,7 @@ void runtime_survey_tick(uint64_t frame) {
     if (sheathe_request && actor) { sheathe_request = 0; lonk_sheathe(); }
     if (!stalk_left && rv.phase) rival_end();
     melee_update(actor, frame);
+    vfx_update(actor, frame);
     duel_target(actor, frame);
     duel_camera(actor, !rival_quiet() && lonk_kind==LONK_DUEL ? duel_link.actor : 0, frame);
     if (actor && stalker_count && !lonk_paused) arrow_update(actor,frame);
