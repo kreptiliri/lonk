@@ -5,6 +5,21 @@ beside you, hops onto the back of your horse, fights packs with swords, spears, 
 a hot seared steak when you're down to your last hearts, and photobombs your selfies. Swing at him
 twice and he puts on the Yiga set and hunts you down.
 
+![Riding double across Hyrule Field with Lonk](docs/images/horse.jpg)
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/combat.jpg" alt="Flanking a Silver Bokoblin together" width="100%" /><br />
+      <sub>Co-op combat</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/surf.jpg" alt="Shield surfing downhill side by side" width="100%" /><br />
+      <sub>Synced shield surfing</sub>
+    </td>
+  </tr>
+</table>
+
 > Single-player companion & rival mod built for Apple silicon Macs on top of [MacNativeGames](https://github.com/ly05010419/MacNativeGames) (you supply your own 1.4.3 dump). Jump to [Trying it](#trying-it) or read [how he works](docs/how-it-works.md).
 
 ## What he actually does
