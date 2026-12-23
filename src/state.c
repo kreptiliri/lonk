@@ -7,6 +7,12 @@
 #endif
 #endif
 
+#ifndef LONK_PLATFORM_H
+#define LONK_PLATFORM_IMPLEMENTATION
+#include "lonk_platform.h"
+#endif
+
+#ifndef LONK_TARGET_GUEST
 /* Hot reload (TOTK_LONK_PLUGIN=<lonk.dylib>): world_survey.c built with -DLONK_PLUGIN as a dylib takes over the survey
    while the game runs. The app's own copy loads it at start and again whenever the file changes or on "survey reload"
    (see the end of survey.c). Lonk's state is marked KEEP and copied over from the running copy, so he carries on. */
@@ -36,13 +42,21 @@ _Static_assert(sizeof(struct keep_desc) == 32, "keep_desc must be 32 bytes");
 #define KEEP_REG_AS(label, var) _Static_assert(1, "test host")
 #endif
 
+#else
+#define KEEP
+#define KEEP_REG(var)
+#define KEEP_REG_AS(label, var)
+#endif
+
 #define LONK_ACTOR "zzLonkActor"
 static int __attribute__((unused)) is_lonk_name(const char *s) { return s && !strcmp(s,LONK_ACTOR); }
 
 enum { SCENE_SLOT = GAME_ADDR(0x4663f08), FORCE_MATRIX = GAME_ADDR(0x69a18c), ACTOR_POS = GAME_ACTOR_POS, ACTOR_ROT = GAME_ACTOR_ROT };
 static uintptr_t survey_main;
 static void (*survey_force)(void *, const float *, uint32_t);
+#ifndef LONK_TARGET_GUEST
 static _Atomic int survey_enabled;
+#endif
 /* "survey spawn <tag> <ActorName>": one actor 2 m in front of the player and 1.5 m up, through the game's own
    engine::actor::ActorMgr::requestCreateActorAsync (game_version.h). Test profile only, like the rest of the survey. */
 #if defined(GAME_ADDR_0xa5fdf8) && defined(GAME_ADDR_0x46479e0)
@@ -246,6 +260,7 @@ KEEP_REG(lonk_push_speed); KEEP_REG(lonk_out_frames); KEEP_REG(lonk_rate);
 KEEP_REG(lonk_bob); KEEP_REG(lonk_body); KEEP_REG(lonk_trace); KEEP_REG(lonk_respawn_left);
 KEEP_REG(trail); KEEP_REG(trail_count); KEEP_REG(trail_head);
 #endif
+#ifndef LONK_TARGET_GUEST
 #ifndef LONK_PLUGIN   /* the app's: the plugin uses these through it */
 _Atomic int runtime_survey_pending;
 #endif
@@ -258,17 +273,21 @@ const int32_t runtime_survey_sync[2] = {0x150, 0x78};
 const int32_t runtime_survey_sync[2] = {0x1d8, -1};
 #endif
 static pthread_mutex_t survey_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 static KEEP struct { int kind; char tag[64]; float xyz[3]; unsigned hold; char name[64]; float off[3]; } request;
 static KEEP unsigned hold_left;
 static KEEP float hold_xyz[3];
 static KEEP char hold_tag[64];
 KEEP_REG(request); KEEP_REG(hold_left); KEEP_REG(hold_xyz); KEEP_REG(hold_tag);
+#ifdef LONK_TARGET_GUEST
+#define lonk_say lonk_plat_log
+#else
 static _Thread_local int in_tick;
 static uint64_t tick_ns_sum, tick_ns_max;   /* time spent in the survey's frame tick, since the last stats line */
 static unsigned tick_n;
 #ifdef SURVEY_SPAWN
 static uint64_t part_ns[7];   /* of it: step, stalkers check, twin_draw, dress_keep, combat, body+ik, rec */
-#define PART(i, x) do { uint64_t t_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); x; part_ns[i] += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_; } while (0)
+#define PART(i, x) do { uint64_t t_ = lonk_plat_time_ns(); x; part_ns[i] += lonk_plat_time_ns() - t_; } while (0)
 
 /* his decisions ("[survey] lonk: ..." lines): printed, and kept for the flight recorder's next frame, so a mark shows
    what he decided on the frame he decided it (they were only in the game log, with no frame to line them up by) */
@@ -300,11 +319,12 @@ static void __attribute__((unused)) lonk_said_take(char *dst, size_t cap) {
 }
 #endif
 
+#endif
+
 #ifndef LONK_TEST_HOST
 static int read_mem(uintptr_t address, void *out, size_t size) {
     if (!address || address > UINTPTR_MAX - size) return 0;
-    mach_vm_size_t got = 0;
-    return mach_vm_read_overwrite(mach_task_self(), address, size, (uintptr_t)out, &got) == KERN_SUCCESS && got == size;
+    return lonk_plat_read(address, out, size);
 }
 static uintptr_t read_ptr(uintptr_t address) { uintptr_t p = 0; return read_mem(address, &p, sizeof p) ? p : 0; }
 #endif
@@ -312,6 +332,7 @@ static int valid_xyz(const float xyz[3]) {
     return isfinite(xyz[0]) && isfinite(xyz[1]) && isfinite(xyz[2]) &&
            fabsf(xyz[0]) <= 5500 && xyz[1] >= -1500 && xyz[1] <= 3500 && fabsf(xyz[2]) <= 5000;
 }
+#ifndef LONK_TARGET_GUEST
 static void survey_debug_layout(uintptr_t module, uintptr_t scene) {
     static unsigned reports;
     if (!getenv("TOTK_SURVEY_DEBUG") || reports++ >= 3) return;
@@ -333,10 +354,13 @@ static void survey_debug_layout(uintptr_t module, uintptr_t scene) {
         }
     }
 }
-static uintptr_t player_actor(void) {
+static uintptr_t player_scene(void) {
     uintptr_t module = read_ptr(survey_main + SCENE_SLOT);
     uintptr_t scene = module ? read_ptr(module + 0x1e8) : 0;
     survey_debug_layout(module, scene);
+    return scene;
+}
+static uintptr_t scene_player(uintptr_t scene) {
     int count = 0;
     if (!scene || !read_mem(scene + 0x50, &count, 4) || count < 14 || count > 256) return 0;
     uintptr_t components = read_ptr(scene + 0x58);
@@ -356,6 +380,7 @@ static uintptr_t player_actor(void) {
     }
     return 0;
 }
+static uintptr_t player_actor(void) { return scene_player(player_scene()); }
 #if defined(SURVEY_SPAWN) && defined(TOTK_GAME_V143)
 /* Spawned shop props (Mannequin_001_*) crash 0.5 s after the player comes near. The player's interaction search
    (main+0x5e3294) finds the mannequin's type-0x17 entry and main+0x21368b4 -> +0x2136620 looks up the actor's outgoing
@@ -431,12 +456,13 @@ void runtime_survey_init(Module *m) {
     survey_enabled = 1;
     fprintf(stderr, "[survey] enabled: test profile, game frame-end commands, original forceSetMatrix\n");
 }
+#endif
 static void report(const char *tag, const char *status, uint64_t frame, uintptr_t actor) {
     float xyz[3];
     if (actor && read_mem(actor + ACTOR_POS, xyz, sizeof xyz) && valid_xyz(xyz))
-        fprintf(stderr, "[survey] tag=%s status=%s frame=%llu actor=%#llx xyz=%.6f,%.6f,%.6f\n",
+        lonk_plat_log("[survey] tag=%s status=%s frame=%llu actor=%#llx xyz=%.6f,%.6f,%.6f\n",
                 tag, status, (unsigned long long)frame, (unsigned long long)actor, xyz[0], xyz[1], xyz[2]);
-    else fprintf(stderr, "[survey] tag=%s status=%s frame=%llu actor=0\n", tag, status, (unsigned long long)frame);
+    else lonk_plat_log("[survey] tag=%s status=%s frame=%llu actor=0\n", tag, status, (unsigned long long)frame);
 }
 #ifdef SURVEY_ACTOR_SPAWN
 #ifdef SURVEY_SPAWN
@@ -490,7 +516,7 @@ static void spawn_request(const char *tag, const char *name, const float *off, u
 #endif
     float pos[3], rot[9];
     void *mgr = (void *)read_ptr(survey_main + SPAWN_MGR);
-    if (!survey_spawn_create || !mgr) { fprintf(stderr, "[survey] tag=%s status=spawn_unavailable fn=%d mgr=%p\n", tag, survey_spawn_create != 0, mgr); return; }
+    if (!survey_spawn_create || !mgr) { lonk_plat_log("[survey] tag=%s status=spawn_unavailable fn=%d mgr=%p\n", tag, survey_spawn_create != 0, mgr); return; }
     if (!read_mem(player + ACTOR_POS, pos, sizeof pos) || !read_mem(player + ACTOR_ROT, rot, sizeof rot)) { report(tag, "no_player", frame, 0); return; }
     struct spawn_create_arg arg;
     memset(&arg, 0, sizeof arg);
@@ -505,13 +531,20 @@ static void spawn_request(const char *tag, const char *name, const float *off, u
     static const char *create_name;   /* the SafeString the game reads the name through */
     static uint32_t result;
     static void *pre;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(pre);
+#endif
     create_name = spawn_name; result = 0xffffffffu; pre = NULL;
     snprintf(spawn_name, sizeof spawn_name, "%s", name);
     snprintf(spawn_tag, sizeof spawn_tag, "%s", tag);
-    fprintf(stderr, "[survey] tag=%s status=spawn_call frame=%llu name=%s player=%.3f,%.3f,%.3f at=%.3f,%.3f,%.3f mgr=%p\n", tag,
+    lonk_plat_log("[survey] tag=%s status=spawn_call frame=%llu name=%s player=%.3f,%.3f,%.3f at=%.3f,%.3f,%.3f mgr=%p\n", tag,
             (unsigned long long)frame, spawn_name, pos[0], pos[1], pos[2], arg.position[0], arg.position[1], arg.position[2], mgr);
+#ifdef LONK_TARGET_GUEST
+    /* The guest counts only requests that reach the native manager. */
+    if (is_lonk_name(name)) guest_spawn_submitted = 1;
+#endif
     bool ok = survey_spawn_create(mgr, &create_name, &arg, NULL, 1 /* CreatePriority::High */, NULL, NULL, NULL, 0, &result, &pre);
-    fprintf(stderr, "[survey] tag=%s status=spawn_requested frame=%llu ok=%d result=%u preactor=%p\n", tag, (unsigned long long)frame, ok, result, pre);
+    lonk_plat_log("[survey] tag=%s status=spawn_requested frame=%llu ok=%d result=%u preactor=%p\n", tag, (unsigned long long)frame, ok, result, pre);
     if (ok && pre) { spawn_pre = (uintptr_t)pre; spawn_left = SPAWN_WATCH_FRAMES; }
 }
 #if defined(TOTK_GAME_V143)
@@ -526,8 +559,11 @@ static void spawn_watch(uint64_t frame) {
 #endif
     uint32_t id;
     if (actor && read_mem(actor + ACTOR_POS, xyz, sizeof xyz) && valid_xyz(xyz) &&
+#ifdef LONK_TARGET_GUEST
+        (!companion || guest_actor_live(actor)) &&
+#endif
         read_mem(actor + 0x10, &id, sizeof id) && id) {
-        fprintf(stderr, "[survey] tag=%s status=spawned frame=%llu preactor=%#llx actor=%#llx (preactor+%#x) name=%s xyz=%.3f,%.3f,%.3f\n", spawn_tag,
+        lonk_plat_log("[survey] tag=%s status=spawned frame=%llu preactor=%#llx actor=%#llx (preactor+%#x) name=%s xyz=%.3f,%.3f,%.3f\n", spawn_tag,
                 (unsigned long long)frame, (unsigned long long)spawn_pre, (unsigned long long)actor, at, spawn_name, xyz[0], xyz[1], xyz[2]);
         spawn_left = 0;
 #ifdef SURVEY_SPAWN
@@ -559,14 +595,14 @@ static void spawn_watch(uint64_t frame) {
         if (companion) lonk_respawn_left = 1;
 #endif
         uint64_t head[8] = {0}; read_mem(spawn_pre, head, sizeof head);
-        fprintf(stderr, "[survey] tag=%s status=spawn_no_actor frame=%llu preactor=%#llx head=%llx %llx %llx %llx %llx %llx %llx %llx\n", spawn_tag,
+        lonk_plat_log("[survey] tag=%s status=spawn_no_actor frame=%llu preactor=%#llx head=%llx %llx %llx %llx %llx %llx %llx %llx\n", spawn_tag,
                 (unsigned long long)frame, (unsigned long long)spawn_pre, (unsigned long long)head[0], (unsigned long long)head[1], (unsigned long long)head[2],
                 (unsigned long long)head[3], (unsigned long long)head[4], (unsigned long long)head[5], (unsigned long long)head[6], (unsigned long long)head[7]);
     }
 }
 #endif
 #ifdef SURVEY_SPAWN
-static float frand(float lo, float hi) { return lo + (hi - lo) * (float)arc4random_uniform(1u << 24) / (float)(1u << 24); }
+static float frand(float lo, float hi) { return lo + (hi - lo) * (float)lonk_plat_rand_u32(1u << 24) / (float)(1u << 24); }
 static void lonk_enter(int kind, unsigned frames) {
     lonk_kind = kind; lonk_entered = 0; lonk_gifted = 0; lonk_phase_left = frames; lonk_emoted = 0;
     lonk_say("[survey] lonk: -> %s (%u frames)\n", lonk_names[kind], frames);
@@ -593,11 +629,11 @@ static void lonk_roll(void) {
     if (last_kind == LONK_RACE) weight[LONK_RACE] = 0;
     unsigned total = 0, pick;
     for (int k = 0; k < LONK_KINDS; k++) total += weight[k];
-    pick = arc4random_uniform(total);
+    pick = lonk_plat_rand_u32(total);
     int kind = 0;
     while (pick >= weight[kind]) pick -= weight[kind++];
     last_kind = kind;
-    lonk_enter(kind, kind == LONK_BEHIND ? 240 + arc4random_uniform(120) : kind == LONK_HIDE ? 1500 : 360 + arc4random_uniform(360));
+    lonk_enter(kind, kind == LONK_BEHIND ? 240 + lonk_plat_rand_u32(120) : kind == LONK_HIDE ? 1500 : 360 + lonk_plat_rand_u32(360));
 }
 /* Ground height near (x, z): the nearest of the player's recent footsteps within 25 m, else the player's own height. */
 static float trail_height(float x, float z, float fallback) {

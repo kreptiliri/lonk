@@ -1,3 +1,4 @@
+#ifndef LONK_TARGET_GUEST
 /* Place PouchPlayer with the game's own set-transform, as the menu does: 0x2ba758(actor, &arg, 0); arg = position, row-major
    rotation, scale, 8 zero bytes at +0x40, flags 7 at +0x48. Facing the player, where it already stands. */
 static void pouch_place(uintptr_t player) {
@@ -65,6 +66,7 @@ static void pouch_show(uintptr_t player) {
     }
     if (!found) fprintf(stderr, "[survey] pouch: no companion (survey lonk start first)\n");
 }
+#endif
 /* "survey drop <name prefix|all>": body pieces leave Lonk. There's no delete yet, so each one is hidden (view mask 0) and put
    50 m under where it stands, out of the player's reach and interaction search. */
 static void lonk_body_lost(void);
@@ -87,13 +89,13 @@ static void drop_run(void) {
             float matrix[12] = {1, 0, 0, pos[0], 0, 1, 0, pos[1] - 50, 0, 0, 1, pos[2]};
             survey_force((void *)actor, matrix, 0);
         }
-        fprintf(stderr, "[survey] drop: %s (%#llx) live=%d hidden=%d\n", stalkers[i].name, (unsigned long long)actor, live, model != 0);
+        lonk_plat_log("[survey] drop: %s (%#llx) live=%d hidden=%d\n", stalkers[i].name, (unsigned long long)actor, live, model != 0);
         if (is_lonk_name(stalkers[i].name)) lonk_body_lost();
         stalkers[i] = stalkers[--stalker_count];
         stalker_id[i] = stalker_id[stalker_count];
         dropped++;
     }
-    if (!dropped) fprintf(stderr, "[survey] drop: nothing named %s*\n", drop_request);
+    if (!dropped) lonk_plat_log("[survey] drop: nothing named %s*\n", drop_request);
     if (!stalker_count) lonk_anchored = 0;
 }
 /* Dressing PouchPlayer the way the pause menu's OneShotChangeEquipmentForPouch does: eu = 0xcbffa0(actor) (its EquipmentUser,
@@ -112,12 +114,12 @@ static void dress_log(const char *when) {
     for (unsigned i = 0; i < stalker_count; i++) {
         if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
-        if (!eu) { fprintf(stderr, "[survey] dress %s: no equipment user\n", when); continue; }
+        if (!eu) { lonk_plat_log("[survey] dress %s: no equipment user\n", when); continue; }
         uint32_t state[20] = {0};
         for (unsigned s = 0; s < 20; s++) read_mem(eu + 0x43a8 + s * 8, &state[s], 4);
         uint64_t link[3][3] = {{0}};
         for (unsigned s = 9; s < 12; s++) read_mem(eu + 0xe0 + (s - 9) * 0x18, link[s - 9], 0x18);
-        fprintf(stderr, "[survey] dress %s: eu=%#llx all_created=%u creating 9/10/11/19=%u/%u/%u/%u links 9=%llx,%llx 10=%llx,%llx 11=%llx,%llx\n", when,
+        lonk_plat_log("[survey] dress %s: eu=%#llx all_created=%u creating 9/10/11/19=%u/%u/%u/%u links 9=%llx,%llx 10=%llx,%llx 11=%llx,%llx\n", when,
                 (unsigned long long)eu, all_created ? all_created(eu) : 0xffffffffu, state[9], state[10], state[11], state[19],
                 (unsigned long long)link[0][1], (unsigned long long)link[0][2], (unsigned long long)link[1][1], (unsigned long long)link[1][2],
                 (unsigned long long)link[2][1], (unsigned long long)link[2][2]);
@@ -449,7 +451,7 @@ static void dress_keep(uintptr_t player) {
         }
         if (lonk_twin && ready) moved += fuse_show(eu,world,stalkers[i].actor,pe);   /* (each new part logged once) */
     }
-    if (++frames == 600) { fprintf(stderr, "[survey] dress keep: %u pieces moved back to the world in 600 frames\n", moved); frames = moved = 0; }
+    if (++frames == 600) { lonk_plat_log("[survey] dress keep: %u pieces moved back to the world in 600 frames\n", moved); frames = moved = 0; }
 }
 /* The pieces the equipment user made sit in ActorLinks from eu+0x20, 0x18 apart: weapon 0, bow 3, shield 4, head 8, upper 9,
    lower 10, sheath 11, quiver 14, the arm 18 (found with "survey peek euscan"); slot s of the armor is at eu+0xe0+(s-9)*0x18. get 0x1afbe4(link) returns
@@ -480,6 +482,11 @@ static unsigned fuse_show(uintptr_t eu, uintptr_t world, uintptr_t owner, uintpt
     static uint32_t keys[3][4], parent_id[3];
     static uintptr_t last_eu, last_world, previous[3][4];
     static uint32_t last_key[3][4];
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(found); GUEST_CACHE(had); GUEST_CACHE(last_eu); GUEST_CACHE(last_world);
+    GUEST_CACHE(previous); GUEST_CACHE(got); GUEST_CACHE(parent_id);
+    GUEST_CACHE(last_key); GUEST_CACHE(keys); GUEST_CACHE(age);
+#endif
     if (last_eu!=eu || last_world!=world) {
         memset(previous,0,sizeof previous);
         memset(had,0,sizeof had);
@@ -529,11 +536,43 @@ static unsigned fuse_show(uintptr_t eu, uintptr_t world, uintptr_t owner, uintpt
                 keys[k][j],parent_id[k],(unsigned[]){0,3,4}[k],0,0,0};
             set_mask(model,UINT32_MAX);
             moved++;
-            if (moved==1) fprintf(stderr,"[survey] fuse: %s into the world\n",name);
+            if (moved==1) lonk_plat_log("[survey] fuse: %s into the world\n",name);
         }
     }
     return moved;
 }
+/* At most the gate's 20 ActorLinks can be held together. Stop acquiring
+   links at the first denied release and retain every outstanding reference
+   only while the original world is still valid. */
+#ifdef LONK_TARGET_GUEST
+static uintptr_t pending_refs[20];
+static unsigned pending_count;
+static void forget_pending_refs(void) {
+    memset(pending_refs, 0, sizeof pending_refs);
+    pending_count = 0;
+}
+static int release_pending_refs(void) {
+    while (pending_count) {
+        if (!lonk_plat_atomic_release_ref(pending_refs[pending_count-1])) return 0;
+        pending_refs[--pending_count] = 0;
+    }
+    return 1;
+}
+static void release_actor_ref(uintptr_t actor) {
+    uintptr_t addr;
+    if (!ptr_add_checked(actor, 0x1b0, &addr) || lonk_plat_atomic_release_ref(addr)) return;
+    if (pending_count >= sizeof pending_refs / sizeof *pending_refs) {
+        lonk_plat_log("[survey] ActorLink release queue full\n");
+        return;
+    }
+    pending_refs[pending_count++] = addr;
+    lonk_plat_log("[survey] holding ActorLink until writable\n");
+}
+#else
+static inline void release_actor_ref(uintptr_t actor) {
+    lonk_plat_atomic_release_ref(actor + 0x1b0);
+}
+#endif
 static unsigned dress_show(uintptr_t eu, uintptr_t world, uintptr_t pe) {
     static const uint32_t w_valid[] = {0xa9bd7bfd, 0xf9000bf5, 0xa9024ff4, 0x910003fd, 0xb9401008};
     static const uint32_t w_get[] = {0xd10183ff, 0xa9017bfd, 0xf90013f9, 0xa9035ff8, 0xa90457f6};
@@ -546,7 +585,7 @@ static unsigned dress_show(uintptr_t eu, uintptr_t world, uintptr_t pe) {
     uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_model, 5);
     void (*bind)(uintptr_t, uintptr_t) = (void (*)(uintptr_t, uintptr_t))game_fn(0x585d58, w_bind, 5);
     void (*set_mask)(uintptr_t, uint32_t) = (void (*)(uintptr_t, uint32_t))game_fn(0x50138c, w_mask, 5);
-    if (!valid || !get || !get_model || !bind || !set_mask) { fprintf(stderr, "[survey] dress show: function mismatch\n"); return 0; }
+    if (!valid || !get || !get_model || !bind || !set_mask) { lonk_plat_log("[survey] dress show: function mismatch\n"); return 0; }
     int full = dress_probe_once || dress_slots.eu != eu || dress_slots.pe != pe ||
                dress_slots.world != world || dress_slots.twin != lonk_twin ||
                dress_slots.outfit != lonk_outfit || dress_slots.age >= 60;
@@ -566,6 +605,9 @@ static unsigned dress_show(uintptr_t eu, uintptr_t world, uintptr_t pe) {
         if (!full && !(dress_slots.active & bit)) continue;
         uintptr_t link = eu + 0x20 + (uintptr_t)slot * 0x18;
         if (!valid(link)) continue;
+#ifdef LONK_TARGET_GUEST
+        if (pending_count) break;
+#endif
         link_ref ref = get(link);
         if (!ref.actor) continue;
         active |= bit;
@@ -586,7 +628,7 @@ static unsigned dress_show(uintptr_t eu, uintptr_t world, uintptr_t pe) {
                 }
             }
         }
-        if (ref.held) __atomic_fetch_sub((int32_t *)(ref.actor + 0x1b0), 1, __ATOMIC_SEQ_CST);
+        if (ref.held) release_actor_ref(ref.actor);
     }
     if (dress_slots.active & ~active) dress_invalidate();   /* replacement may still be spawning */
     dress_slots.active = active;
@@ -597,7 +639,7 @@ static void dress_run(uintptr_t player) {
     static const uint32_t w_equip[] = {0xd10383ff, 0xa9087bfd, 0xa9096ffc, 0xa90a67fa, 0xa90b5ff8, 0xa90c57f6};
     void (*equip)(uintptr_t, uint32_t, const char **, int32_t, bool, bool) =
         (void (*)(uintptr_t, uint32_t, const char **, int32_t, bool, bool))game_fn(0x1b6cd78, w_equip, 6);
-    if (!equip) { fprintf(stderr, "[survey] dress: function mismatch\n"); return; }
+    if (!equip) { lonk_plat_log("[survey] dress: function mismatch\n"); return; }
     static const char *empty = "", *hand = "PlayerRaulHand", *hair = "Armor_999_Head", *upper = "Armor_Default_Upper", *lower = "Armor_Default_Lower";
     static char held[64];   /* the game may keep the name pointer */
     snprintf(held, sizeof held, "%s", dress_name);
@@ -606,13 +648,13 @@ static void dress_run(uintptr_t player) {
     for (unsigned i = 0; i < stalker_count; i++) {
         if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
-        if (!eu || eu==pouch_eu(player)) { fprintf(stderr, "[survey] dress: " LONK_ACTOR " %#llx has no equipment user\n", (unsigned long long)stalkers[i].actor); continue; }
+        if (!eu || eu==pouch_eu(player)) { lonk_plat_log("[survey] dress: " LONK_ACTOR " %#llx has no equipment user\n", (unsigned long long)stalkers[i].actor); continue; }
         if (dress_slot >= 0) {
             for (unsigned k=0;k<3;k++) if (dress_slot==(int[]){0,7,8}[k]) twin_items[k].manual=held[0]!=0;
             if (!held[0] && (dress_slot==0 || dress_slot==8))
                 twin_equip(equip,eu,pouch_eu(player),dress_slot);
             else equip(eu, (uint32_t)dress_slot, held[0] ? &one : &empty, held[0] ? dress_dye : -1, 0, 0);
-            fprintf(stderr, "[survey] dress: slot %d <- \"%s\"\n", dress_slot, held);
+            lonk_plat_log("[survey] dress: slot %d <- \"%s\"\n", dress_slot, held);
         } else {   /* his own look (hair and underwear) by name, an outfit, or twinning: "" is "whatever the player has on" */
             memset(twin_items,0,sizeof twin_items);
             if (lonk_twin) for (unsigned k=0;k<6;k++)
@@ -626,11 +668,11 @@ static void dress_run(uintptr_t player) {
             equip(eu, 9, lonk_outfit ? &set_ptr[0] : lonk_twin ? &empty : &hair, -1, 0, 0);
             equip(eu, 10, lonk_outfit ? &set_ptr[1] : lonk_twin ? &empty : &upper, -1, 0, 0);
             equip(eu, 11, lonk_outfit ? &set_ptr[2] : lonk_twin ? &empty : &lower, -1, 0, 0);
-            if (lonk_outfit) fprintf(stderr, "[survey] dress: %s, %s, %s (and your weapons)\n", set[0], set[1], set[2]);
+            if (lonk_outfit) lonk_plat_log("[survey] dress: %s, %s, %s (and your weapons)\n", set[0], set[1], set[2]);
             equip(eu, 19, &hand, -1, 0, 0);
             if (lonk_twin) for (unsigned w = 0; w < 3; w++) twin_equip(equip,eu,pouch_eu(player),(unsigned[]){0,7,8}[w]);   /* and your sword, bow, shield */
-            if (lonk_twin && !lonk_outfit) fprintf(stderr, "[survey] dress: twins (your outfit and weapons), arm %s\n", hand);
-            if (!lonk_twin) fprintf(stderr, "[survey] dress: %s, %s, %s, arm %s\n", hair, upper, lower, hand);
+            if (lonk_twin && !lonk_outfit) lonk_plat_log("[survey] dress: twins (your outfit and weapons), arm %s\n", hand);
+            if (!lonk_twin) lonk_plat_log("[survey] dress: %s, %s, %s, arm %s\n", hair, upper, lower, hand);
         }
         dress_watch = 600;
     }
@@ -660,15 +702,16 @@ static void dress_begin(uintptr_t owner, uint32_t id, uint64_t frame) {
 static unsigned dress_instances(uintptr_t model, int body, uintptr_t *first) {
     uint32_t n;
     uint16_t cap;
-    uintptr_t array=model ? read_ptr(model+0x18) : 0;
+    uintptr_t array=model && model<=UINTPTR_MAX-0x248 ? read_ptr(model+0x18) : 0;
     if (!array || !read_mem(model+16,&n,4) || !read_mem(model+0x248,&cap,2)) return 0;
     if (n>cap) n=cap;
     if (n>32) return 0;
     if (body && model!=dressing.body) { dressing.body=model; dressing.saved=0; dressing.sample=0; }
     for (unsigned i=0;i<n;i++) {
+        if (array>UINTPTR_MAX-0x38*i) return 0;
         uintptr_t instance=read_ptr(array+0x38*i);
         uint32_t mask;
-        if (!instance || !read_mem(instance+8,&mask,4)) return 0;
+        if (!instance || instance>UINTPTR_MAX-8 || !read_mem(instance+8,&mask,4)) return 0;
         if (!i) *first=instance;
         if (!body) continue;
         unsigned j=0;
@@ -698,8 +741,14 @@ static int dress_gate(uintptr_t player, uint64_t frame, int running) {
     unsigned i=0;
     while (i<stalker_count && stalkers[i].actor!=owner) ++i;
     if (i==stalker_count || owner==player || stalker_id[i]!=dressing.id || !stalker_live(i)) {
+#ifdef LONK_TARGET_GUEST
+        /* The guest lifecycle owns quarantining a replaced body. */
+        dressing.sample=0;
+        return 1;
+#else
         dressing.owner=0;
         return 0;
+#endif
     }
     uintptr_t (*model)(uintptr_t)=game_fn(0xba8854,(uint32_t[]){0xf9411408,0xb4000168,0xf9400500,0xb4000100,0xf9400008},5);
     void (*mask)(uintptr_t,uint32_t)=game_fn(0x50138c,(uint32_t[]){0x79449008,0xb9401009,0x6b08013f,0x1a883128,0x34000168},5);
@@ -708,13 +757,21 @@ static int dress_gate(uintptr_t player, uint64_t frame, int running) {
     typedef struct { uintptr_t actor; uint8_t held, pad[23]; } Ref;
     bool (*valid)(uintptr_t)=game_fn(0x1b2f20,(uint32_t[]){0xa9bd7bfd,0xf9000bf5,0xa9024ff4,0x910003fd,0xb9401008},5);
     Ref (*get)(uintptr_t)=game_fn(0x1afbe4,(uint32_t[]){0xd10183ff,0xa9017bfd,0xf90013f9,0xa9035ff8,0xa90457f6},5);
-    if (!model || !mask || !bind || !done || !valid || !get) { dressing.owner=0; return 0; }
-    uintptr_t body=model(owner), pm=player ? model(player) : 0, first=0;
+    if (!model || !mask || !bind || !done || !valid || !get
+#ifdef LONK_TARGET_GUEST
+        || !guest_equipment_signatures()
+#endif
+    ) { dressing.sample=0; return 1; }
+    uintptr_t body=model(owner);
+#ifdef LONK_TARGET_GUEST
+    if (!guest_identity()) { dressing.sample=0; return 1; }
+#endif
+    uintptr_t pm=player ? model(player) : 0, first=0;
     int fresh=!dressing.saved;
     unsigned n=body && body!=pm ? dress_instances(body,1,&first) : 0;
     if (n) {
         mask(body,0);
-        if (fresh) fprintf(stderr,"[survey] gate: hidden frame=%llu since=%llu instances=%u mask=%x -> %x\n",
+        if (fresh) lonk_plat_log("[survey] gate: hidden frame=%llu since=%llu instances=%u mask=%x -> %x\n",
             (unsigned long long)frame,(unsigned long long)(frame-dressing.start),n,dressing.masks[0].mask,(unsigned)read_ptr(first+8));
     }
     if (running && drop_request[0]) {
@@ -723,7 +780,7 @@ static int dress_gate(uintptr_t player, uint64_t frame, int running) {
         return 1;
     }
     if (running && ++dressing.age>=300) {
-        fprintf(stderr,"[survey] gate: outfit unavailable, dropping hidden companion\n");
+        lonk_plat_log("[survey] gate: outfit unavailable, dropping hidden companion\n");
         strcpy(drop_request,LONK_ACTOR);
         drop_run();
         drop_request[0]=0;
@@ -757,7 +814,7 @@ static int dress_gate(uintptr_t player, uint64_t frame, int running) {
         if (pending<0) dress_left=0;
         dressing.twin=lonk_twin; dressing.outfit=lonk_outfit;
         dressing.submitted=1; dressing.sample=0;
-        fprintf(stderr,"[survey] gate: submitted frame=%llu %s %s %s\n",(unsigned long long)frame,
+        lonk_plat_log("[survey] gate: submitted frame=%llu %s %s %s\n",(unsigned long long)frame,
                 dressing.want[0],dressing.want[1],dressing.want[2]);
     }
     Ref refs[20]={0};
@@ -769,6 +826,9 @@ static int dress_gate(uintptr_t player, uint64_t frame, int running) {
     for (unsigned l=0;l<20;l++) {
         uintptr_t link=eu+0x20+l*0x18;
         if (!valid(link)) continue;
+#ifdef LONK_TARGET_GUEST
+        if (pending_count) break;
+#endif
         refs[l]=get(link);
         uintptr_t a=refs[l].actor;
         if (!a || a==owner || a==player || a==eu_link_actor(pe,l)) continue;
@@ -800,23 +860,49 @@ static int dress_gate(uintptr_t player, uint64_t frame, int running) {
             models[l]=0;
         }
     }
-    if (reveal && read_ptr(body+0x60)==world) {
-        for (unsigned l=0;l<20;l++)
-            if (models[l] && (lonk_twin || (l>=8 && l<=10) || l>=18)) mask(models[l],UINT32_MAX);
-        /* Restore only still-attached instances of this exact body. */
-        uintptr_t array=read_ptr(body+0x18);
-        for (unsigned j=0;j<n;j++) {
-            uintptr_t inst=read_ptr(array+0x38*j);
-            for (unsigned k=0;k<dressing.saved;k++) if (inst==dressing.masks[k].instance)
-                __atomic_store_n((uint32_t *)(inst+8),dressing.masks[k].mask,__ATOMIC_RELEASE);
+    reveal = reveal && read_ptr(body+0x60)==world;
+    if (reveal) {
+        /* Validate the entire current array before restoring any saved mask.
+           An instance can detach or be replaced between hiding and binding. */
+        uintptr_t array=0;
+        unsigned saved[32];
+        uint32_t seen=0;
+        if (body>UINTPTR_MAX-0x18 || !read_mem(body+0x18,&array,sizeof array) || !array) reveal=0;
+        for (unsigned j=0;reveal && j<n;j++) {
+            uintptr_t inst;
+            unsigned k=0;
+            if (array>UINTPTR_MAX-0x38*j || !read_mem(array+0x38*j,&inst,sizeof inst) ||
+                !inst || inst>UINTPTR_MAX-8) { reveal=0; break; }
+            while (k<dressing.saved && dressing.masks[k].instance!=inst) ++k;
+            if (k==dressing.saved || (seen & (1u<<k)) || !lonk_plat_atomic_ok(inst+8,sizeof(uint32_t))) {
+                reveal=0;
+                break;
+            }
+            seen|=1u<<k;
+            saved[j]=k;
         }
-        fprintf(stderr,"[survey] gate: reveal frame=%llu after=%llu links=%x world=1 body=%x\n",
+        if (reveal) {
+            for (unsigned l=0;l<20;l++)
+                if (models[l] && (lonk_twin || (l>=8 && l<=10) || l>=18)) mask(models[l],UINT32_MAX);
+            for (unsigned j=0;j<n;j++) {
+                unsigned k=saved[j];
+                if (!lonk_plat_atomic_store_u32(dressing.masks[k].instance+8,dressing.masks[k].mask)) {
+                    mask(body,0);
+                    for (unsigned l=0;l<20;l++) if (models[l]) mask(models[l],0);
+                    reveal=0;
+                    break;
+                }
+            }
+        }
+    }
+    if (reveal) {
+        lonk_plat_log("[survey] gate: reveal frame=%llu after=%llu links=%x world=1 body=%x\n",
                 (unsigned long long)frame,(unsigned long long)(frame-dressing.start),have,(unsigned)read_ptr(first+8));
         dressing.owner=0;
     } else if (dressing.age==90 || dressing.age==180)
-        fprintf(stderr,"[survey] gate: pending age=%u done=%d have=%x need=%x\n",dressing.age,complete,have,need);
+        lonk_plat_log("[survey] gate: pending age=%u done=%d have=%x need=%x\n",dressing.age,complete,have,need);
     for (unsigned l=0;l<20;l++) if (refs[l].actor && refs[l].held)
-        __atomic_fetch_sub((int32_t *)(refs[l].actor+0x1b0),1,__ATOMIC_SEQ_CST);
+        release_actor_ref(refs[l].actor);
     return dressing.owner!=0;
 }
 
@@ -830,12 +916,16 @@ static void eu_link_name(uintptr_t eu, unsigned index, char out[64]) {
     out[0] = 0;
     uintptr_t link = eu + 0x20 + index * 0x18;
     if (!eu || !valid || !get || !valid(link)) return;
+#ifdef LONK_TARGET_GUEST
+    if (pending_count) return;
+#endif
     link_ref ref = get(link);
     if (!ref.actor) return;
     read_mem(read_ptr(ref.actor + GAME_ACTOR_NAME), out, 63);
     out[63] = 0;
-    if (ref.held) __atomic_fetch_sub((int32_t *)(ref.actor + 0x1b0), 1, __ATOMIC_SEQ_CST);
+    if (ref.held) release_actor_ref(ref.actor);
 }
+#ifndef LONK_TARGET_GUEST
 /* "survey peek euscan": every ActorLink-looking spot in his equipment user (a heap pointer at +8) that resolves to an actor */
 static void eu_scan(uintptr_t eu) {
     static const uint32_t w_valid[] = {0xa9bd7bfd, 0xf9000bf5, 0xa9024ff4, 0x910003fd, 0xb9401008};
@@ -853,12 +943,13 @@ static void eu_scan(uintptr_t eu) {
         if (!ref.actor) continue;
         char text[64] = {0};
         read_mem(read_ptr(ref.actor + GAME_ACTOR_NAME), text, sizeof text - 1);
-        fprintf(stderr, "[survey] euscan: eu+%#llx -> %s\n", (unsigned long long)off, text);
-        if (ref.held) __atomic_fetch_sub((int32_t *)(ref.actor + 0x1b0), 1, __ATOMIC_SEQ_CST);
+        lonk_plat_log("[survey] euscan: eu+%#llx -> %s\n", (unsigned long long)off, text);
+        if (ref.held) release_actor_ref(ref.actor);
     }
 }
 /* "survey peek wscan": what an equipment user's weapon (link 0) and shield (4) point at, looking for the fused part: actor
    pointers and ActorLinks in the actor and one pointer deeper, by name */
+#endif
 static int actor_name_at(uintptr_t actor, char out[ACTOR_NAME_CAP]) {
     uintptr_t np = read_ptr(actor + GAME_ACTOR_NAME);
     out[0] = 0;
@@ -868,6 +959,7 @@ static int actor_name_at(uintptr_t actor, char out[ACTOR_NAME_CAP]) {
     while (out[k] && (isalnum((unsigned char)out[k]) || out[k] == '_')) k++;
     return k >= 4 && !out[k];
 }
+#ifndef LONK_TARGET_GUEST
 static void weapon_scan_area(uintptr_t base, size_t size, uintptr_t self, const char *who, const char *path) {
     for (uintptr_t off = 0; off + 8 <= size; off += 8) {
         uintptr_t v = read_ptr(base + off), q = read_ptr(base + off + 8);
@@ -876,7 +968,7 @@ static void weapon_scan_area(uintptr_t base, size_t size, uintptr_t self, const 
         {
             float at[3] = {NAN, NAN, NAN};
             read_mem(v + ACTOR_POS, at, sizeof at);
-            fprintf(stderr, "[survey] wscan %s: %s+%#llx -> actor %s (%#llx) at %.2f,%.2f,%.2f\n", who, path, (unsigned long long)off, text, (unsigned long long)v, at[0], at[1], at[2]);
+            lonk_plat_log("[survey] wscan %s: %s+%#llx -> actor %s (%#llx) at %.2f,%.2f,%.2f\n", who, path, (unsigned long long)off, text, (unsigned long long)v, at[0], at[1], at[2]);
         }
         /* an ActorLink, decoded by reading only (calling the game's get on what merely looks like one crashed the game: it locks
            the handle's mutex): {.., handle +8, id +0x10}, live when handle+0x48 == id, the actor's base at handle+0x40 */
@@ -885,7 +977,7 @@ static void weapon_scan_area(uintptr_t base, size_t size, uintptr_t self, const 
         if (!read_mem(q + 0x48, &now, 4) || now != id) continue;
         uintptr_t obj = read_ptr(q + 0x40);
         if (obj && obj != self && actor_name_at(obj, text))
-            fprintf(stderr, "[survey] wscan %s: %s+%#llx -> link %s (%#llx)\n", who, path, (unsigned long long)off, text, (unsigned long long)obj);
+            lonk_plat_log("[survey] wscan %s: %s+%#llx -> link %s (%#llx)\n", who, path, (unsigned long long)off, text, (unsigned long long)obj);
     }
 }
 static void weapon_scan(uintptr_t eu, const char *who) {
@@ -894,7 +986,7 @@ static void weapon_scan(uintptr_t eu, const char *who) {
     typedef struct { uintptr_t actor; uint8_t held, pad[23]; } link_ref;
     bool (*valid)(uintptr_t) = (bool (*)(uintptr_t))game_fn(0x1b2f20, w_valid, 5);
     link_ref (*get)(uintptr_t) = (link_ref (*)(uintptr_t))game_fn(0x1afbe4, w_get, 5);
-    if (!eu || !valid || !get) { fprintf(stderr, "[survey] wscan %s: no equipment user\n", who); return; }
+    if (!eu || !valid || !get) { lonk_plat_log("[survey] wscan %s: no equipment user\n", who); return; }
     for (unsigned k = 0; k < 2; k++) {
         uintptr_t link = eu + 0x20 + (k ? 4 : 0) * 0x18;
         if (!valid(link)) continue;
@@ -905,16 +997,16 @@ static void weapon_scan(uintptr_t eu, const char *who) {
         {
             float at[3] = {NAN, NAN, NAN};
             read_mem(ref.actor + ACTOR_POS, at, sizeof at);
-            fprintf(stderr, "[survey] wscan %s: link %d = %s (%#llx) at %.2f,%.2f,%.2f\n", who, k ? 4 : 0, text, (unsigned long long)ref.actor, at[0], at[1], at[2]);
+            lonk_plat_log("[survey] wscan %s: link %d = %s (%#llx) at %.2f,%.2f,%.2f\n", who, k ? 4 : 0, text, (unsigned long long)ref.actor, at[0], at[1], at[2]);
         }
         weapon_scan_area(ref.actor, 0x1000, ref.actor, who, "w");
         {   /* the component that points at your fused part (w+0x398), raw */
             uintptr_t c = read_ptr(ref.actor + 0x398);
             uint64_t q[16] = {0};
             read_mem(c, q, sizeof q);
-            fprintf(stderr, "[survey] wscan %s: w+0x398 = %#llx:", who, (unsigned long long)c);
-            for (int k = 0; k < 16; k++) fprintf(stderr, " %llx", (unsigned long long)q[k]);
-            fprintf(stderr, "\n");
+            lonk_plat_log("[survey] wscan %s: w+0x398 = %#llx:", who, (unsigned long long)c);
+            for (int k = 0; k < 16; k++) lonk_plat_log(" %llx", (unsigned long long)q[k]);
+            lonk_plat_log("\n");
         }
         for (uintptr_t off = 0; off < 0x1000; off += 8) {   /* one pointer deeper: its components */
             uintptr_t c = read_ptr(ref.actor + off);
@@ -923,9 +1015,10 @@ static void weapon_scan(uintptr_t eu, const char *who) {
             snprintf(path, sizeof path, "w+%#llx>", (unsigned long long)off);
             weapon_scan_area(c, 0x300, ref.actor, who, path);
         }
-        if (ref.held) __atomic_fetch_sub((int32_t *)(ref.actor + 0x1b0), 1, __ATOMIC_SEQ_CST);
+        if (ref.held) release_actor_ref(ref.actor);
     }
 }
+#endif
 /* His weapons on his back. A pouch user's weapons come out drawn (in his hands: his sword and shield sat there through
    every run); the menu's AI node OneShotChangeDrawnSwordStateForPouchPlayer (getName 0x2508168, run 0x2507a80, found
    through its name string and its vtable) puts them away, when you hold nothing in the menu, with 0x4f5194(eu, link, 0)
@@ -937,7 +1030,7 @@ static KEEP int sheathe_request;
 static void lonk_sheathe(void) {
     static const uint32_t w_sheathe[] = {0xd10183ff, 0xa9017bfd, 0xf90013f9, 0xa9035ff8, 0xa90457f6, 0xa9054ff4};
     void (*sheathe)(uintptr_t, uint32_t, uint32_t) = (void (*)(uintptr_t, uint32_t, uint32_t))game_fn(0x4f5194, w_sheathe, 6);
-    if (!sheathe) { fprintf(stderr, "[survey] sheathe: function mismatch\n"); return; }
+    if (!sheathe) { lonk_plat_log("[survey] sheathe: function mismatch\n"); return; }
     for (unsigned i = 0; i < stalker_count; i++) {
         if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
@@ -946,7 +1039,7 @@ static void lonk_sheathe(void) {
         read_mem(eu + 0x4620, before, sizeof before);
         for (unsigned k = 0; k < 3; k++) sheathe(eu, (uint32_t[]){0, 4, 3}[k], 0);
         read_mem(eu + 0x4620, after, sizeof after);
-        fprintf(stderr, "[survey] sheathe: states weapon/bow/shield %u/%u/%u -> %u/%u/%u\n", before[0], before[3], before[4], after[0], after[3], after[4]);
+        lonk_plat_log("[survey] sheathe: states weapon/bow/shield %u/%u/%u -> %u/%u/%u\n", before[0], before[3], before[4], after[0], after[3], after[4]);
     }
 }
 static int lonk_emote_start(int gait);
@@ -1073,7 +1166,7 @@ static void twin_draw(uintptr_t player) {
     lonk_armed = yours;
     lonk_arm_blunt = yours && !spear && ((test_combo && test_blunt) || bb_bool(player, "WeaponBlunt") == 1);
     if (yours && !spear) { int v = bb_bool(player, "IsAttachedWeapon"); if (v == 0 || v == 1) lonk_arm_fused = v == 1; }
-    if (yours != draw_was) fprintf(stderr, "[survey] twins: you %s your weapons, so does he\n", yours ? "draw" : "put away");
+    if (yours != draw_was) lonk_plat_log("[survey] twins: you %s your weapons, so does he\n", yours ? "draw" : "put away");
     draw_was = yours;
     int clip_on = lonk_emote == GAIT_EQUIP && lonk_emote_left, playing = clip_on && lonk_gait == GAIT_EQUIP;
     float loop = 0;
@@ -1087,6 +1180,9 @@ static void twin_draw(uintptr_t player) {
         /* his bow never stays out without yours: the game draws it on him by itself (he's the pause menu's Link: right after
            you picked up arrows it came out and sat in his left hand 80 s, till you picked up a mushroom; measured) */
         static uintptr_t bow_owner;
+#ifdef LONK_TARGET_GUEST
+        GUEST_CACHE(bow_owner);
+#endif
         int planned_sheath=bow_owner==eu;
         bow_owner=lonk_bow ? eu : 0;
         if (lonk_bow) {
@@ -1123,7 +1219,7 @@ static void twin_draw(uintptr_t player) {
             lonk_emote_start(GAIT_EQUIP);
             if (lonk_gait == GAIT_EQUIP) lonk_gait = -1;   /* from one of these clips to the other: pouch_gait starts it over */
             draw_reaching = yours ? 1 : 2; draw_fresh = 0;
-            fprintf(stderr, "[survey] twins: he reaches for his %s (%s)\n", lonk_arm_kind, yours ? "draw" : "put away");
+            lonk_plat_log("[survey] twins: he reaches for his %s (%s)\n", lonk_arm_kind, yours ? "draw" : "put away");
         }
         if (draw_reaching == 1 && (!playing || !draw_fresh || loop < lonk_draw_at)) continue;
         if (draw_reaching == 2 && (!playing || !draw_fresh || loop < lonk_put_at)) continue;

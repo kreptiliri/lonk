@@ -6,8 +6,12 @@ The stock menu keeps its original resources. Both actors use PauseMenuPlayer's
 extended ELink and SLink tables. Use an empty output directory.
 
 usage: make_mod.py <MacNativeGames checkout> <extracted/v143/romfs folder> <dt-12345/asb checkout> <output mod folder>
-needs: pip install zstandard mmh3
+       make_mod.py <romfs> <v143-main> <MacNativeGames checkout> <out>
+       make_mod.py --standalone <romfs> <out>
+The main executable is unused. Standalone accepts loose files or an indexed dump.
+Install zstandard (0.25.0 for reproducible compression). The ASB checkout also needs mmh3.
 """
+import hashlib
 import json
 import struct
 import subprocess
@@ -16,8 +20,6 @@ import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid5
-
-import zstandard
 
 ASB = 'AS/PouchPlayer.root.asb.zs'
 ALIAS = 'zzLonkActor'
@@ -191,35 +193,87 @@ def reached(doc):
     return seen
 
 
+BASE_SHA256 = {
+    ASB: '2507a1737b3d19eb16f7af1853854c896c632ccb8ee154cf4831e028578952e3',
+    PACK: 'c9a2bbc598bcf03e81bfd147b20a225a239bbf72144b63db56e9abfc75c4c32d',
+    BAEV: 'c33ae433494796ae4b59754f4db6e3769b29ae825a3084f5cfa4e44fed05a810',
+    ELINK: 'e1eda16f4a325a8b848974485282f193f1bf07e1656cd6fbf2bc659f8f58f987',
+    SLINK: 'd907b34f0c663e9e035e418f5d188127fc3f1dfabed60ba28dbee76631dbaec1',
+    SIZES: 'cd61b042367ca49b5b80cb9af156c696aede092ada0c7f6917b09990bae040f0',
+    ACTOR_INFO: 'e0d0c5ab0fb89cb06a31e5cca4bce90577d4371bcf01b82953407679af89b653',
+    GAME_INFO: 'b60c6a0ef20700bac71432cb1615fa866b61f7c4bc2dc8134760638aaeec6721',
+    'Pack/ZsDic.pack.zs': 'b3fe439759d4ea1786d1ab8c62b75d6f713ac65ebf35c7d734f2ddfcc7a931d3',
+    'Pack/Actor/Player.pack.zs': '182ba6f7bf2b6c9631fe2bce7d0e7c4fcbb2864c40879c8abd878785bf55a39e',
+    'Model/Player_Animation.anim.bfres.zs': '95d780af476939eff0ffefba6505f95ae0d49cdda242706bdd880e6cd1482a97',
+    'Model/Player_Demo_Animation.anim.bfres.zs': 'bfc0487858e7e94fca10ef1f9ddab0955ba5fb9b03e2644551b8db72fd26ebe1',
+}
+
+
+def _invalid_files(read):
+    bad = []
+    for name, expected in BASE_SHA256.items():
+        try:
+            if hashlib.sha256(read(name)).hexdigest() != expected:
+                bad.append(name)
+        except (KeyError, OSError, ValueError, OverflowError):
+            bad.append(name)
+    return bad
+
+
+def validate_romfs_v143(romfs: Path) -> list[str]:
+    """Return missing, modified or unreadable inputs. A broken index invalidates the dump."""
+    try:
+        return _invalid_files(romfs_reader(romfs))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return list(BASE_SHA256)
+
+
 def romfs_reader(folder):
-    index = {f['path']: (f['offset'], f['size']) for f in json.loads((folder / 'index.json').read_text())['files']}
+    if not (folder / 'romfs.bin').exists():
+        for name in (ASB, PACK, BAEV):
+            if (folder / alias(name)).exists():
+                raise ValueError(f'companion resource conflicts with {alias(name)}')
+        return lambda name: (folder / name).read_bytes()
+
+    index = {f['path']: (f['offset'], f['size']) for f in json.loads((folder / 'index.json').read_text(encoding='utf-8'))['files']}
     added = {alias(p).casefold() for p in (ASB, PACK, BAEV)}
     new_keys = {zlib.crc32(alias(p).removesuffix('.zs').encode()) for p in (ASB, PACK, BAEV, ACTOR, SHOOTER)}
     for path in index:
         if path.casefold() in added or zlib.crc32(path.removesuffix('.zs').encode()) in new_keys:
             raise ValueError(f'companion resource conflicts with {path}')
-    data = open(folder / 'romfs.bin', 'rb')
 
     def read(path):
         offset, size = index[path]
-        data.seek(offset)
-        return data.read(size)
+        if offset < 0 or not 0 < size <= 64 << 20:
+            raise ValueError(f'invalid index entry for {path}')
+        with (folder / 'romfs.bin').open('rb') as data:
+            data.seek(offset)
+            return data.read(size)
     return read
 
 
 def sarc(blob):
     """name -> bytes for a SARC archive (little endian)."""
-    assert blob[:4] == b'SARC'
+    if len(blob) < 20 or blob[:4] != b'SARC':
+        raise ValueError('Invalid SARC header')
     header = struct.unpack_from('<H', blob, 4)[0]
     data_start = struct.unpack_from('<I', blob, 0xc)[0]
-    assert blob[header:header + 4] == b'SFAT'
+    if header < 20 or header + 12 > len(blob) or blob[header:header + 4] != b'SFAT':
+        raise ValueError('Invalid SARC allocation table')
     count = struct.unpack_from('<H', blob, header + 6)[0]
-    entries = [struct.unpack_from('<IIII', blob, header + 12 + 16 * i) for i in range(count)]
     names = header + 12 + 16 * count + 8
+    if not names <= data_start <= len(blob) or blob[names-8:names-4] != b'SFNT':
+        raise ValueError('Invalid SARC name table')
+    entries = struct.iter_unpack('<IIII', blob[header + 12:names - 8])
     files = {}
     for _, attributes, start, end in entries:
         at = names + (attributes & 0xffff) * 4
-        files[blob[at:blob.index(b'\0', at)].decode()] = blob[data_start + start:data_start + end]
+        if at >= data_start or not start <= end <= len(blob) - data_start:
+            raise ValueError('Invalid SARC entry bounds')
+        name = blob[at:blob.index(b'\0', at, data_start)].decode()
+        if not name or name in files:
+            raise ValueError('Empty or duplicate SARC name')
+        files[name] = blob[data_start + start:data_start + end]
     return files
 
 
@@ -292,6 +346,7 @@ def blur_refs(actor, param):
 
 def actor_pack(read, dictionary):
     """Allow several of his shots in flight. Keep the menu scene for idle arrows."""
+    import zstandard
     pack = zstandard.ZstdDecompressor(dict_data=dictionary).decompress(read(PACK), max_output_size=1 << 26)
     if zlib.crc32(pack) != 0x90293d11:
         raise ValueError('unexpected v143 PouchPlayer pack')
@@ -1052,26 +1107,17 @@ def companion_graph(doc):
     return doc
 
 
-def main():
-    if len(sys.argv) != 5:
-        sys.exit(__doc__)
-    mng, romfs, asb_tool, out = (Path(a).resolve() for a in sys.argv[1:])
-    if out.exists() and any(out.iterdir()):
-        sys.exit('use an empty output directory')
-    read = romfs_reader(romfs)
-    dictionaries = sarc(zstandard.ZstdDecompressor().decompress(read('Pack/ZsDic.pack.zs'), max_output_size=1 << 26))
-    zs = zstandard.ZstdCompressionDict(dictionaries['zs.zsdic'])
-    pack_dict = zstandard.ZstdCompressionDict(dictionaries['pack.zsdic'])
-
-    def raw(path):
-        return zstandard.ZstdDecompressor(dict_data=zs).decompress(read(path), max_output_size=1 << 28)
-
-    sys.path.insert(0, str(asb_tool))
-    from asb import ASB as AsbFile   # dt-12345/asb
-    original = raw(ASB)
+def _compile_graph(raw, original, asb_tool, out):
     if zlib.crc32(original) != 0x1c2389f0 or zlib.crc32(raw(BAEV)) != 0x417be4b3:
         raise ValueError('unexpected v143 inventory animations')
-    doc = companion_graph(AsbFile.from_binary(original).asdict())
+    if asb_tool is None:
+        from asb_edit import InventoryGraph
+        graph = InventoryGraph(original)
+        doc = companion_graph(graph.doc)
+    else:
+        sys.path.insert(0, str(asb_tool))
+        from asb import ASB as AsbFile
+        doc = companion_graph(AsbFile.from_binary(original).asdict())
     doc['Metadata']['Filename'] = ALIAS + '.root'
     # String defaults at offset zero used to resolve to the donor filename.
     for i in (0, 202, 220, 230, 259, 290, 319):
@@ -1088,10 +1134,46 @@ def main():
             missing.add(name)
     if missing:
         sys.exit(f'clips that aren\'t Link\'s: {sorted(missing)}')
-    out.mkdir(parents=True, exist_ok=True)
+    if asb_tool is None:
+        return graph.serialize(), len(doc['Nodes'])
     with TemporaryDirectory(dir=out) as work:
         AsbFile.from_dict(doc).to_binary(work)
         edited = (Path(work) / (ALIAS + '.root.asb')).read_bytes()
+
+    return edited, len(doc['Nodes'])
+
+
+def build_romfs(romfs: Path, out: Path) -> list[str]:
+    """Generate eight files in an empty directory and return their relative paths."""
+    return _build(romfs, out, None)
+
+
+def _build(romfs, out, asb_tool):
+    import zstandard
+    if out.exists() and any(out.iterdir()):
+        raise ValueError('use an empty output directory')
+    read = romfs_reader(romfs)
+    if asb_tool is None:
+        inputs = {}
+
+        def load(name):
+            inputs[name] = read(name)
+            return inputs[name]
+
+        bad = _invalid_files(load)
+        if bad:
+            raise ValueError('TOTK 1.4.3 requires unmodified RomFS files. Missing or incorrect: ' + ', '.join(bad))
+        read = inputs.__getitem__
+    dictionaries = sarc(zstandard.ZstdDecompressor().decompress(read('Pack/ZsDic.pack.zs'), max_output_size=1 << 26))
+    zs = zstandard.ZstdCompressionDict(dictionaries['zs.zsdic'])
+    pack_dict = zstandard.ZstdCompressionDict(dictionaries['pack.zsdic'])
+
+    def raw(path):
+        return zstandard.ZstdDecompressor(dict_data=zs).decompress(read(path), max_output_size=1 << 28)
+
+    original = raw(ASB)
+    out.mkdir(parents=True, exist_ok=True)
+    edited, node_count = _compile_graph(raw, original, asb_tool, out)
 
     pack, growth = actor_pack(read, pack_dict)
     payloads = {alias(ASB): edited, alias(PACK): pack,
@@ -1099,7 +1181,7 @@ def main():
                 GAME_INFO: clone_row(raw(GAME_INFO), GAME_INFO),
                 ELINK: combat_effects(raw(ELINK)), SLINK: combat_sounds(raw(SLINK))}
     # Keep the donor BAEV and shooter budgets. The ASB needs per-node workspace.
-    additions = {alias(ASB)[:-3]: align32(len(edited)) + 40 * len(doc['Nodes']) + 8192,
+    additions = {alias(ASB)[:-3]: align32(len(edited)) + 40 * node_count + 8192,
                  alias(PACK)[:-3]: align32(len(pack)) + 384, alias(BAEV)[:-3]: 8576,
                  alias(ACTOR): 8520 + align32(growth), alias(SHOOTER): 5688}
     budgets = {ACTOR_INFO: 4048544, GAME_INFO: 1013056, ELINK: 3056320, SLINK: 8463488}
@@ -1116,10 +1198,32 @@ def main():
         target = out / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(frame)
+    return sorted(frames)
+
+
+def main():
+    if sys.argv[1:2] == ['--standalone'] and len(sys.argv) == 4:
+        romfs, out = map(Path, sys.argv[2:])
+        files = build_romfs(romfs, out)
+        print(f'Wrote {len(files)} RomFS files to {out}')
+        return
+    if len(sys.argv) != 5:
+        sys.exit(__doc__)
+    first, second, third, out = (Path(a).resolve() for a in sys.argv[1:])
+    if (third / 'games/totk/scripts/make_mod_manifest.py').is_file():
+        romfs, mng = first, third
+        build_romfs(romfs, out)
+    else:
+        mng, romfs = first, second
+        _build(romfs, out, third)
     subprocess.run([sys.executable, str(mng / 'games/totk/scripts/make_mod_manifest.py'), str(out), '--romfs', str(romfs),
                     '--version', 'v143'], check=True)
     print(f'mod written to {out}: start the game with TOTK_ROMFS_MODS={out}')
 
 
 if __name__ == '__main__':
-    main()
+    import zstandard
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, zstandard.ZstdError) as error:
+        sys.exit(f'Cannot build TOTK 1.4.3 mod: {error}')

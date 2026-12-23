@@ -1,0 +1,8 @@
+# Parser fixture only. Canary and observation builds never load an INI.
+mode=observe
+auto_spawn=0
+preset=buddy
+enable_chords=0
+mem_cache=1
+log_to_sd=0
+max_log_kb=256

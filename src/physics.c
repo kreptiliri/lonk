@@ -1,6 +1,13 @@
 /* Game functions found statically (1.4.3 only), each called only when its first words match. */
 static void *game_fn(uintptr_t off, const uint32_t *words, size_t n) {
+#ifdef LONK_TARGET_GUEST
+    uint32_t entry[32];
+    if (n > sizeof entry / sizeof *entry || off > guest_text_end || n * 4 > guest_text_end - off ||
+        !read_mem(survey_main + off, entry, n * 4) || memcmp(entry, words, n * 4)) return NULL;
+    return (void *)(survey_main + off);
+#else
     return memcmp((const void *)(survey_main + off), words, n * 4) ? NULL : (void *)(survey_main + off);
+#endif
 }
 /* The terrain heightmap query behind the AI node QueryTerrainGetGroundHeight (main+0x272350c): T = [main+0x3add550],
    scene = 0x2b7332c(T, pos, 1, 0, 300), 0x5db4c0(&height, xz, scene, -1, 0, 1, 0) answers 1 or 2. No buildings or sky islands. */
@@ -10,11 +17,14 @@ static int terrain_height(float x, float z, float probe_y, float *out) {
     static void *(*scene_fn)(void *, const float *, int, int, float);
     static int (*height_fn)(float *, const float *, void *, int, int, int, int);
     static int checked;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(checked); GUEST_CACHE(scene_fn); GUEST_CACHE(height_fn);
+#endif
     if (!checked) {
         checked = 1;
         scene_fn = (void *(*)(void *, const float *, int, int, float))game_fn(0x2b7332c, w_scene, 5);
         height_fn = (int (*)(float *, const float *, void *, int, int, int, int))game_fn(0x5db4c0, w_height, 5);
-        fprintf(stderr, "[survey] terrain query: scene %s, height %s\n", scene_fn ? "ok" : "MISMATCH", height_fn ? "ok" : "MISMATCH");
+        lonk_plat_log("[survey] terrain query: scene %s, height %s\n", scene_fn ? "ok" : "MISMATCH", height_fn ? "ok" : "MISMATCH");
     }
     void *t = (void *)read_ptr(survey_main + 0x3add550);
     if (!scene_fn || !height_fn || !t) return 0;
@@ -36,11 +46,14 @@ static int ray_cast(const float start[3], const float end[3], float hit[3], floa
     static const uint32_t w_cast[] = {0x39446008, 0x37184b08, 0xa9ba7bfd, 0xa9016ffc, 0x910003fd, 0xa90267fa};
     static int checked, ok;
     static bool (*cast)(void *, int);
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(checked); GUEST_CACHE(ok); GUEST_CACHE(cast);
+#endif
     if (!checked) {
         checked = 1;
         cast = (bool (*)(void *, int))game_fn(0x1952a4, w_cast, 6);
         ok = cast && read_ptr(survey_main + 0x395d990) == survey_main + 0x361da10 && read_ptr(survey_main + 0x3988178) == survey_main + 0x3929490;
-        fprintf(stderr, "[survey] raycast: %s\n", ok ? "ok" : "MISMATCH");
+        lonk_plat_log("[survey] raycast: %s\n", ok ? "ok" : "MISMATCH");
     }
     if (!ok) return 0;
     static _Alignas(16) uint8_t q[0x200];   /* static: "survey height" logs the last hit */
@@ -264,6 +277,7 @@ static void spot_near(const float p[3], float fx, float fz, float out[2]) {
    view masks. getModel 0xba8854, model+0x60 = its model scene, bindScene 0x585d58(model, scene), 0x50138c(model, mask) sets
    every draw instance's view mask (instances: min(u32 model+0x10, u16 model+0x248) at [model+0x18], mask at inst+8).
    The world scene is read from the player's own model. Logs before and after. */
+#ifndef LONK_TARGET_GUEST
 /* "survey peek <base> <off>... <bytes>": base is pouch, pmodel (its model), player, plmodel, main or a hex address; every
    offset but the last is followed as a pointer (addr = [addr+off]), then <bytes> (<= 256) at addr+last are logged as words
    and floats. Read-only. */
@@ -463,11 +477,13 @@ static void findptr_walk(uintptr_t base, int depth, uintptr_t want, char *path, 
         path[at] = 0;
     }
 }
+static void weapon_scan_area(uintptr_t base, size_t size, uintptr_t self, const char *who, const char *path);
 static void eu_scan(uintptr_t eu);
 static void weapon_scan(uintptr_t eu, const char *who);
+#endif
 enum { ACTOR_NAME_CAP = 64 };
 static int actor_name_at(uintptr_t actor, char out[ACTOR_NAME_CAP]);
-static void weapon_scan_area(uintptr_t base, size_t size, uintptr_t self, const char *who, const char *path);
+
 static uintptr_t pouch_eu(uintptr_t actor);
 static KEEP uintptr_t fuse_menu_scene;   /* the menu's scene his pieces come from (dress_show sees it) */
 static uintptr_t fuse_node_ok(uintptr_t n) { return n >= 0x100000000ull && n <= 0x7fffffffffffull && !(n & 7) ? n : 0; }

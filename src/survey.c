@@ -1,3 +1,4 @@
+#ifndef LONK_TARGET_GUEST
 /* Called with survey_lock held. Keep early returns and new setters under the
    same lock as the frame tick. Helpers here may only take leaf locks. */
 static int survey_command_locked(const char *line) {
@@ -182,7 +183,7 @@ static int survey_command_locked(const char *line) {
             {"royal", 179}, {"glide", 1006}, {"froggy", 1046}, {"miner", 1051}, {"ember", 1061}, {"charged", 1066}, {"frostbite", 1071},
             {"mystic", 1086}, {"zonaite", 1091}, {"awakening", 1096}, {"depths", 1141}, {"yiga", 1300}};
         int n = 0;
-        unsigned count = sizeof sets / sizeof *sets, pick = arc4random_uniform(count);
+        unsigned count = sizeof sets / sizeof *sets, pick = lonk_plat_rand_u32(count);
         for (unsigned k = 0; k < count; k++) if (!strcmp(outfit, sets[k].name) || (!strcmp(outfit, "random") && k == pick)) { n = sets[k].n; snprintf(outfit, sizeof outfit, "%s", sets[k].name); }
         if (!n) { fprintf(stderr, "[survey] lonk outfit: unknown set\n"); return 1; }
         rival_end();
@@ -595,6 +596,7 @@ int runtime_survey_command(const char *line) {
     return handled;
 }
 
+#endif
 #if defined(SURVEY_SPAWN) && defined(TOTK_GAME_V143)
 /* A model-free sender with native LockOn and AttackTarget clients. The
    regular PreActor path activates it in the world. Validate both directions
@@ -607,13 +609,20 @@ static KEEP uintptr_t duel_info, duel_original;
 /* The sender normally belongs to a giant. Its only tags are Camera and
    Camera_LockOn_GiantSize. Give this PreActor a private untagged descriptor.
    Keep one immutable copy alive across plugin reloads and deferred deletion. */
+#ifndef LONK_PLATFORM_H
+/* Standalone host snippets omit the unity platform prelude. */
+static inline int lonk_plat_atomic_store_ptr(uintptr_t slot, uintptr_t value) {
+    __atomic_store_n((uintptr_t *)slot, value, __ATOMIC_RELEASE);
+    return 1;
+}
+#endif
 static void duel_framing(uintptr_t pre, int enable) {
     uintptr_t slot = pre + 0x18, info = read_ptr(slot);
     if (!info) return;
     if (enable && info == duel_info) return;
     if (!enable) {
         if (info == duel_info && duel_original)
-            __atomic_store_n((uintptr_t *)slot, duel_original, __ATOMIC_RELEASE);
+            lonk_plat_atomic_store_ptr(slot, duel_original);
         return;
     }
     if (!duel_info) {
@@ -621,13 +630,18 @@ static void duel_framing(uintptr_t pre, int enable) {
         if (!read_mem(info, row, sizeof row) || row[0xd0 / 4] != 2882 ||
             memcmp((char *)row + 0x14, "Enemy_Drake_Attention", sizeof "Enemy_Drake_Attention")) return;
         row[0xd0 / 4] = UINT32_MAX;
+#ifdef LONK_TARGET_GUEST
+        static _Alignas(16) uint32_t descriptor[0xd8 / 4];
+        void *copy = descriptor;
+#else
         void *copy = malloc(sizeof row);
+#endif
         if (!copy) return;
         memcpy(copy, row, sizeof row);
         duel_original = info;
         duel_info = (uintptr_t)copy;
     }
-    if (info == duel_original) __atomic_store_n((uintptr_t *)slot, duel_info, __ATOMIC_RELEASE);
+    if (info == duel_original) lonk_plat_atomic_store_ptr(slot, duel_info);
 }
 
 /* ExecutePlayerCameraLockOn reads its boom limits from a 0xa8-byte
@@ -663,7 +677,12 @@ static void duel_camera(uintptr_t player, uintptr_t target, uint64_t frame) {
         if (!read_mem(param, copy, sizeof copy) || copy[0x84/4] != 0x40e9999a || copy[0x88/4] != 0x40a9999a) return;
         float limits[] = {7.3f * 1.10f, 5.3f * 1.10f};
         memcpy(copy + 0x84/4, limits, sizeof limits);
+#ifdef LONK_TARGET_GUEST
+        static _Alignas(16) uint32_t zoom[0xa8 / 4];
+        duel_zoom = (uintptr_t)zoom;
+#else
         if (!duel_zoom) duel_zoom = (uintptr_t)malloc(sizeof copy);
+#endif
         if (!duel_zoom) return;
         memcpy((void *)duel_zoom, copy, sizeof copy);
         duel_node = node;
@@ -682,7 +701,7 @@ static void duel_camera(uintptr_t player, uintptr_t target, uint64_t frame) {
         memcpy((void *)(duel_zoom + 0x78), &limit, sizeof limit);
     }
     uintptr_t want = ours ? duel_zoom : duel_param;
-    if (param != want) __atomic_store_n((uintptr_t *)slot, want, __ATOMIC_RELEASE);
+    if (param != want && !lonk_plat_atomic_store_ptr(slot, want)) return;
     if (!target) duel_node = 0;
 }
 
@@ -745,6 +764,7 @@ static void duel_target(uintptr_t player, uint64_t frame) {
 }
 #endif
 
+#ifndef LONK_TARGET_GUEST
 void runtime_survey_cancel_user(void) {
     if (!atomic_load_explicit(&runtime_survey_pending, memory_order_relaxed)) return;
     pthread_mutex_lock(&survey_lock);
@@ -760,6 +780,7 @@ void runtime_survey_cancel_user(void) {
     fprintf(stderr, "[survey] cancelled: user input\n");
     pthread_mutex_unlock(&survey_lock);
 }
+#endif
 #if defined(SURVEY_SPAWN) && defined(TOTK_GAME_V143)
 /* The UI can run a different clock while the world is stopped. Never use
    the companion's advancing clip as permission to write during a menu. */
@@ -778,6 +799,7 @@ static int world_ready(struct world_gate *g, uintptr_t player, uintptr_t scene, 
     g->clock = clock;
     return g->advances == 2;
 }
+#ifndef LONK_TARGET_GUEST
 static float spawn_resolve_y(float player_y, float floor_y, int have_floor, float up_offset) {
     float fallback = player_y + up_offset;
     if (!have_floor || !isfinite(player_y) || !isfinite(floor_y) || !isfinite(up_offset) ||
@@ -795,8 +817,9 @@ static int spawn_prop_at(uintptr_t player, const float off[3], float out[3]) {
     out[1] = spawn_resolve_y(pos[1], floor_y, have_floor, off[2]);
     return valid_xyz(out);
 }
+#endif
+static struct world_gate companion_gate;
 static int companion_permission(uintptr_t player) {
-    static struct world_gate gate;
     static const uint32_t signature[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
     uintptr_t (*model)(uintptr_t) = game_fn(0xba8854, signature, 5);
     uintptr_t pm = player && model ? model(player) : 0, world = pm ? read_ptr(pm + 0x60) : 0;
@@ -815,7 +838,7 @@ static int companion_permission(uintptr_t player) {
     }
     /* An absent body may finish spawning or respawn once the world runs.
        No companion step is permitted until it has a validated identity. */
-    int ready = world_ready(&gate, player, world, clock, owned);
+    int ready = world_ready(&companion_gate, player, world, clock, owned);
     if (ready == lonk_paused) {
         lonk_say("[survey] lonk: world %s (owned=%d, clock=%.2f)\n", ready ? "resumed" : "held", owned, clock);
         if (ready) resume_world = 1;
@@ -824,10 +847,11 @@ static int companion_permission(uintptr_t player) {
     return ready;
 }
 #endif
+#ifndef LONK_TARGET_GUEST
 void runtime_survey_tick(uint64_t frame) {
     if (in_tick || !atomic_load_explicit(&runtime_survey_pending, memory_order_acquire)) return;
     in_tick = 1;
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t t0 = lonk_plat_time_ns();
     pthread_mutex_lock(&survey_lock);
     uintptr_t actor = player_actor();
     int pending;
@@ -966,7 +990,7 @@ void runtime_survey_tick(uint64_t frame) {
         if (gm && recording) PART(6, rec_take(actor, frame));
     }
     if (mark_wanted) { mark_wanted = 0; mark_start("you asked", mark_note); }
-    if (mark_due_ns && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= mark_due_ns) { mark_due_ns = 0; mark_alarm_ns = t0; mark_alarm_files++; mark_start(mark_why, ""); }
+    if (mark_due_ns && lonk_plat_time_ns() >= mark_due_ns) { mark_due_ns = 0; mark_alarm_ns = t0; mark_alarm_files++; mark_start(mark_why, ""); }
     mark_continue();
     if (lonk_twin && stalker_count && actor) twin_watch(actor,resumed);
     if (lonk_twin && stalker_count && actor && !lonk_paused) PART(2, twin_draw(actor));
@@ -1033,7 +1057,7 @@ done:
 #endif
     atomic_store_explicit(&runtime_survey_pending, pending, memory_order_release);
     pthread_mutex_unlock(&survey_lock);
-    uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;   /* his cost per frame, for the stats line */
+    uint64_t took = lonk_plat_time_ns() - t0;   /* his cost per frame, for the stats line */
     tick_ns_sum += took; tick_n++;
     if (took > tick_ns_max) tick_ns_max = took;
     in_tick = 0;
@@ -1274,4 +1298,5 @@ void runtime_survey_cancel_user(void) {
     atomic_load(&survey_live)->cancel_user();
     pthread_rwlock_unlock(&survey_swap_lock);
 }
+#endif
 #endif

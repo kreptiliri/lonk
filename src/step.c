@@ -562,8 +562,8 @@ static const char *medic_food(int hp) {
     static const char *const regular[]={
         "Item_Roast_40", "Item_Roast_41", "Item_RoastFish_02", "Item_Roast_59" /* 9,9,12,9 */
     };
-    return hp<=6 ? critical[arc4random_uniform(sizeof critical/sizeof *critical)] :
-                   regular[arc4random_uniform(sizeof regular/sizeof *regular)];
+    return hp<=6 ? critical[lonk_plat_rand_u32(sizeof critical/sizeof *critical)] :
+                   regular[lonk_plat_rand_u32(sizeof regular/sizeof *regular)];
 }
 static int gift_floor(float x,float y,float z,float *floor_y,float n[3]) {
     float from[]={x,y+.4f,z}, to[]={x,y-.5f,z}, hit[3], water;
@@ -1041,6 +1041,9 @@ static int step_clock_and_player(struct step_ctx *ctx) {
         static uint64_t last_ns;
         static float last_clock = -1;
         static uintptr_t last_body;
+#ifdef LONK_TARGET_GUEST
+        GUEST_CACHE(last_body); GUEST_CACHE(last_ns);
+#endif
         if (resume_world) {
             last_ns = last_body = 0;
             last_clock = -1;
@@ -1049,7 +1052,7 @@ static int step_clock_and_player(struct step_ctx *ctx) {
             swim_burst = 0;
             fit_frame = 0;
         }
-        uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t now_ns = lonk_plat_time_ns();
         float wall = last_ns && now_ns > last_ns ? (float)((now_ns - last_ns) / 1e9) : 1 / 60.0f, dt = wall, clock = -1;
         last_ns = now_ns;
         if (lonk_body) read_mem(lonk_body + 0x1ec, &clock, sizeof clock);
@@ -1079,6 +1082,9 @@ static int step_clock_and_player(struct step_ctx *ctx) {
     static float last_p[3];
     static unsigned fast_for;
     static uintptr_t last_player;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(last_player);
+#endif
     static uint32_t last_id;
     uint32_t id;
     if (!valid_xyz(p) || !read_mem(player + 0x10, &id, sizeof id)) return 0;
@@ -1241,6 +1247,9 @@ static int pillion_sample(const struct step_ctx *ctx) {
     /* Raycasts can miss or hit Link's own mane proxy. Fall back to the live
        actor tree once every few frames while looking for a mount. */
     static uint64_t last_tree;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(last_tree);
+#endif
     if (ctx->frame >= last_tree + 6 || ctx->frame < last_tree) {
         last_tree = ctx->frame;
         uintptr_t root = fuse_root(ctx->player + 0x390), stack[256], best = 0;
@@ -1270,6 +1279,9 @@ static int pillion_sample(const struct step_ctx *ctx) {
 
 static int pillion_step(const struct step_ctx *ctx,int allowed) {
     static float landing[3];
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(landing);
+#endif
     int horse=ctx->travel.ride==1;
     uintptr_t him=0;
     for (unsigned i=0;i<stalker_count;i++)
@@ -1644,6 +1656,9 @@ static void step_choose_target(struct step_ctx *ctx) {
     static int previous_hp;
     static unsigned aid_left, aid_cooldown;
     static uintptr_t patient;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(patient); GUEST_CACHE(aid_left); GUEST_CACHE(aid_cooldown);
+#endif
     int hp = melee_life(player);
     int support = !rv.phase && lonk_kind != LONK_DUEL && lonk_kind != LONK_MAD && lonk_kind != LONK_STAY &&
                   !melee_friendly() && !lonk_fake_enemy && !test_combo && !test_lock;
@@ -1738,7 +1753,7 @@ static void step_choose_target(struct step_ctx *ctx) {
     }
     if (!team.quiet && team.selected && team.selected->intent && lonk_brain && !coop_active && lonk_kind != LONK_DUEL && lonk_enemy_left && !lonk_fight_cooldown && lonk_kind != LONK_FIGHT && lonk_kind != LONK_GIFT &&
         lonk_kind != LONK_PARTY && lonk_kind != LONK_FLEE && lonk_kind != LONK_SPAR && lonk_kind != LONK_STAY) {
-        if (arc4random_uniform(3) == 0) {   /* or not: sometimes he hides behind you instead */
+        if (lonk_plat_rand_u32(3) == 0) {   /* or not: sometimes he hides behind you instead */
             lonk_say("[survey] lonk: hides behind you\n");
             lonk_enter(LONK_BEHIND, 300); lonk_emote_start(GAIT_SURPRISE); lonk_fight_cooldown = 900;
         } else {
@@ -1949,7 +1964,7 @@ static void step_choose_target(struct step_ctx *ctx) {
         static unsigned after, plan_left, blocked;
         static int have_spot;
         if (entering) {
-            side = arc4random_uniform(2) ? .8f : -.8f;
+            side = lonk_plat_rand_u32(2) ? .8f : -.8f;
             lonk_photo_there = have_spot = 0;
             after = plan_left = blocked = 0;
             if (!lonk_brain && lonk_home == LONK_PHOTO) lonk_home = LONK_STALK;
@@ -1958,7 +1973,7 @@ static void step_choose_target(struct step_ctx *ctx) {
         int plan = entering || (camera && (camera != lonk_you_camera || !plan_left));
         struct photo_view view;
         float c[9];
-        int live = (plan || have_spot) && lonk_read_camera(player, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c) &&
+        int live = (plan || have_spot) && lonk_read_camera(player, lonk_plat_time_ns(), c) &&
                    photo_basis(c, p, &view);
         if (plan) {
             plan_left = 12;
@@ -2293,12 +2308,12 @@ static void step_choose_target(struct step_ctx *ctx) {
             lonk_emoted = 1;   /* the test course must not randomly eat or look up at a waypoint */
         } else if (entering) { lonk_pick_wander(a, p); to_goto = 0; }
         static float pace;   /* a stroll, one trip in three a jog (always running there looked like an errand) */
-        if (entering && !to_goto) pace = arc4random_uniform(3) ? LONK_WALK : LONK_RUN;
-        if (entering && !to_goto) { rest = 0; rest_goal = 120 + arc4random_uniform(120); }
+        if (entering && !to_goto) pace = lonk_plat_rand_u32(3) ? LONK_WALK : LONK_RUN;
+        if (entering && !to_goto) { rest = 0; rest_goal = 120 + lonk_plat_rand_u32(120); }
         int there = hypotf(lonk_wander[0] - a[0], lonk_wander[2] - a[2]) <= 0.35f;
         if (!to_goto && there && lonk_emoted && !lonk_emote_left && (rest += lonk_ticks) >= rest_goal) {
-            rest_goal = 120 + arc4random_uniform(120);
-            lonk_pick_wander(a, p); lonk_emoted = 0; rest = 0; pace = arc4random_uniform(3) ? LONK_WALK : LONK_RUN;
+            rest_goal = 120 + lonk_plat_rand_u32(120);
+            lonk_pick_wander(a, p); lonk_emoted = 0; rest = 0; pace = lonk_plat_rand_u32(3) ? LONK_WALK : LONK_RUN;
         }
         target[0] = lonk_wander[0]; target[2] = lonk_wander[2]; speed = to_goto ? lonk_goto_speed : pace ? pace : LONK_WALK; stop = 0.3f; face_player = 0; break;
     }
@@ -2311,11 +2326,11 @@ static void step_choose_target(struct step_ctx *ctx) {
                hydromelon (the player's cold and hot flags, bits 39 and 40 of [[main+0x395ea40]]+0x658, as the menu reads them;
                +0x6ec is the temperature where you are, in degrees) */
             static const char *const gifts[] = {"Item_Fruit_A", "Item_Fruit_A", "Item_Fruit_A", "Item_FishGet_A", "Item_Enemy_01", "BarrelBomb", "BarrelBomb"};
-            const char *gift = gifts[arc4random_uniform(sizeof gifts / sizeof *gifts)];
+            const char *gift = gifts[lonk_plat_rand_u32(sizeof gifts / sizeof *gifts)];
 #if defined(TOTK_GAME_V143)
             uintptr_t global = read_ptr(survey_main + 0x395ea40), state = global ? read_ptr(global) : 0;   /* a GOT slot: twice */
             uint64_t flags = 0;
-            if (state && read_mem(state + 0x658, &flags, sizeof flags) && arc4random_uniform(4)) {
+            if (state && read_mem(state + 0x658, &flags, sizeof flags) && lonk_plat_rand_u32(4)) {
                 if (flags >> 39 & 1) gift = "Item_Fruit_I";
                 else if (flags >> 40 & 1) gift = "Item_Fruit_F";
             }
@@ -2332,7 +2347,7 @@ static void step_choose_target(struct step_ctx *ctx) {
         static float buddy_room = 9;   /* (how much room his side has, the last look) */
         static unsigned buddy_swap_hold;
         float side = lonk_buddy_side;
-        if (entering) { side = lonk_buddy_side = arc4random_uniform(2) ? 1 : -1; look_left = 0; squeezed = 0; lonk_buddy_round = 0; }
+        if (entering) { side = lonk_buddy_side = lonk_plat_rand_u32(2) ? 1 : -1; look_left = 0; squeezed = 0; lonk_buddy_round = 0; }
         /* you turn round: he stays on the side he's on and turns with you, instead of crossing over to his old side */
         buddy_swap_hold = entering ? 0 : tick_down(buddy_swap_hold);
         lonk_buddy_round = tick_down(lonk_buddy_round);
@@ -2447,7 +2462,7 @@ static void step_choose_target(struct step_ctx *ctx) {
 #endif
             if (free < 0.8f) free = 0;   /* boxed in: he stays where he is */
             spot[0] = a[0] + way[0] * free; spot[1] = a[2] + way[1] * free;
-            how = lonk_mad_force >= 0 ? lonk_mad_force : (int)arc4random_uniform(MAD_KINDS);
+            how = lonk_mad_force >= 0 ? lonk_mad_force : (int)lonk_plat_rand_u32(MAD_KINDS);
             lonk_mad_force = -1; step = 0; left = 240;
             lonk_say("[survey] lonk: mad, steps back %.1f m, then %s\n", free, mad_names[how]);
         }
@@ -2465,12 +2480,12 @@ static void step_choose_target(struct step_ctx *ctx) {
                     float lx = a[0] - p[0], lz = a[2] - p[2], ll = fmaxf(hypotf(lx, lz), 0.01f);
                     float at[3] = {p[0] + lx / ll * 0.9f, p[1] + 0.8f, p[2] + lz / ll * 0.9f}, off[3] = {0};
                     spawn_body = 0; spawn_where = at;
-                    spawn_request("mad", bad[arc4random_uniform(sizeof bad / sizeof *bad)], off, frame, player);
+                    spawn_request("mad", bad[lonk_plat_rand_u32(sizeof bad / sizeof *bad)], off, frame, player);
                     spawn_where = NULL;
                 } else {
                     /* a snack; or ew, or a victory dance (looking up, "wasn't me", was cut: a 0.8 s glance up, it read
                        as nothing at all: he backed off, looked at you and came back) */
-                    lonk_emote_start(how == MAD_EAT ? GAIT_EAT : arc4random_uniform(2) ? GAIT_YUCK : GAIT_JUMP);
+                    lonk_emote_start(how == MAD_EAT ? GAIT_EAT : lonk_plat_rand_u32(2) ? GAIT_YUCK : GAIT_JUMP);
                     left = 1;
                 }
             }
@@ -2505,7 +2520,7 @@ static void step_choose_target(struct step_ctx *ctx) {
         if (!medic && lonk_kind == LONK_WANDER && lonk_v < 0.3f && contact.drop <= 0 && hypotf(target[0] - a[0], target[2] - a[2]) <= stop + 0.05f) {
             static const int pick[] = {GAIT_LOOK, GAIT_LOOK, GAIT_LOOK, GAIT_LOOKUP, GAIT_LOOKUP, GAIT_EAT, GAIT_EAT, GAIT_MEAL};
             if (lonk_armed) lonk_emoted = 1;
-            else lonk_emote_start(pick[arc4random_uniform(sizeof pick / sizeof *pick)]);
+            else lonk_emote_start(pick[lonk_plat_rand_u32(sizeof pick / sizeof *pick)]);
         } else if (lonk_kind == LONK_BEHIND && (lonk_brain || lonk_home != -1) && !entering && ll > 0.5f && ll < 4 && (fx * lx + fz * lz) / ll > 0.8f) lonk_emote_start(GAIT_SURPRISE);
         if (lonk_emote_left) lonk_emoted = 1;
     }
@@ -3349,7 +3364,7 @@ static void step_steer(struct step_ctx *ctx) {
                     spot_near(p, fx, fz, at); a[0] = at[0]; a[2] = at[1]; a[1] = p[1]; lonk_jump_tries = 0;
                 } else if (p[1] - a[1] <= 0.6f) lonk_jump_tries = 0;
             }
-            if (lonk_emote == GAIT_EAT && !companion_clip && arc4random_uniform(3) == 0) lonk_emote_start(GAIT_YUCK);   /* ew */
+            if (lonk_emote == GAIT_EAT && !companion_clip && lonk_plat_rand_u32(3) == 0) lonk_emote_start(GAIT_YUCK);   /* ew */
         }
         if (lonk_emote != GAIT_JUMP) { target[0] = a[0]; target[2] = a[2]; }   /* he jumps on the go */
         else if (lonk_jump_aimed) { target[0] = lonk_jump_to[0]; target[2] = lonk_jump_to[1]; stop = 0; }   /* up a ledge: straight over */
@@ -3582,9 +3597,11 @@ static void step_steer(struct step_ctx *ctx) {
     int braking = stopping || (!lonk_air && target_v < 1.0f && lonk_v < speed_before &&
                                room <= speed_before*speed_before / (2*LONK_BRAKE) + 0.02f);
     /* steering stats, every 10 s: frames he wanted to move, frames he got anywhere, detours, boxed in, stuck, lost */
-    static unsigned st_want, st_moved, st_frames;
     int got_on = hypotf(a[0] - before[0], a[2] - before[1]) > 0.02f;
+#ifndef LONK_TARGET_GUEST
+    static unsigned st_want, st_moved, st_frames;
     if (wanted) { st_want++; if (got_on) st_moved++; }
+#endif
     lonk_blocked = wanted && !got_on ? lonk_blocked + lonk_ticks : 0;   /* frames in a row he's tried and not moved */
     /* you're up on a ledge (more than a step, 0.6 to 7 m above, within 20 m) and he's been stuck at its foot or sliding
        along it: he jumps, just high enough, and carries on towards you in the air (my trick: jumping made him copy
@@ -3713,15 +3730,17 @@ static void step_steer(struct step_ctx *ctx) {
         lonk_emote_start(GAIT_JUMP);
         lonk_say("[survey] lonk: jumps up to you (%.1f m)\n", rise);
     }
+#ifndef LONK_TARGET_GUEST
     if (++st_frames >= 600) {
         double n_ = tick_n ? tick_n * 1e6 : 1;
-        fprintf(stderr, "[survey] lonk stats: wanted %u moved %u (%.0f%%) detours %u boxed %u stuck %u lost %u, %.3f ms a frame (max %.2f; step %.2f check %.2f draw %.2f dress %.2f combat %.2f body %.2f rec %.2f)\n",
+        lonk_plat_log("[survey] lonk stats: wanted %u moved %u (%.0f%%) detours %u boxed %u stuck %u lost %u, %.3f ms a frame (max %.2f; step %.2f check %.2f draw %.2f dress %.2f combat %.2f body %.2f rec %.2f)\n",
                 st_want, st_moved, st_want ? 100.0f * st_moved / st_want : 100.0f, lonk_stat_detour, lonk_stat_boxed, lonk_stat_stuck, lonk_stat_lost,
                 tick_n ? tick_ns_sum / 1e6 / tick_n : 0.0, tick_ns_max / 1e6,
                 part_ns[0] / n_, part_ns[1] / n_, part_ns[2] / n_, part_ns[3] / n_, part_ns[4] / n_, part_ns[5] / n_, part_ns[6] / n_);
         tick_ns_sum = tick_ns_max = 0; tick_n = 0; memset(part_ns, 0, sizeof part_ns);
         st_want = st_moved = st_frames = lonk_stat_detour = lonk_stat_boxed = lonk_stat_stuck = lonk_stat_lost = 0;
     }
+#endif
     /* a second of trying to get somewhere without getting 0.4 m further: a wander picks somewhere else, a flee turns,
        anything else counts as stuck (three such seconds and he pops back next to you, below) */
     static float watch_from[2];
@@ -4701,12 +4720,12 @@ static void step_pose_and_transform(struct step_ctx *ctx) {
                 }
             }
 #endif
-            fprintf(stderr, "[survey] trace: f=%llu %s gait=%d v=%.2f want=%.2f anchor=%.2f,%.2f,%.2f actor=%.2f,%.2f,%.2f player=%.2f,%.2f,%.2f loop=%.3f rate=%.2f sw=%x w=%.2f air=%d dt=%.1f/%.1f side=%.0f face=%.0f you: v=%.2f loop=%.3f rate=%.2f face=%.0f\n",
+            lonk_plat_log("[survey] trace: f=%llu %s gait=%d v=%.2f want=%.2f anchor=%.2f,%.2f,%.2f actor=%.2f,%.2f,%.2f player=%.2f,%.2f,%.2f loop=%.3f rate=%.2f sw=%x w=%.2f air=%d dt=%.1f/%.1f side=%.0f face=%.0f you: v=%.2f loop=%.3f rate=%.2f face=%.0f\n",
                     (unsigned long long)frame, lonk_names[lonk_kind], lonk_gait, lonk_speed, lonk_v, a[0], ground, a[2], was[0], was[1], was[2], p[0], p[1], p[2], loop, lonk_rate,
                     switches >> 16, w, lonk_air, lonk_dt * 1000, lonk_dt_wall * 1000, lonk_buddy_side,
                     atan2f(face[0], face[1]) * 57.3f, player_speed, p_loop, p_rate, atan2f(fx, fz) * 57.3f);   /* faces: degrees, 0 = +z */
         }
-#if defined(TOTK_GAME_V143)
+#if defined(TOTK_GAME_V143) && !defined(LONK_TARGET_GUEST)
         if (lonk_trace && i == 0) {   /* raw, every frame, to lonk_trace.bin next to the log: his body animation slot and his model */
             static FILE *bin;
             if (!bin) {
@@ -4753,6 +4772,9 @@ static void step_pose_and_transform(struct step_ctx *ctx) {
             static int pop_gait = -1, pop_wait, pop_into;
             static uint32_t pop_owner;
             static uintptr_t pop_model;
+#ifdef LONK_TARGET_GUEST
+            GUEST_CACHE(pop_model);
+#endif
             static float pop_rel[2][3]; static uint64_t pop_rel_at[2];
             float wb[3], ap[3], cl[3]; int from;
             if (pop_owner!=edge.id || pop_rel_at[1]+1!=frame) {
@@ -4874,6 +4896,9 @@ static void step_pose_and_transform(struct step_ctx *ctx) {
            set-transform, 0x2ba758, didn't put him where asked: he stood on a boulder metres away.) */
         /* First placement after load or slot replacement sets the baseline. */
         static struct { uint32_t id; float x, z; } placed[STALK_MAX];
+#ifdef LONK_TARGET_GUEST
+        GUEST_CACHE(placed);
+#endif
         int jumped = placed[i].id && placed[i].id == stalker_id[i] &&
                      hypotf(a[0] - placed[i].x, a[2] - placed[i].z) > 1.0f;
         placed[i].id = stalker_id[i];
@@ -5155,3 +5180,36 @@ stop:
     return 0;
 }
 #endif
+
+/* The photo reaction and duel camera share the recorder's camera lookup. */
+static uintptr_t obs_cam_actor, obs_cam_vt;
+static uint64_t obs_cam_checked_ns, obs_cam_looked_ns;
+static void obs_cam_find(uintptr_t player) {
+    uintptr_t root = fuse_root(player + 0x390), stack[256]; unsigned sp = 0, seen = 0;
+    if (root) stack[sp++] = root;
+    while (sp && seen < 30000) {
+        uintptr_t nd = stack[--sp]; seen++;
+        uintptr_t c0 = fuse_node_ok(read_ptr(nd)), c1 = fuse_node_ok(read_ptr(nd + 8));
+        if (c0 && sp < 255) stack[sp++] = c0;
+        if (c1 && sp < 255) stack[sp++] = c1;
+        char nm[64];
+        if (actor_name_at(nd - 0x390, nm) && !strcmp(nm, "PlayerCamera")) { obs_cam_actor = nd - 0x390; obs_cam_vt = 0; lonk_plat_log("[obs] camera: PlayerCamera %#llx\n", (unsigned long long)obs_cam_actor); return; }
+    }
+}
+static int lonk_read_camera(uintptr_t player, uint64_t now, float c[9]) {
+    if (obs_cam_actor && now - obs_cam_checked_ns > 1000000000ull) {
+        char nm[64]; obs_cam_checked_ns = now;
+        if (!actor_name_at(obs_cam_actor, nm) || strcmp(nm, "PlayerCamera")) obs_cam_actor = obs_cam_vt = 0;
+    }
+    if (!obs_cam_actor && now - obs_cam_looked_ns > 5000000000ull) { obs_cam_looked_ns = now; obs_cam_find(player); }
+    uintptr_t owner = obs_cam_actor ? read_ptr(obs_cam_actor + 0x578) : 0;
+    uintptr_t cam = owner ? read_ptr(owner + 0x200) : 0;
+    uintptr_t vt = cam ? read_ptr(cam) : 0;
+    if (!vt || (obs_cam_vt && vt != obs_cam_vt)) {
+        obs_cam_actor = obs_cam_vt = 0;
+        return 0;
+    }
+    if (!read_mem(cam + 0x38, c, 9 * sizeof *c) || !valid_xyz(c) || !valid_xyz(c + 3)) return 0;
+    obs_cam_vt = vt;
+    return 1;
+}

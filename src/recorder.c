@@ -187,10 +187,10 @@ static void mark_start(const char *why, const char *note) {
 }
 static void mark_continue(void) {
     if (!mark_file) return;
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t t0 = lonk_plat_time_ns();
     const struct rec_frame *last = &mark_buf[mark_n - 1];
     static const char *const ways[] = {"still", "up", "down", "left", "right"};
-    while (mark_at < mark_n && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < 2000000) {
+    while (mark_at < mark_n && lonk_plat_time_ns() - t0 < 2000000) {
         struct rec_frame *r = &mark_buf[mark_at];
         char line[3000];
         int len = snprintf(line, sizeof line, "f=%llu t=%.3f |", (unsigned long long)r->frame, -(double)(last->ns - r->ns) / 1e9);
@@ -253,7 +253,7 @@ static void mark_continue(void) {
         }
         mark_at++;
     }
-    mark_spent_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    mark_spent_ns += lonk_plat_time_ns() - t0;
     if (mark_at >= mark_n) {
         fclose(mark_file); mark_file = NULL;
         fprintf(stderr, "[mark] wrote %s: %u frames, %.1f s (%.0f ms of work)\n", mark_path, mark_n, (last->ns - mark_buf[0].ns) / 1e9, mark_spent_ns / 1e6);
@@ -599,37 +599,6 @@ static uint64_t obs_synth_button(unsigned code) {   /* (the input file's keys, a
                     case 12: return 64; case 14: return 128; case 58: return 256; case 56: return 512; case 36: return 1024; case 48: case 53: return 2048;
                     case 3: return 4096; case 17: return 8192; case 4: return 16384; case 5: return 32768; default: return 0; }
 }
-static uintptr_t obs_cam_actor, obs_cam_vt;
-static uint64_t obs_cam_checked_ns, obs_cam_looked_ns;
-static void obs_cam_find(uintptr_t player) {
-    uintptr_t root = fuse_root(player + 0x390), stack[256]; unsigned sp = 0, seen = 0;
-    if (root) stack[sp++] = root;
-    while (sp && seen < 30000) {
-        uintptr_t nd = stack[--sp]; seen++;
-        uintptr_t c0 = fuse_node_ok(read_ptr(nd)), c1 = fuse_node_ok(read_ptr(nd + 8));
-        if (c0 && sp < 255) stack[sp++] = c0;
-        if (c1 && sp < 255) stack[sp++] = c1;
-        char nm[64];
-        if (actor_name_at(nd - 0x390, nm) && !strcmp(nm, "PlayerCamera")) { obs_cam_actor = nd - 0x390; obs_cam_vt = 0; fprintf(stderr, "[obs] camera: PlayerCamera %#llx\n", (unsigned long long)obs_cam_actor); return; }
-    }
-}
-static int lonk_read_camera(uintptr_t player, uint64_t now, float c[9]) {
-    if (obs_cam_actor && now - obs_cam_checked_ns > 1000000000ull) {
-        char nm[64]; obs_cam_checked_ns = now;
-        if (!actor_name_at(obs_cam_actor, nm) || strcmp(nm, "PlayerCamera")) obs_cam_actor = obs_cam_vt = 0;
-    }
-    if (!obs_cam_actor && now - obs_cam_looked_ns > 5000000000ull) { obs_cam_looked_ns = now; obs_cam_find(player); }
-    uintptr_t owner = obs_cam_actor ? read_ptr(obs_cam_actor + 0x578) : 0;
-    uintptr_t cam = owner ? read_ptr(owner + 0x200) : 0;
-    uintptr_t vt = cam ? read_ptr(cam) : 0;
-    if (!vt || (obs_cam_vt && vt != obs_cam_vt)) {
-        obs_cam_actor = obs_cam_vt = 0;
-        return 0;
-    }
-    if (!read_mem(cam + 0x38, c, 9 * sizeof *c) || !valid_xyz(c) || !valid_xyz(c + 3)) return 0;
-    obs_cam_vt = vt;
-    return 1;
-}
 static void obs_side_take(struct rec_frame *r, uintptr_t player, uintptr_t him) {
     obs_in_look();
     if (obs_in.user_keys) for (int k = 0; k < 128; k++) if (obs_in.user_keys[k]) {
@@ -764,7 +733,7 @@ static void obs_scan_step(const struct rec_frame *r) {
         if (obs_scan_busy && !sc->why) obs_scan_busy = 0;   /* discard a partial automatic scan */
         if (!obs_scan_busy && !obs_scan_wants) return;
     }
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t t0 = lonk_plat_time_ns();
     if (!obs_scan_busy) {
         int who = -1, why = 0;
         if (obs_scan_wants) { who = obs_scan_want[0][0]; why = obs_scan_want[0][1]; obs_scan_wants--; memmove(obs_scan_want[0], obs_scan_want[1], sizeof obs_scan_want[0] * (size_t)obs_scan_wants); }
@@ -783,7 +752,7 @@ static void obs_scan_step(const struct rec_frame *r) {
         obs_scan_busy = 1;
     }
     const float half = (OBS_SCAN_N - 1) / 2.0f * OBS_SCAN_STEP, top = sc->c[1] + 12.0f, bottom = sc->c[1] - 6.0f;
-    while (sc->next < OBS_SCAN_N * OBS_SCAN_N && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < 600000) {
+    while (sc->next < OBS_SCAN_N * OBS_SCAN_N && lonk_plat_time_ns() - t0 < 600000) {
         int ix = sc->next / OBS_SCAN_N, iz = sc->next % OBS_SCAN_N;
         float x = sc->c[0] - half + ix * OBS_SCAN_STEP, z = sc->c[2] - half + iz * OBS_SCAN_STEP;
         float hs[2 * OBS_SCAN_MAX]; uint8_t un[2 * OBS_SCAN_MAX], ly[2 * OBS_SCAN_MAX]; int cnt = 0;
@@ -863,7 +832,7 @@ static void obs_event_push(uint16_t type, uint64_t frame, const char *text) {
     unsigned w = atomic_load(&obs_ev_w);
     if (w - atomic_load(&obs_ev_r) >= OBS_EVENTS) { atomic_fetch_add(&obs_dropped, 1); return; }
     struct obs_event *e = &obs_ev[w % OBS_EVENTS];
-    e->frame = frame; e->ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); e->type = type;
+    e->frame = frame; e->ns = lonk_plat_time_ns(); e->type = type;
     snprintf(e->text, sizeof e->text, "%s", text);
     atomic_store(&obs_ev_w, w + 1);
 }
@@ -885,7 +854,7 @@ static int obs_write_rec(int fd, uint16_t type, const void *data, uint32_t len, 
 static int obs_layout_text(char *t, size_t size) {
     struct timespec wall; clock_gettime(CLOCK_REALTIME, &wall);
     int n = snprintf(t, size, "version 1\nframe_size %zu\nbody_parts %d\nclock %lld.%09ld %llu\n", sizeof(struct rec_frame), BODY_PARTS,
-                     (long long)wall.tv_sec, wall.tv_nsec, (unsigned long long)clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+                     (long long)wall.tv_sec, wall.tv_nsec, (unsigned long long)lonk_plat_time_ns());
 #define OBS_F(name, ty, cnt) n += snprintf(t + n, size - n, "field %s %s %d %zu\n", #name, ty, (int)(cnt), offsetof(struct rec_frame, name));
     OBS_F(frame, "Q", 1) OBS_F(ns, "Q", 1) OBS_F(you, "f", 3) OBS_F(him, "f", 3) OBS_F(yface, "f", 2) OBS_F(hface, "f", 2) OBS_F(anchor, "f", 3)
     OBS_F(loop, "f", 1) OBS_F(clock, "f", 1) OBS_F(rate, "f", 1) OBS_F(v, "f", 1) OBS_F(climb_vy, "f", 1) OBS_F(side_v, "f", 1) OBS_F(gap, "f", 1)
@@ -930,7 +899,7 @@ static size_t obs_near_take(uint8_t *out, size_t size) {
     memcpy(at, obs_near_at, sizeof at);
     pthread_mutex_unlock(&obs_near_lock);
     if (!player) return 0;
-    uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t ns = lonk_plat_time_ns();
     memcpy(out, &frame, 8); memcpy(out + 8, &ns, 8);
     size_t len = 16;
     uintptr_t root = fuse_root(player + 0x390), stack[256]; unsigned sp = 0, seen = 0;
@@ -990,8 +959,8 @@ static void *obs_writer(void *unused) {
             else obs_write_rec(fd, OBS_REC_SCAN, o->data, (uint32_t)o->len, 1);
             atomic_store(&obs_scan_r, sr + 1);
         }
-        if (!stopping && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - near_ns > 1000000000ull) {
-            near_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (!stopping && lonk_plat_time_ns() - near_ns > 1000000000ull) {
+            near_ns = lonk_plat_time_ns();
             static uint8_t nb[32768], nz[32768 + 1024];
             size_t nl = obs_near_take(nb, sizeof nb);
             size_t zl = nl > 16 ? encode(nz, sizeof nz, nb, nl, NULL, 0x205) : 0;
@@ -999,7 +968,7 @@ static void *obs_writer(void *unused) {
         }
         unsigned r = atomic_load(&obs_r), w = atomic_load(&obs_w);
         /* (a full block, or what's there every ~2 s, or all of it when stopping) */
-        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t now = lonk_plat_time_ns();
         while (w - r >= OBS_BLOCK || (w != r && (now - last_flush > 2000000000ull || stopping))) {
             unsigned cnt = w - r < OBS_BLOCK ? w - r : OBS_BLOCK;
             unsigned nsim = 0;
@@ -1202,7 +1171,7 @@ static void obs_push(const struct rec_frame *r, uintptr_t player) {   /* (the ga
     atomic_store(&obs_w, w + 1);
 }
 static void rec_take(uintptr_t player, uint64_t frame) {
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t t0 = lonk_plat_time_ns();
     uintptr_t him = 0;
     int bodies = 0;
     for (unsigned i = 0; i < stalker_count; i++) if (is_lonk_name(stalkers[i].name)) { him = stalkers[i].actor; bodies++; }
@@ -1303,7 +1272,7 @@ static void rec_take(uintptr_t player, uint64_t frame) {
     if (rec_count < REC_FRAMES) rec_count++;
     if (!alarms_off) alarm_check(r, q);
     if (observe) obs_push(r, player);
-    rec_spent_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; rec_spent_n++;
+    rec_spent_ns += lonk_plat_time_ns() - t0; rec_spent_n++;
     if (!alarm_stats_ns) alarm_stats_ns = t0;
     if (t0 - alarm_stats_ns >= 60000000000ull) {   /* a line a minute: how often each test went off, on him and on you */
         char line[1200];

@@ -1,0 +1,72 @@
+--- a/source/lib/init/init.cpp
++++ b/source/lib/init/init.cpp
+@@ -46,7 +46,8 @@
+         #ifdef EXL_USE_FAKEHEAP
+         __init_heap();
+         #endif
+-        exl_init();
++        /* Lonk discovers main independently after constructors. Do not run
++           ordinal discovery, name logging, relocation or the eager patcher. */
+         __init_array();
+         exl_main(NULL, NULL);
+     }
+--- a/source/lib/init/crt0.s
++++ b/source/lib/init/crt0.s
+@@ -20,0 +21 @@
++    .word __sdk_version - __module_start
+@@ -87,0 +89,9 @@
++__ro_header:
++    .word 1
++    .word __nx_mod0 - __ro_header
++    .word __sdk_version - __ro_header
++__name_start:
++    .word 0
++    .word 4
++    .ascii "Lonk"
++__name_end:
+@@ -95 +105,9 @@
+-    .word  exl_nx_module_runtime    - __nx_mod0
+\ No newline at end of file
++    .word  __loader_storage         - __nx_mod0
++    .word  __relro_start            - __nx_mod0
++    .word  __relro_end              - __nx_mod0
++    .word  __name_start             - __nx_mod0
++    .word  __name_end               - __nx_mod0
++    .word  __id_start               - __nx_mod0
++    .word  __id_end                 - __nx_mod0
++__sdk_version:
++    .word 20, 5, 22
+--- a/misc/link.ld
++++ b/misc/link.ld
+@@ -34,2 +34,2 @@
+-  /* App name */
+-  .module_name : { KEEP (*(.nx-module-name)) } :rodata
++  /* SDK 20 v1 header, name, extended MOD0 and SDK triple. */
++  .module_name : { KEEP (*(.rodata.mod0)) } :rodata
+@@ -77 +77,5 @@
+-  .note.gnu.build-id : { *(.note.gnu.build-id) } :rodata
++  .note.gnu.build-id : {
++    HIDDEN(__id_start = .);
++    KEEP (*(.note.gnu.build-id))
++    HIDDEN(__id_end = .);
++  } :rodata
+@@ -82,4 +86 @@
+-  /* App data */
+-  .data : {
+-    *(.data .data.*)
+-  } :data
++  HIDDEN(__relro_start = .);
+@@ -135,0 +137,4 @@
++  . = ALIGN(0x1000);
++  HIDDEN(__relro_end = .);
++  .data : { *(.data .data.*) } :data
++
+@@ -157,0 +163,3 @@
++    /* Dedicated loader storage, independent of the legacy C++ ModuleObject. */
++    HIDDEN(__loader_storage = .);
++    . += 0x200;
+--- a/misc/specs/module.specs
++++ b/misc/specs/module.specs
+@@ -4 +4 @@
+-%(old_link) -T ../misc/link.ld --shared --export-dynamic -z nodynamic-undefined-weak --gc-sections --build-id=sha1 --nx-module-name -init=exl_module_init --exclude-libs=ALL
++%(old_link) -T ../misc/link.ld --shared --export-dynamic -z nodynamic-undefined-weak --gc-sections --build-id=sha1 -z now -init=exl_module_init --exclude-libs=ALL

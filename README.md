@@ -250,7 +250,21 @@ git -C ../MacNativeGames apply --check --reverse ../lonk/patches/lonk.patch
 git diff --check
 ```
 
+## Experimental Switch and emulator port (source only)
+
+The portable guest core ([lonk_guest_core.c](src/lonk_guest_core.c), [lonk_platform.h](src/lonk_platform.h)),
+pure-Python standalone RomFS builder ([make_mod.py](mod/make_mod.py), [asb_edit.py](mod/asb_edit.py)),
+offline patcher ([lonk_patcher.py](tools/lonk_patcher.py)), and Switch ExeFS diagnostic harness
+([switch/README.md](switch/README.md)) are in early development for Windows, Linux, Steam Deck,
+macOS emulators, and modded Switch setups running TOTK 1.4.3.
+
+Only the no-hook boot canary and observe-only diagnostic profiles are wired so far; live emulator
+and Switch boot and gameplay remain unverified. Start with the canary build in
+[switch/README.md](switch/README.md) before testing observation hooks.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). The patch modifies MacNativeGames, which is also MIT
-(Copyright (c) 2026 MacNativeGames contributors), see [NOTICE](NOTICE).
+(Copyright (c) 2026 MacNativeGames contributors), see [NOTICE](NOTICE). Any Switch binary linked
+against upstream `exlaunch` is covered by GPLv2, see [switch/LICENSE-EXLAUNCH.md](switch/LICENSE-EXLAUNCH.md)
+(the C core in [src/](src/) remains MIT).

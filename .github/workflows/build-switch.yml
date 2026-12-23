@@ -1,0 +1,60 @@
+name: Build Switch module
+on:
+  push:
+    paths: ['switch/**', 'src/**', '.github/workflows/build-switch.yml']
+  pull_request:
+    paths: ['switch/**', 'src/**', '.github/workflows/build-switch.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run offline ASan and UBSan checks
+        run: make -C switch test
+      - name: Check guest C11 syntax, exports and BSS
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=(-std=c11 -DLONK_TARGET_GUEST -DTOTK_GAME_V143 -DLONK_GUEST_ALLOW_ACTIVE=0)
+          clang "${flags[@]}" -fsyntax-only src/lonk_guest_core.c
+          clang "${flags[@]}" -O2 -c src/lonk_guest_core.c -o "$RUNNER_TEMP/guest.o"
+          nm -g --defined-only "$RUNNER_TEMP/guest.o" > "$RUNNER_TEMP/guest.sym"
+          for sym in init set_config reset_world observe_tick tick status_line; do
+            grep -Eq " T lonk_guest_${sym}$" "$RUNNER_TEMP/guest.sym"
+          done
+          size "$RUNNER_TEMP/guest.o"
+          size "$RUNNER_TEMP/guest.o" | awk 'NR==2 {ok=($3>0 && $3<=262144)} END {exit !ok}'
+      - name: Check linked NSO payloads, BSS, DT_INIT, NPDM and profile manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for profile in canary observe observe-2dabb8; do
+            LONK_SOURCE_BUNDLE=1 LONK_PROFILE="$profile" ./switch/build_docker.sh
+            test "$(head -c 4 switch/out/exefs/subsdk9)" = NSO0
+            python3 switch/npdm/verify.py check "$profile" switch/out/exefs/main.npdm
+            test -s switch/out/exefs/lonk_exefs_manifest.json
+            python3 switch/tests/verify_module.py --profile "$profile" --check-manifest switch/out/exefs
+            mkdir -p "switch/out/$profile"
+            mv switch/out/exefs "switch/out/$profile/"
+          done
+      - name: Bundle corresponding Lonk source and build scripts
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          git archive --format=tar.gz --prefix=lonk/ HEAD -- src switch LICENSE .github/workflows/build-switch.yml > switch/out/lonk.tar.gz
+          for file in COPYING LICENSE-EXLAUNCH.md lonk.tar.gz exlaunch.tar.gz; do
+            test -s "switch/out/$file"
+          done
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: Lonk-Switch-ExeFS
+          path: switch/out/
+          if-no-files-found: error

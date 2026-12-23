@@ -1,3 +1,4 @@
+#ifndef LONK_TARGET_GUEST
 /* Saturate the cursor at capacity on truncation or a formatting error. */
 static size_t log_append(char *buf, size_t cap, size_t at, const char *fmt, ...) {
     if (at >= cap) return cap;
@@ -9,6 +10,7 @@ static size_t log_append(char *buf, size_t cap, size_t at, const char *fmt, ...)
     return n < 0 || (size_t)n >= cap - at ? cap : at + (size_t)n;
 }
 
+#endif
 /* The player's WaterDiveJump rises ~1.5 m in 0.33 s. Test the landing, not the shore
    below takeoff. No second launch when he brushes a slope on the way down. */
 #define LONK_DIVE_UP 9.8f
@@ -38,6 +40,7 @@ static int dive_path(const float a[3], float fx, float fz, float vel[2]) {
     }
     return 0;
 }
+#ifndef LONK_TARGET_GUEST
 static int obs_peek(int n, char **tok, uintptr_t player, uintptr_t pouch) {
     if (n == 3 && !strcmp(tok[0], "rayflags")) {   /* "rayflags <offset> <u32>": written into the query before each cast (offset 0 = none) */
         obs_poke_off = (uint32_t)strtoul(tok[1], NULL, 0); obs_poke_val = (uint32_t)strtoul(tok[2], NULL, 0);
@@ -147,7 +150,7 @@ static int obs_peek(int n, char **tok, uintptr_t player, uintptr_t pouch) {
     if (strcmp(tok[1], "abs") && (!who || !read_mem(who + ACTOR_POS, at, sizeof at) || !valid_xyz(at))) { fprintf(stderr, "[obs] no %s\n", tok[1]); return 1; }
     if (!strcmp(tok[0], "near") && (n == 2 || n == 3)) {   /* "near <you|him> [r]": every actor in the game's actor tree (all actors, by creation number, node at actor+0x390) within r m */
         float r = n == 3 ? strtof(tok[2], NULL) : 20;
-        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t t0 = lonk_plat_time_ns();
         uintptr_t root = fuse_root(who + 0x390), stack[256]; unsigned sp = 0, seen = 0, shown = 0, named = 0;
         if (root) stack[sp++] = root;
         char line[1600]; int len = snprintf(line, sizeof line, "[obs] near:");
@@ -170,7 +173,7 @@ static int obs_peek(int n, char **tok, uintptr_t player, uintptr_t pouch) {
             if (n == 3 && strstr(nm, "Camera")) fprintf(stderr, "[obs] near: %s at %#llx\n", nm, (unsigned long long)a);
         }
         if (nf) fclose(nf);
-        fprintf(stderr, "%s\n[obs] near: %u nodes, %u named actors, %u within %.0f m, %.2f ms\n", line, seen, named, shown, r, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
+        fprintf(stderr, "%s\n[obs] near: %u nodes, %u named actors, %u within %.0f m, %.2f ms\n", line, seen, named, shown, r, (lonk_plat_time_ns() - t0) / 1e6);
         return 1;
     }
     if (!strcmp(tok[0], "ray") && n == 8) {
@@ -216,7 +219,7 @@ static int obs_peek(int n, char **tok, uintptr_t player, uintptr_t pouch) {
         snprintf(path, sizeof path, "%s/Library/Logs/MacNativeGames/obs_scan.txt", home ? home : "/tmp");
         FILE *f = fopen(path, "w"); if (!f) return 1;
         fprintf(f, "# at %.3f %.3f %.3f r %.2f step %.2f top %.2f bottom %.2f\n", at[0], at[1], at[2], r, st, top - at[1], bottom - at[1]);
-        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); unsigned casts = 0, hits = 0;
+        uint64_t t0 = lonk_plat_time_ns(); unsigned casts = 0, hits = 0;
         for (float dx = -r; dx <= r + 1e-3f; dx += st) for (float dz = -r; dz <= r + 1e-3f; dz += st) for (int dir = 0; dir < 2; dir++) {
             /* tops: down from the top, faces turned up (toward the ray); undersides: up from the bottom, faces turned down */
             float x = at[0] + dx, z = at[2] + dz, y = dir ? bottom : top;
@@ -232,7 +235,7 @@ static int obs_peek(int n, char **tok, uintptr_t player, uintptr_t pouch) {
             obs_faces = 0;
         }
         fclose(f);
-        fprintf(stderr, "[obs] scan: %u casts, %u hits, %.1f ms -> %s\n", casts, hits, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6, path);
+        fprintf(stderr, "[obs] scan: %u casts, %u hits, %.1f ms -> %s\n", casts, hits, (lonk_plat_time_ns() - t0) / 1e6, path);
         return 1;
     }
     fprintf(stderr, "[obs] peek: ray <you|him> sx sy sz ex ey ez | column <you|him> dx dz top bottom | scan <you|him> r step top bottom\n");
@@ -598,6 +601,7 @@ static void peek_run(uintptr_t player) {
         fprintf(stderr, "%s\n", line);
     }
 }
+#endif
 /* An actor's animation state: as = [[[[actor+0x228]+0x40]+0x18]+0x18], 0 if any step is null. u32 as+0x130 state,
    u32 as+0x18 slots (pointers 0x48 apart at [as+0x20]), a slot's command name at [slot+0x10], its rate at slot+0xd0.
    PouchPlayer's slot 0 is the face, 1 the body, 2 the skin colour. */
@@ -610,12 +614,12 @@ static uintptr_t anim_state(uintptr_t actor) {
 static void anim_log(const char *who, uintptr_t actor) {
     uintptr_t as = anim_state(actor);
     uint32_t a24 = 0, a28 = 0; read_mem(actor + 0x24, &a24, 4); read_mem(actor + 0x28, &a28, 4);
-    if (!as) { fprintf(stderr, "[survey] anim %s: actor=%#llx +24=%u +28=%#x no animation state\n", who, (unsigned long long)actor, a24, a28); return; }
+    if (!as) { lonk_plat_log("[survey] anim %s: actor=%#llx +24=%u +28=%#x no animation state\n", who, (unsigned long long)actor, a24, a28); return; }
     uint32_t state = 0, slots = 0; read_mem(as + 0x130, &state, 4); read_mem(as + 0x18, &slots, 4);
     uintptr_t slot0 = read_ptr(read_ptr(as + 0x20));
     char cmd[64] = {0}; float rate = NAN;
     if (slot0) { read_mem(read_ptr(slot0 + 0x10), cmd, sizeof cmd - 1); read_mem(slot0 + 0xd0, &rate, 4); }
-    fprintf(stderr, "[survey] anim %s: actor=%#llx +24=%u +28=%#x as=%#llx state=%u slots=%u slot0=%#llx cmd=\"%s\" rate=%g\n", who,
+    lonk_plat_log("[survey] anim %s: actor=%#llx +24=%u +28=%#x as=%#llx state=%u slots=%u slot0=%#llx cmd=\"%s\" rate=%g\n", who,
             (unsigned long long)actor, a24, a28, (unsigned long long)as, state, slots, (unsigned long long)slot0, cmd, rate);
 }
 /* The commands an actor's animation slots are playing, joined with '|' (slots at [as+0x20], 0x48 apart, name at +0x10) */
@@ -657,8 +661,8 @@ static int pouch_anim(const char *name, int slot) {
         uintptr_t actor = stalkers[i].actor;
         anim_log("pouch before", actor);
         int ok = anim_command(actor, name, slot);
-        if (ok < 0) { fprintf(stderr, "[survey] pouchanim: no animation chain or function mismatch, not calling\n"); continue; }
-        fprintf(stderr, "[survey] pouchanim: %s (slot %d) -> %d\n", name, slot, ok);
+        if (ok < 0) { lonk_plat_log("[survey] pouchanim: no animation chain or function mismatch, not calling\n"); continue; }
+        lonk_plat_log("[survey] pouchanim: %s (slot %d) -> %d\n", name, slot, ok);
         anim_log("pouch after", actor);
         started += ok;
     }
@@ -980,7 +984,7 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
         uintptr_t setters[4] = {set_int, set_float, set_bool, set_string};
         for (int k = 0; k < 4; k++) if (setters[k] < survey_main || setters[k] >= survey_main + 0x2bb9c00) ok = 0;
         if (!ok) {
-            if (gait != lonk_gait) fprintf(stderr, "[survey] gait: no blackboard setter (as=%#llx)\n", (unsigned long long)as);
+            if (gait != lonk_gait) lonk_plat_log("[survey] gait: no blackboard setter (as=%#llx)\n", (unsigned long long)as);
             continue;
         }
         /* his body: the slot playing PauseMenuWait or UseItem (0 is his face, 2 his skin colour) */
@@ -1165,7 +1169,7 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
             ((void (*)(uintptr_t, const void *, float))set_float)(bb, &t_key, isfinite(lonk_grade_force) ? lonk_grade_force : lonk_grade);
         }
         ((void (*)(uintptr_t, const void *, const char *))set_string)(bb, &k_key, lonk_arm_kind);
-        if (requested_gait != lonk_gait && !waiting) fprintf(stderr, "[survey] gait: %s\n", gait_names[requested_gait]);
+        if (requested_gait != lonk_gait && !waiting) lonk_plat_log("[survey] gait: %s\n", gait_names[requested_gait]);
         /* the rate Link's own tree plays them at (its frame controllers: walk 0.9, run 1.5, sprint 1.75), scaled by how fast he goes
            against Link's own speeds; matching his steps to the ground instead came out at 1.1 to 1.2, which looked a bit
            slow. Everything else at 1, as in the Player's tree (the take-off too: Nml_Wait_Jump has no frame controller) */
@@ -1207,7 +1211,11 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
         if (shown == GAIT_FALL && lonk_dive) rate = 1.85f;
         if (pillion.active && !pillion.dismount && pillion.gear >= 3 && !pillion.curve)
             rate = pillion.gear >= 4 ? 1.40f : 1.20f;
+#ifdef LONK_TARGET_GUEST
+        if (!write_mem(body + 0xd0, &rate, sizeof rate)) return;
+#else
         memcpy((void *)(body + 0xd0), &rate, sizeof rate);
+#endif
         pose_edge(actor,body,frame,shown,!waiting && (!emote_cmd || shown==GAIT_JUMP));
         lonk_rate = rate;
         lonk_body = body; lonk_body_emote = emote_cmd;

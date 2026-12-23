@@ -19,7 +19,7 @@ static const char *const body_names[] = {"hand L", "wrist L", "elbow L", "hand R
 static const char *const leg_bones[12] = {"Leg_1_L", "Knee_L", "Leg_2_L", "Ankle_Assist_L", "Ankle_L", "Toe_L",
                                           "Leg_1_R", "Knee_R", "Leg_2_R", "Ankle_Assist_R", "Ankle_R", "Toe_R"};   /* (each leg: thigh and all below it) */
 static int write_mem(uintptr_t address, const void *in, size_t size) {
-    return address && mach_vm_write(mach_task_self(), address, (vm_offset_t)in, (mach_msg_type_number_t)size) == KERN_SUCCESS;
+    return lonk_plat_write(address, in, size);
 }
 #define BODY_CHEST 14
 static unsigned body_every, body_once;   /* (frames between body lines, 0 off; frames to a line) */
@@ -77,7 +77,7 @@ static void body_track(uintptr_t player, uintptr_t get_model_fn, uint64_t frame)
                 if (at > 0x100000000ull && read_mem(at, pal, sizeof pal)) for (int c = 0; c < 24; c++) sum += pal[c] * (float)(c + 1);
                 len += snprintf(line + len, sizeof line - len, " +%#x=%#llx(%.3f)", q * 8, (unsigned long long)at, sum);
             }
-            fprintf(stderr, "%s\n", line);
+            lonk_plat_log("%s\n", line);
             for (int k = 0; k < 5 && palbuf_left == 5; k++) {   /* (once) each model: its palette's size, and where a copy of its first matrix sits after it */
                 const struct body_model *mk = &body_models[w][k];
                 if (!mk->model) continue;
@@ -95,7 +95,7 @@ static void body_track(uintptr_t player, uintptr_t get_model_fn, uint64_t frame)
                     for (int c = 0; c < 12; c++) d += fabsf(a0[c] - b0[c]);
                     if (d < best) { best = d; best_off = off; }
                 }
-                fprintf(stderr, "[survey] palbuf %s model %d: %u bones, %d blocks (%#x bytes), copy of matrix 0 best at +%#x (off by %.4f)\n", w ? "him" : "you", k, mk->count, top + 1,
+                lonk_plat_log("[survey] palbuf %s model %d: %u bones, %d blocks (%#x bytes), copy of matrix 0 best at +%#x (off by %.4f)\n", w ? "him" : "you", k, mk->count, top + 1,
                         (top + 1) * 0x30, best_off, best);
             }
             /* which 0x30 blocks from the palette on changed since the last frame (1024 of them), as ranges */
@@ -113,7 +113,7 @@ static void body_track(uintptr_t player, uintptr_t get_model_fn, uint64_t frame)
                 if (changed && run < 0) run = b;
                 if (!changed && run >= 0) { if (len < (int)sizeof line - 20) len += snprintf(line + len, sizeof line - len, " %d-%d", run, b - 1); run = -1; }
             }
-            fprintf(stderr, "%s\n", line);
+            lonk_plat_log("%s\n", line);
         }
     }
     uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))get_model_fn;
@@ -635,7 +635,7 @@ static void foot_ik(uintptr_t him, uint64_t frame, int posing) {   /* (posing: a
                 target[side] = dy < -0.35f ? -0.35f : dy > 0.35f ? 0.35f : dy;
                 float nl = sqrtf(gx * gx + 1 + gz * gz);
                 tn[side][0] = -gx / nl; tn[side][1] = 1 / nl; tn[side][2] = -gz / nl;
-                if (fik_ntrace_n < 40 && side == 0) { fik_ntrace_n++; fprintf(stderr, "[fik] f=%llu L dy %+.3f slope %+.2f %+.2f\n", (unsigned long long)frame, dy, gx, gz); }
+                if (fik_ntrace_n < 40 && side == 0) { fik_ntrace_n++; lonk_plat_log("[fik] f=%llu L dy %+.3f slope %+.2f %+.2f\n", (unsigned long long)frame, dy, gx, gz); }
             }
             break;
         }
@@ -690,6 +690,7 @@ static void foot_ik(uintptr_t him, uint64_t frame, int posing) {   /* (posing: a
         }
     }
 }
+#ifndef LONK_TARGET_GUEST
 /* "survey lonk shake on|off": a flicker meter, every frame: both Links' knees, ankles and toes from their waist, how hard
    each jerks (the change of its velocity, cm a frame per frame) and how often it turns back on itself (a flicker goes
    back and forth), and how much the foot IK's own lift jumped. A line every 60 frames, him and you side by side. */
@@ -700,7 +701,9 @@ static int shake_have[2][6];
 static double shake_sum[2][6]; static float shake_max[2][6]; static unsigned shake_flips[2][6], shake_n[2][6], shake_frames;
 static float shake_ik_last[2]; static double shake_ik_sum; static float shake_ik_max; static uint64_t shake_last_frame;
 static unsigned lonk_stat_detour, lonk_stat_boxed;   /* (declared again below, with the steering stats) */
+#endif
 static float lonk_want_off; static int lonk_want_why;   /* (his facing: how far the way he wants to face was from it, degrees; why: 0 the way he goes, 1 you, 2 your way, 3 his enemy) */
+#ifndef LONK_TARGET_GUEST
 struct jerk { float p1[3], p2[3], a1[3]; int have; double sum; float max; unsigned flips, n; };
 static const char *shake_who, *shake_part; static uint64_t shake_f; static unsigned shake_events; static float shake_slope;
 static void shake_event(float al, float pl) {   /* (one hard jerk that went back on itself: say it now, at most 6 a second) */
@@ -709,7 +712,7 @@ static void shake_event(float al, float pl) {   /* (one hard jerk that went back
     last_f = shake_f;
     if (in_s++ >= 6) return;
     shake_events++;
-    fprintf(stderr, "[shake!] f=%llu %s %s jerked %.0f then %.0f back (gait %d, slope %.0f deg, ik lift L %+.2f R %+.2f drop %.2f, climb %d air %d, detours %u boxed %u, wants to face %+.0f off (%d))\n",
+    lonk_plat_log("[shake!] f=%llu %s %s jerked %.0f then %.0f back (gait %d, slope %.0f deg, ik lift L %+.2f R %+.2f drop %.2f, climb %d air %d, detours %u boxed %u, wants to face %+.0f off (%d))\n",
             (unsigned long long)shake_f, shake_who, shake_part, pl, al, lonk_gait, shake_slope, fik_dy[0], fik_dy[1], fik_drop, lonk_climb, lonk_air, lonk_stat_detour, lonk_stat_boxed, lonk_want_off, lonk_want_why);
 }
 static struct jerk shake_root[2][4];   /* (who: root sideways+forward, root up, facing (degrees), drawn waist in the world) */
@@ -792,7 +795,7 @@ static void shake_step(uintptr_t player, uintptr_t him, uint64_t frame, const ch
             len += snprintf(line + len, sizeof line - len, " %s %.1f/%.0f/%u", names[k], shake_n[w][k] ? shake_sum[w][k] / shake_n[w][k] : 0, shake_max[w][k], shake_flips[w][k]);
         len += snprintf(line + len, sizeof line - len, " |");
     }
-    fprintf(stderr, "%s\n", line);
+    lonk_plat_log("%s\n", line);
     memset(shake_sum, 0, sizeof shake_sum); memset(shake_max, 0, sizeof shake_max); memset(shake_flips, 0, sizeof shake_flips); memset(shake_n, 0, sizeof shake_n);
     shake_frames = 0; shake_ik_sum = 0; shake_ik_max = 0;
 }
@@ -838,7 +841,7 @@ static void body_line(int w, const char *who, uintptr_t actor, const float wall_
     char line[2000];
     int len = snprintf(line, sizeof line, "[body] %s %s at %.2f,%.2f,%.2f facing %.2f,%.2f:", who, doing, pos[0], pos[1], pos[2], face[0], face[1]);
     body_text(line, len, sizeof line, pos, face, wall_way, bone, has, from_of);
-    fprintf(stderr, "%s\n", line);
+    lonk_plat_log("%s\n", line);
 }
 static void body_report(uintptr_t player, uint64_t frame) {
     uintptr_t him = 0;
@@ -937,7 +940,7 @@ static void *obs_hunt_main(void *unused) {
     const char *home = getenv("HOME"); char path[PATH_MAX], path2[PATH_MAX];
     snprintf(path, sizeof path, "%s/Library/Logs/MacNativeGames/obs_hunt.txt", home ? home : "/tmp");
     snprintf(path2, sizeof path2, "%s/Library/Logs/MacNativeGames/obs_hunt2.txt", home ? home : "/tmp");
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t t0 = lonk_plat_time_ns();
     unsigned found = 0; unsigned long long scanned = 0;
     if (obs_hunt_mode == 3) {   /* reread: mode word on the first line */
         FILE *in = fopen(path, "r"), *out = fopen(path2, "w");
@@ -1005,7 +1008,7 @@ static void *obs_hunt_main(void *unused) {
     }
     fclose(f);
     fprintf(stderr, "[obs] hunt %s: %u found in %.0f MB, %.1f s -> %s\n", obs_hunt_mode == 1 ? "cam" : obs_hunt_mode == 4 ? "padheld" : "pad", found, scanned / 1048576.0,
-            (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9, path);
+            (lonk_plat_time_ns() - t0) / 1e9, path);
     atomic_store(&obs_hunt_busy, 0);
     return NULL;
 }
@@ -1015,7 +1018,7 @@ static void *obs_hunt_main(void *unused) {
 static uintptr_t *obs_cand; static unsigned obs_cand_n; static uint32_t obs_find_val; static int obs_find_op;
 static void *obs_find_main(void *unused) {
     (void)unused;
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t t0 = lonk_plat_time_ns();
     const unsigned cap = 4u << 20;
     if (!obs_cand) obs_cand = malloc(cap * sizeof *obs_cand);
     if (!obs_cand) { atomic_store(&obs_hunt_busy, 0); return NULL; }
@@ -1059,7 +1062,7 @@ static void *obs_find_main(void *unused) {
         if (f) fclose(f);
     }
     fprintf(stderr, "[obs] hunt %s %x: %u candidates, %.1f s\n", (const char *[]){"find", "keep", "drop", "list"}[obs_find_op], obs_find_val, obs_cand_n,
-            (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9);
+            (lonk_plat_time_ns() - t0) / 1e9);
     atomic_store(&obs_hunt_busy, 0);
     return NULL;
 }
@@ -1158,3 +1161,4 @@ static void obs_rock_point(const float b[3], int *in, float *deep, int *count) {
     obs_faces = 0;
     *deep = isfinite(d) ? d : 0;
 }
+#endif

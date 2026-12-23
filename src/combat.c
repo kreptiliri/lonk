@@ -297,7 +297,7 @@ static void arrow_copy_material(uintptr_t player, uintptr_t arrow, const char *n
         arrow_fuse.copy_id=id;
         int linked = arrow_material(c) == material;
         int visible = linked && arrow_show(player, material);
-        fprintf(stderr, "[survey] arrow: fuse=%s linked=%d world=%d frame=%llu\n",
+        lonk_plat_log("[survey] arrow: fuse=%s linked=%d world=%d frame=%llu\n",
                 actual, linked, visible, (unsigned long long)frame);
     }
     clear(&link);
@@ -441,6 +441,9 @@ static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
 static uint64_t shot_frame;
 static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
     static uintptr_t last_owner, last_shooter;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(last_owner); GUEST_CACHE(last_shooter);
+#endif
     static uint64_t last_frame;
     static uint32_t last_seq;
     static float last_pos[3], last_player[3];
@@ -505,7 +508,7 @@ static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
     if (!wrist)
         for (int i = 0; i < 3; i++) start[i] = pos[i] + (origin[i] - you[i]);
     if (!arrow_clear(start, v, you)) {
-        fprintf(stderr, "[survey] arrow: seq=%u blocked by player\n", seq);
+        lonk_plat_log("[survey] arrow: seq=%u blocked by player\n", seq);
         return;
     }
 
@@ -521,7 +524,7 @@ static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
         char item[64];
         if (material && (material==UINTPTR_MAX || !actor_name_at(material,item) || !arrow_physical(item) ||
             !arrow_blast_clear(item,start,v,speed,you))) {
-            fprintf(stderr, "[survey] arrow: rejected nock seq=%u\n", seq);
+            lonk_plat_log("[survey] arrow: rejected nock seq=%u\n", seq);
             return;
         }
         released_slot=slot;
@@ -533,7 +536,7 @@ static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
     int shown = arrow && arrow != eu_link_actor(slot, 0) && actor_name_at(arrow, name) &&
                 !strcmp(name, "NormalArrow") && arrow_show(player, arrow);
     if (shown) shot_frame=frame;
-    fprintf(stderr, "[survey] arrow: frame=%llu seq=%u slot=%d world=%d wrist=%d speed=%.2f power=%d\n",
+    lonk_plat_log("[survey] arrow: frame=%llu seq=%u slot=%d world=%d wrist=%d speed=%.2f power=%d\n",
             (unsigned long long)frame, seq, index, shown, wrist, speed, power);
 }
 
@@ -615,6 +618,9 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
         uint32_t id;
     } flight;
     static int enemy_shot;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(flight); GUEST_CACHE(enemy_shot);
+#endif
     int ally = coop_active && lonk_kind != LONK_DUEL;
     if (!flight.slot && !release) return;
     uintptr_t him = 0, shooter = 0, source = 0;
@@ -692,7 +698,7 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
         flight.sensor = sh; flight.original = original; flight.id = id;
         enemy_shot = ally;
         layer(sh,BULLET,ally ? 9 : 14);
-        fprintf(stderr,"[survey] %s: arrow frame=%llu layer=%u power=%d\n",ally ? "coop" : "duel",(unsigned long long)frame,ally ? 9u : 14u,power);
+        lonk_plat_log("[survey] %s: arrow frame=%llu layer=%u power=%d\n",ally ? "coop" : "duel",(unsigned long long)frame,ally ? 9u : 14u,power);
         return;
     }
 }
@@ -785,6 +791,9 @@ static int duel_blade_sweep(uintptr_t weapon, const float target[3], const float
 static int duel_blade(uintptr_t owner, const float target[3], const float *shield, float reach,
                       uint64_t frame, int returning, const float *before, int *crossed) {
     static struct { uintptr_t weapon; uint64_t frame; struct blade_sample sample; } last[2];
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(last);
+#endif
     uintptr_t eu = pouch_eu(owner), weapon = eu ? eu_link_actor(eu,0) : 0;
     int same = last[returning].weapon == weapon && last[returning].frame+1 == frame;
     last[returning].weapon = weapon;
@@ -795,6 +804,9 @@ static int duel_blade(uintptr_t owner, const float target[3], const float *shiel
 static int duel_incoming(uintptr_t player, uint64_t frame, const char *cmd, const float a[3],
                          const float *shield, int *arrow, int reset) {
     static struct { uintptr_t actor; uint32_t id; uint64_t frame; float pos[3]; int spent; } flight[64];
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(flight);
+#endif
     static char swing[32];
     static int spent;
     if (reset) { memset(flight, 0, sizeof flight); swing[0] = 0; spent = 0; }
@@ -814,6 +826,9 @@ static int duel_incoming(uintptr_t player, uint64_t frame, const char *cmd, cons
         if (hit) { spent = 1; return hit; }
     }
     static uintptr_t previous;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(previous);
+#endif
     static uint32_t sequence;
     static uint64_t sampled;
     uintptr_t shooter;
@@ -853,7 +868,7 @@ static int duel_incoming(uintptr_t player, uint64_t frame, const char *cmd, cons
                 !read_mem(slot+0xde,state,3) || state[0] != 2 || state[2]) continue;
             int fused = arrow_material(arrow_component(actor)) != 0;
             int retired = arrow_return(shooter,slot);
-            fprintf(stderr,"[survey] duel: shot=%u fused=%d retired=%d frame=%llu\n",
+            lonk_plat_log("[survey] duel: shot=%u fused=%d retired=%d frame=%llu\n",
                     id, fused, retired, (unsigned long long)frame);
             flight[i].spent = 1;
             *arrow = 1;
@@ -900,7 +915,7 @@ static void twin_watch(uintptr_t player, int resumed) {
         if (!now.name[0]) continue;
         twin_equip(equip,eu,pe,slots[k]);
         if (!dress_watch) dress_watch=300;
-        fprintf(stderr,"[survey] twins: copied slot %u %s dye=%x part=%s\n",slots[k],now.name,now.dye,now.part);
+        lonk_plat_log("[survey] twins: copied slot %u %s dye=%x part=%s\n",slots[k],now.name,now.dye,now.part);
     }
     /* Keep expensive tree checks and combat repair on their slow clock. */
     if (slow<60 && !lonk_recopy) return;
@@ -987,7 +1002,7 @@ static void twin_watch(uintptr_t player, int resumed) {
                 if (!dress_watch) dress_watch=300;
             }
         }
-        fprintf(stderr, "[survey] twins: you fused something (%s w%d s%d), so does he\n", fused[0] ? fused : "nothing", flag_w, flag_s);
+        lonk_plat_log("[survey] twins: you fused something (%s w%d s%d), so does he\n", fused[0] ? fused : "nothing", flag_w, flag_s);
         snprintf(seen_names, sizeof seen_names, "%s", fused); seen_w = flag_w; seen_s = flag_s;
     }
 }
@@ -1865,6 +1880,9 @@ static void stalkers_check(void) {
     static const uint32_t w_body[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
     uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_body, 5);
     static KEEP uintptr_t had_model;   /* his body once it's had a model */
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(had_model);
+#endif
     for (unsigned i = 0; i < stalker_count;) {
         uintptr_t actor = stalkers[i].actor;
         int live = stalker_live(i);
@@ -2338,6 +2356,9 @@ static struct {
 
 static int vfx_ready(void) {
     static int checked;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(checked);
+#endif
     if (!checked) {
         checked = 1;
         fx.valid=game_fn(0x481914,(uint32_t[]){0x350002c1,0x79800408,0xb100051f,0x54000061,0x2a1f03e0},5);
@@ -2684,6 +2705,9 @@ static struct {
 } sound;
 static int sound_ready(void) {
     static int checked;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(checked);
+#endif
     if (!checked) {
         checked=1;
         sound.emit=game_fn(0x6d24a4,(uint32_t[]){0xa9bd7bfd,0xa90157f6,0xa9024ff4,0x910003fd,0xaa0303f6},5);
@@ -2765,7 +2789,7 @@ static int sound_key(uintptr_t u, int kind, const char *key) {
             if (spec && matched_id!=spec->id) return 0;
             if (kind==S_VOICE && sfx_ext.calls!=n) {
                 sfx_ext.calls=n;
-                fprintf(stderr,"[survey] sfx: PauseMenuPlayer calls=%u bank_mask=%u\n",n,sfx_ext.bank_mask);
+                lonk_plat_log("[survey] sfx: PauseMenuPlayer calls=%u bank_mask=%u\n",n,sfx_ext.bank_mask);
             }
             return 1;
         }
@@ -2893,6 +2917,9 @@ cancel:
 }
 static void sound_update(uintptr_t player, uint64_t frame) {
     static int loaded;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(loaded);
+#endif
     if (!sound_ready()) return;
     int reset=!loaded || !player || !stalk_left || lonk_paused || sfx.mute || lonk_pose>=0 ||
         frame<sfx.frame || frame>sfx.frame+3 || lonk_teleports!=sfx.teleports;

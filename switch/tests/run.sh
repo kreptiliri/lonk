@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cc=(clang)
+cxx=(clang++)
+if [[ $(uname -s) == Darwin ]]; then
+    cc=(xcrun clang)
+    cxx=(xcrun clang++)
+fi
+flags=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc)
+"${cc[@]}" -std=c11 "${flags[@]}" -DLONK_SWITCH_MOCK_SVC=1 \
+    tests/test_mem.c src/mem_safe.c src/lonk_config.c -o "$tmp/memory"
+"$tmp/memory"
+"${cc[@]}" -std=c11 "${flags[@]}" tests/test_pad.c src/pad_v143.c -o "$tmp/pad"
+"$tmp/pad"
+"${cxx[@]}" -std=c++20 "${flags[@]}" tests/test_image.cpp -o "$tmp/image"
+"$tmp/image"
+"${cc[@]}" -target aarch64-none-elf -c src/probe.s -o "$tmp/probe.o"
+for src in mem_safe pad_v143; do
+    "${cc[@]}" -std=c11 "${flags[@]}" -DLONK_SWITCH_MOCK_SVC=1 -c "src/$src.c" -o "$tmp/$src.o"
+done
+"${cc[@]}" -std=c11 "${flags[@]}" -DLONK_TARGET_GUEST=1 -DLONK_GUEST_ALLOW_ACTIVE=0 \
+    -DTOTK_GAME_V143=1 -c ../src/lonk_guest_core.c -o "$tmp/guest.o"
+for profile in CANARY OBSERVE_2DAB68 OBSERVE_2DABB8; do
+    objs=(tests/test_hook.cpp "$tmp/mem_safe.o")
+    if [[ $profile == CANARY ]]; then
+        objs+=("$tmp/guest.o")
+    else
+        objs+=("$tmp/pad_v143.o")
+    fi
+    "${cxx[@]}" -std=c++20 "${flags[@]}" -Itests/stubs -DLONK_SWITCH_MOCK_SVC=1 \
+        -DLONK_GUEST_ALLOW_ACTIVE=0 "-DLONK_PROFILE_$profile=1" \
+        "${objs[@]}" -o "$tmp/hook"
+    "$tmp/hook"
+done
+if [[ $(uname -sm) == "Darwin arm64" ]]; then
+    # Use Mach-O directives for the host. Keep the ELF probe body unchanged.
+    cat tests/test_probe.s > "$tmp/native.s"
+    sed -n '/^lonk_probe:$/,/^lonk_resume:$/p' src/probe.s | sed '/^\./d' >> "$tmp/native.s"
+    echo '    ret' >> "$tmp/native.s"
+    "${cc[@]}" "$tmp/native.s" -o "$tmp/native"
+    "$tmp/native"
+    echo "PASS native arm64 probe stack, LR, GPR, SIMD, NZCV, FPCR and FPSR"
+fi
+for bad in "-DLONK_PROFILE_CANARY -DLONK_PROFILE_OBSERVE_2DAB68" \
+           "-DLONK_PROFILE_OBSERVE_2DAB68 -DLONK_GUEST_ALLOW_ACTIVE=1"; do
+    read -r -a defs <<< "$bad"
+    if "${cxx[@]}" -std=c++20 -Itests/stubs -Isrc -fsyntax-only "${defs[@]}" \
+            src/hook_v143.cpp 2>"$tmp/refusal"; then
+        echo "accepted invalid probe flags: $bad" >&2
+        exit 1
+    fi
+    grep -Eq 'Select exactly one verified Lonk profile|Switch probes must use the observe-only core' "$tmp/refusal"
+done
+echo "PASS compile-time rejection of mixed profiles and active gameplay"
+python3 -B tests/test_module.py
