@@ -286,6 +286,7 @@ static struct ride_state ride;
 static KEEP struct { unsigned kind, owner; } trip_v1;
 static struct flight sail;
 static struct jump_arc arc;
+static int dodge;
 static struct ascent ascent;
 static struct air_draw draw;
 static struct throw_watch watching;
@@ -987,9 +988,10 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     uint32_t id;
     if (!valid_xyz(p) || !read_mem(player + 0x10, &id, sizeof id)) return;
     static struct missed_swing miss;
-    int changed=resume_world || last_player!=player || last_id!=id;
+    int player_changed=last_player!=player || last_id!=id;
+    int changed=resume_world || player_changed;
     if (resume_world) memset(&miss,0,sizeof miss);
-    if (resume_world || last_player != player || last_id != id) {
+    if (changed) {
         resume_world = 0;
         memcpy(last_p, p, sizeof last_p);
         last_player = player;
@@ -1129,7 +1131,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     if (whistle_consumed) bow_cancel();
     float travel_speed=hypotf(pvx,pvz);
     int track=travel_speed>2 && travel_speed<40 && !surf.forced && !surf.request;
-    if (board_step(frame,player,all,p,track?pvx/travel_speed:fx,track?pvz/travel_speed:fz,changed || moved_p>2 || fabsf(bow_dy)>2 || lonk_test_land>0 || escort || travel.sail || travel.ride ||
+    if (board_step(frame,player,all,p,track?pvx/travel_speed:fx,track?pvz/travel_speed:fz,travel_speed,player_changed || moved_p>2 || fabsf(bow_dy)>2 || lonk_test_land>0 || escort || travel.sail || travel.ride ||
                    rv.phase || travel.whistle || ground_mode!=GROUND_TERRAIN)) {
         face[0]=sinf(surf.yaw);
         face[1]=cosf(surf.yaw);
@@ -1281,6 +1283,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         int reverse, reaction, hits, tagged, committed, move, evade, dead;
         struct rival_health health;
         float cooldown, opening, heading[2], travel;
+        float spin_wait, brace, after_burst, last_gap;
         int disengage, heavy, finish, punished;
         unsigned sequence;
         uintptr_t owner, twin;
@@ -1289,6 +1292,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #if defined(TOTK_GAME_V143)
     struct coop_track *foe_track=team.selected;
     float pressure=coop_pressure(a);
+    struct pack_read pack=coop_pack(a);
     static float aid_wait;
     if (!medic || !coop_active || !duel.committed) aid_wait=0;
     else aid_wait+=lonk_dt;
@@ -1530,17 +1534,23 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             duel.clock = duel.travel = duel.opening = 0;
             duel.move=RIVAL_COMBO;
             duel.disengage=duel.finish=0;
+            duel.after_burst=duel.brace=0;
         }
         if (!coop) duel.health = rv.health;
         else {
             duel.health=ally_health;
             duel.health.apples=-1;
             float dy=foe[1]-a[1];
-            int ranged=coop_ranged(foe_track->kind,range_to_foe,dy,team.ranged);
-            team.ranged=!profile->close || fabsf(dy)>1.6f ||
-                        (pressure>3 && (ranged || team.blocked>=.45f));
-            if (!duel.committed && !team.ranged && range_to_foe>2.05f)
-                duel.move=RIVAL_DASH;
+            team.ranged=coop_bow(foe_track->kind,range_to_foe,dy,team.ranged,pressure,team.blocked);
+            duel.spin_wait=fmaxf(0,duel.spin_wait-lonk_dt);
+            duel.after_burst=fmaxf(0,duel.after_burst-lonk_dt);
+            duel.brace=fmaxf(0,duel.brace-lonk_dt);
+            if (!duel.committed && !team.ranged) {
+                int sword=lonk_armed && (!strcmp(lonk_arm_kind,"Sword") || !strcmp(lonk_arm_kind,"Lsword"));
+                if (pack.tight>=2 && sword && !duel.spin_wait) duel.move=RIVAL_SPIN;
+                else if (range_to_foe>2.05f) duel.move=RIVAL_DASH;
+                else if (duel.move!=RIVAL_JUMP) duel.move=RIVAL_COMBO;
+            }
         }
         duel.dead = life == 0 || (duel.dead && life < 0);
         if (!duel.health.max && life > 0) duel.health.hp = duel.health.max = life;
@@ -1568,6 +1578,22 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
            reliable monster damage event. Allow an uncontested combo. */
 #if defined(TOTK_GAME_V143)
         static float crowded;
+        /* Take one defensive beat after a burst. Arm the counter before
+           moving so a blocked escape never strands him in recovery. */
+        int rush=duel.after_burst && pressure<1.8f && duel.last_gap>=1.8f;
+        duel.last_gap=pressure;
+        if (coop && !team.ranged && range_to_foe<4.2f && !duel.committed && !duel.cooldown && !duel.recovery &&
+            !duel.health.retreat && !lonk_air && !lonk_jump && !lonk_falling &&
+            (rush || (pack.tight>=2 && duel.move!=RIVAL_SPIN))) {
+            duel.opening=duel.after_burst=0;
+            duel.clock=ready;
+            pressure_delay=.8f;
+            bow_cancel();
+            if (lonk_shield && !pack.flanked) {
+                duel.brace=.32f;
+                duel.cooldown=1.35f;
+            } else duel.disengage=1;
+        }
         if (!coop || pressure_delay || pressure > 1.55f || duel.recovery || duel.health.retreat ||
             duel.committed || lonk_air || lonk_jump) crowded = 0;
         else if ((crowded += lonk_dt) >= .55f) {
@@ -1582,6 +1608,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             duel.clock = 1.35f;
             bow_cancel();
             lonk_say("[survey] coop: crowded hp=%d frame=%llu\n",duel.health.hp,(unsigned long long)frame);
+        }
+        if (coop && duel.brace) {
+            memcpy(target,a,12);
+            speed=0;
+            break;
         }
         if (coop && crowded>=.30f) {
             bow_cancel();
@@ -1984,7 +2015,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
     /* A dodge keeps its take-off direction, even if you release targeting
        mid-jump. SideStep includes forward jumps: wait for travel to tell. */
-    static int dodge, last_step, was_side;
+    static int last_step, was_side;
     static float dodge_age, lock_left, recover, launch[2];
     int side_step = !strncmp(all, "SideStep|", 9) || !strcmp(all, "SideStep");
     int flip = !strncmp(all, "BackFlip|", 9) || !strcmp(all, "BackFlip");
@@ -2012,11 +2043,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
            links never arm the counter. Commit once to each return. */
         duel.counter = duel.read_charge >= .55f ? .32f : fmaxf(0,duel.counter-lonk_dt);
         if (!duel.recovery && !duel.pressure && !duel.health.retreat && !duel.dead &&
-            !dodge && !recover && grounded_low && !duel_bow && !duel.committed && duel.clock >= ready &&
+            !dodge && !recover && grounded_low && !duel_bow && !duel.committed &&
+            (!coop || (!duel.brace && !duel.disengage)) && duel.clock >= ready &&
             !duel.opening && (!coop || (!team.ranged && range_to_foe>=profile->limit)) &&
-            range_to_foe > .1f && reach < (duel.move == RIVAL_DASH ? 3.05f : 2.05f) &&
+            range_to_foe > .1f && reach < (duel.move == RIVAL_DASH ? 3.05f : coop && duel.move==RIVAL_SPIN ? 2.81f : 2.05f) &&
             !duel.counter && !duel.read_charge && lonk_armed) {
             duel.committed = 1;
+            if (coop && duel.move==RIVAL_SPIN) duel.spin_wait=5.5f;
             duel.finish = 0;
             ++duel.sequence;
             duel.heavy = !strcmp(lonk_arm_kind,"Lsword");
@@ -2035,6 +2068,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             if (!*attack || whiff || !lonk_armed || duel.heavy != !strcmp(lonk_arm_kind,"Lsword")) {
                 attack = "";
                 duel.disengage = !coop && range_to_foe < 3.1f;
+                if (coop) duel.after_burst=.55f;
                 duel.committed = 0;
                 duel.opening = coop ? .16f : duel.move == RIVAL_SPIN ? (duel.heavy ? .9f : .8f) :
                                duel.heavy && whiff ? .65f : .45f;
@@ -2135,6 +2169,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
     int incoming_cut = !coop && (!strncmp(all,"Cut",3) || !strncmp(all,"ChargeAttack",12));
     int reset_hop = duel.disengage && !duel.opening && duel.clock < 1.35f;
+    if (coop) duel.disengage=0;
     int evade = dueling && !duel.opening && !duel.cooldown && !duel.recovery && !duel.health.retreat &&
                 !duel.committed && !duel.dead && !duel_bow && !recover && grounded_low &&
                 ((duel.pressure && range_to_foe < 2.8f) || (incoming_cut && range_to_foe < 3.2f) ||
@@ -2142,8 +2177,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     if (locking && grounded_low && !lonk_emote_left && (evade || test_dodge || (step && step != last_step))) {
         int dir = test_dodge == 3 ? 0 : test_dodge ? test_dodge : flip ? 2 : fabsf(across) > fabsf(along) ? (across > 0 ? 1 : -1) : 0;
         if (evade) {
-            int back = range_to_foe < 1.6f || (reset_hop && duel.reverse) || duel.pressure;
+            int back = coop ? !pack.flanked && range_to_foe<1.6f :
+                       range_to_foe < 1.6f || (reset_hop && duel.reverse) || duel.pressure;
             dir = back ? 2 : (++duel.evade % 2 ? 1 : -1);
+            if (coop && pack.flanked && fabsf(pack.x)+fabsf(pack.z)>.2f)
+                dir=pack.x*(a[2]-foe[2])+pack.z*(foe[0]-a[0])>=0 ? 1 : -1;
             duel.disengage = 0;
             duel.cooldown = 1.65f;
             if (incoming_cut && !duel.pressure) duel.clock = 2.05f;
@@ -3111,7 +3149,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (dodge) { dodge = 0; lonk_jump = 0; }
         special = duel.reaction;
     }
-    team.busy=coop && (duel.committed || volley.elapsed || duel.recovery);
+    if (coop && duel.brace && grounded_low && lonk_shield) special=GAIT_LOCK;
+    team.busy=coop && (duel.committed || volley.elapsed || duel.recovery || duel.brace);
     if (!dueling && combat_mood && !team.quiet && grounded_low && ally_health.retreat==2) special=GAIT_EAT;
     if (dueling && grounded_low && duel.health.retreat == 2) special = GAIT_EAT;
     if (bow && special < 0 && !lonk_emote_left && !dodge && !lonk_climb && !lonk_swim) {
@@ -3644,7 +3683,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
            the next one went back to his take-off clip for a frame: "fall, jump, run" in the log after every jump) */
         if (lonk_air && plunge_time <= 0 && vy == 0 && strcmp(ground_src, "falling")) {
             lonk_air = 0;
-            if (dodge == GAIT_FLIP) recover = .24f;
+            if (dodge == GAIT_FLIP) recover = coop ? .06f : .24f;
             if (dodge) { lonk_v = 0; mv[0] = mv[1] = 0; }
             if (lonk_emote_left && lonk_emote == GAIT_JUMP) lonk_emote_left = 1;
         }
@@ -3938,19 +3977,20 @@ static int board_move(struct surf_state *s,float *a,float dt,float turn) {
     int steps=(int)ceilf(dt*100);
     if (steps<=0) return 0;
     float d=dt/steps;
+    int event=0;
     for (int j=0;j<steps;j++) {
         float *v=s->v,*n=s->up;
         if (!s->airborne) {
             float dot=v[0]*n[0]+v[1]*n[1]+v[2]*n[2];
-            for (int k=0;k<3;k++) v[k]+=(9.81f*d*n[1]-dot)*n[k];
-            v[1]-=9.81f*d;
+            for (int k=0;k<3;k++) v[k]+=(28.5f*d*n[1]-dot)*n[k];
+            v[1]-=28.5f*d;
             float speed=hypotf(hypotf(v[0],v[2]),v[1]);
-            float scale=fminf(24,fmaxf(0,speed-d*(1+.015f*speed*speed)))/fmaxf(speed,.001f);
+            float scale=fminf(24,fmaxf(0,speed-d*(1+.025f*speed*speed)))/fmaxf(speed,.001f);
             float c=cosf(turn*d),b=sinf(turn*d),x=v[0];
             v[0]=scale*(x*c+v[2]*b);
             v[2]=scale*(v[2]*c-x*b);
             v[1]*=scale;
-        } else v[1]-=18*d;
+        } else v[1]-=29*d;
         float q[]={a[0]+d*v[0],a[1]+d*v[1],a[2]+d*v[2]}, hit[3], normal[3], h, water;
         for (int k=0;k<2;k++) {
             float from[]={a[0],a[1]+.48f+.8f*k,a[2]},to[]={q[0],q[1]+.48f+.8f*k,q[2]};
@@ -3974,12 +4014,12 @@ static int board_move(struct surf_state *s,float *a,float dt,float turn) {
                 s->airborne=0;
                 memcpy(n,normal,3*sizeof(float));
                 q[1]=h;
-                if (landed) { memcpy(a,q,sizeof q); return BOARD_LAND; }
+                if (landed) event=BOARD_LAND;
             }
         } else s->airborne=1;
         memcpy(a,q,sizeof q);
     }
-    return 0;
+    return event;
 }
 static int board_owned(const struct surf_state *s,uintptr_t owner,uintptr_t shield,uintptr_t player_shield) {
     return owner && shield && player_shield && shield!=player_shield &&
@@ -3988,7 +4028,8 @@ static int board_owned(const struct surf_state *s,uintptr_t owner,uintptr_t shie
 static int board_command(const char *all) {
     int cmd=0;
     for (int i=0;i<4 && all;i++) {
-        if (!cmd && (slot_is(all,"SurfingOn") || slot_is(all,"SurfingOnFall") || slot_is(all,"SurfingSlide"))) cmd=BOARD_GO;
+        if ((!cmd || cmd==BOARD_LOOP) && (slot_is(all,"SurfingOn") || slot_is(all,"SurfingOnFall"))) cmd=BOARD_ON;
+        if ((!cmd || cmd==BOARD_LOOP) && slot_is(all,"SurfingSlide")) cmd=BOARD_GO;
         if (slot_is(all,"SurfingJump")) cmd=BOARD_JUMP;
         if (slot_is(all,"CutShieldRide")) cmd=BOARD_SPIN;
         if (!cmd && (slot_is(all,"SurfingAir") || slot_is(all,"SurfingLand"))) cmd=BOARD_LOOP;
@@ -4001,21 +4042,34 @@ static int board_command(const char *all) {
     }
     return cmd;
 }
-static int board_step(uint64_t frame,uintptr_t player,const char *all,const float *p,float fx,float fz,int cancel) {
+static void board_pace(struct surf_state *s,float lead,float link_speed,float dt) {
+    float sp=hypotf(hypotf(s->v[0],s->v[2]),s->v[1]);
+    if (s->forced || s->airborne || sp<=.5f || fabsf(lead)<=1) return;
+    float next;
+    if (lead>1) {
+        float cap=fminf(24,fmaxf(10,link_speed+4));
+        if (sp>=cap || (s->up[1]>=.996f && sp>=fminf(18,link_speed+3))) return;
+        next=fminf(cap,sp+dt*fminf(12,(lead-1)*2.2f));
+    } else next=fmaxf(0,sp+dt*fmaxf(-10,(lead+1)*2.5f));
+    for (int k=0;k<3;k++) s->v[k]*=next/sp;
+}
+static int board_step(uint64_t frame,uintptr_t player,const char *all,const float *p,float fx,float fz,
+                      float link_speed,int cancel) {
     int request=surf.request;
     surf.request=0;
     int cmd=board_command(all);
-    if (!cmd) surf.blocked=0;
-    /* An ordinary player jump can precede SurfingOn. Let Lonk finish
-       his own arc, then pick up a continued slide on the ground. */
-    if (!surf.pose && lonk_air && !request) return 0;
-    if (!surf.pose && request<=0 && (cmd!=BOARD_GO || surf.blocked)) return 0;
+    if (!cmd && !surf.pose) surf.blocked=0;
+    int air_entry=cmd==BOARD_ON && lonk_air && !lonk_dive && !lonk_swim && !lonk_climb &&
+                  (dodge==GAIT_HOP_F || dodge==GAIT_HOP_L || dodge==GAIT_HOP_R || (!lonk_falling && vy>0));
+    if (!surf.pose && request<=0 && ((cmd!=BOARD_GO && cmd!=BOARD_ON) || surf.blocked ||
+        (lonk_air && !air_entry))) return 0;
     float *a=lonk_anchor;
     uintptr_t him=0;
     for (unsigned i=0;i<stalker_count;i++) if (!strcmp(stalkers[i].name,"PouchPlayer")) him=stalkers[i].actor;
     uintptr_t eu=him?pouch_eu(him):0,pe=pouch_eu(player);
     uintptr_t shield=eu?eu_link_actor(eu,4):0;
-    if (request<0 && surf.pose && !surf.airborne) {
+    int manual_stop=request<0 && surf.pose && !surf.airborne;
+    if (manual_stop) {
         surf.forced=0;
         cmd=BOARD_OFF;
         request=0;
@@ -4023,21 +4077,27 @@ static int board_step(uint64_t frame,uintptr_t player,const char *all,const floa
     uintptr_t yours=pe?eu_link_actor(pe,4):0;
     uint32_t owner_id=him?fuse_key(him+0x390):0, shield_id=shield?fuse_key(shield+0x390):0;
     uint32_t player_id=yours?fuse_key(yours+0x390):0;
-    if (request<0 || cancel || him==player || eu==pe || !isfinite(a[1]) || !lonk_twin || !survey_force || lonk_kind!=LONK_BUDDY ||
-        lonk_swim || lonk_climb || lonk_air || lonk_pose>=0 || !pe ||
-        !board_owned(&surf,him,shield,yours) || !owner_id || !shield_id || !player_id ||
+    float dist=hypotf(a[0]-p[0],a[2]-p[2]);
+    surf.absent=twin_absent(4) || twin_items[2].waiting ? surf.absent+lonk_dt : 0;
+    if (request<0 || cancel || (surf.pose && surf.blocked) || him==player || eu==pe || !isfinite(a[1]) || !lonk_twin || !survey_force || lonk_kind!=LONK_BUDDY ||
+        lonk_swim || lonk_climb || (!surf.pose && !air_entry && lonk_air) || lonk_pose>=0 || !pe ||
+        !board_owned(&surf,him,shield,yours) || !twin_usable(eu,pe,2) || !owner_id || !shield_id || !player_id ||
         (surf.pose && (surf.owner_id!=owner_id || surf.shield_id!=shield_id || surf.player_id!=player_id)) ||
-        twin_absent(4) || twin_items[2].waiting || coop_active ||
-        hypotf(a[0]-p[0],a[2]-p[2])>50) goto stop;
+        surf.absent>(surf.pose?.85f:0) || coop_active || dist>50) goto stop;
     if (!surf.pose || request>0) {
         float h,n[3];
-        if (!board_floor(a,&h,n) || n[1]<.55f || fabsf(a[1]-h)>.6f) goto stop;
-        a[1]=h;
-        float speed=request>=BOARD_ON?0:request?4.f:fminf(20,fmaxf(7,fmaxf(lonk_v,lonk_pace)));
-        surf=(struct surf_state){.pose=request>=BOARD_ON?request:lonk_v<.1f?BOARD_ON:BOARD_MOVING,.forced=request,
+        int entry=cmd==BOARD_ON && !request && !low_roof(a,2.85f);
+        if ((air_entry && !entry) || !board_floor(a,&h,n) || n[1]<.55f ||
+            fabsf(a[1]-h)>(air_entry?1.8f:.6f)) goto stop;
+        if (!air_entry) a[1]=h;
+        float speed=request>=BOARD_ON?0:request?4.f:fminf(20,fmaxf(entry?7.5f:7,fmaxf(lonk_v,lonk_pace)));
+        float vy0=!entry?0:!air_entry?7.8f:vy>3?fmaxf(vy,7.8f):vy;
+        int start=request>=BOARD_ON?request:cmd==BOARD_ON || request?(lonk_v<.1f?BOARD_ON:BOARD_MOVING):BOARD_GO;
+        surf=(struct surf_state){.pose=start,.forced=request,.entry=entry,.airborne=entry,
             .owner=him,.shield=shield,.owner_id=owner_id,.shield_id=shield_id,.player_id=player_id,
             .yaw=atan2f(fx,fz),.up={n[0],n[1],n[2]},.plane={n[0],n[1],n[2]},
-            .v={fx*speed,0,fz*speed},.writes=fik_writes,.gap=NAN};
+            .v={fx*speed,vy0,fz*speed},.writes=fik_writes,.gap=NAN};
+        if (entry) { lonk_air=dodge=0; arc.gravity=0; }
         lonk_emote_left=0;
         lonk_jump=0;
         contact=drawn_contact=(struct contact_pose){0};
@@ -4047,24 +4107,35 @@ static int board_step(uint64_t frame,uintptr_t player,const char *all,const floa
     surf.age+=dt;
     surf.missing=cmd?0:surf.missing+dt;
     int pose=surf.pose;
+    surf.off_wait=cmd==BOARD_OFF ? surf.off_wait+dt : 0;
+    if (pose==BOARD_OFF && cmd && cmd!=BOARD_OFF && cmd!=BOARD_HIT && surf.previous!=cmd) {
+        pose=BOARD_GO;
+        surf.stall=0;
+    }
     if (surf.forced>=BOARD_ON) {
         if (surf.time>45) { surf.forced=0; pose=BOARD_OFF; }
     } else if (pose==BOARD_OFF || pose==BOARD_HIT) {
-        if (surf.age>(pose==BOARD_OFF?.48f:.65f)) goto stop;
-    } else {
-        float dx=p[0]+fx*3+fz*2.5f*lonk_buddy_side-a[0],dz=p[2]+fz*3-fx*2.5f*lonk_buddy_side-a[2];
-        float lead=dx*fx+dz*fz;
-        if (!surf.forced && lead<0 && !surf.airborne) {
-            float brake=fmaxf(0,1-dt*fminf(3,-lead));
-            for (int k=0;k<3;k++) surf.v[k]*=brake;
-            dx-=fx*lead;
-            dz-=fz*lead;
+        if (surf.age>=(pose==BOARD_OFF?.39f:.65f)) goto stop;
+        if (pose==BOARD_OFF) {
+            float sp=hypotf(hypotf(surf.v[0],surf.v[2]),surf.v[1]);
+            float scale=fmaxf(0,sp-4*dt)/fmaxf(sp,.001f);
+            for (int k=0;k<3;k++) surf.v[k]*=scale;
+            int event=board_move(&surf,a,dt,0);
+            if (event<0) goto stop;
+            if (event==BOARD_HIT) pose=BOARD_HIT;
         }
+    } else {
+        float dx=p[0]+fx+fz*2.4f*lonk_buddy_side-a[0],dz=p[2]+fz-fx*2.4f*lonk_buddy_side-a[2];
+        float lead=dx*fx+dz*fz;
+        board_pace(&surf,lead,link_speed,dt);
+        /* Keep a forward steering target when level with or ahead of Link. */
+        dx+=fx*fmaxf(0,4-lead);
+        dz+=fz*fmaxf(0,4-lead);
         float turn=surf.forced?0:remainderf(atan2f(dx,dz)-surf.yaw,6.2831853f);
         turn=fmaxf(-1.7f,fminf(1.7f,turn*2));
         surf.lean+=(turn-surf.lean)*fminf(1,dt*7);
         if (cmd==BOARD_JUMP && cmd!=surf.previous && !surf.airborne) {
-            surf.v[1]=5;
+            surf.v[1]=7.8f;
             surf.airborne=1;
             pose=BOARD_JUMP;
         }
@@ -4074,10 +4145,13 @@ static int board_step(uint64_t frame,uintptr_t player,const char *all,const floa
         surf.stall=speed<1?surf.stall+dt:0;
         if (event<0 || a[1]<p[1]-20) goto stop;
         if (event==BOARD_HIT || (!surf.forced && cmd==BOARD_HIT)) pose=BOARD_HIT;
-        else if (surf.stall>.6f || (surf.forced?surf.time>5:cmd==BOARD_OFF || surf.missing>.2f)) pose=BOARD_OFF;
+        else if ((surf.stall>.6f && pose!=BOARD_ON && pose!=BOARD_MOVING) ||
+                 (surf.forced ? surf.time>5 : manual_stop ||
+                  (cmd==BOARD_OFF && (link_speed<3 || speed<5 || surf.up[1]>=.985f || surf.off_wait>=.35f)) ||
+                  surf.missing>(speed>6.5f && surf.up[1]<.97f && dist<18?1.10f:.85f))) pose=BOARD_OFF;
         else if (event) pose=event;
         else if (cmd==BOARD_SPIN && surf.previous!=cmd) pose=BOARD_SPIN;
-        else if (pose==surf.pose && surf.age>=(pose==BOARD_ON || pose==BOARD_MOVING?.52f:pose==BOARD_SPIN?1.7f:
+        else if (pose==surf.pose && surf.age>=(pose==BOARD_ON || pose==BOARD_MOVING?.45f:pose==BOARD_SPIN?1.7f:
                  pose==BOARD_JUMP?.32f:pose==BOARD_LAND?.35f:pose==BOARD_FALL?.3f:.1f)) {
             if (surf.airborne) pose=pose==BOARD_LOOP || pose==BOARD_FALL?BOARD_LOOP:BOARD_FALL;
             else if (!surf.forced && lead<-1) pose=BOARD_BRAKE;
@@ -4089,6 +4163,7 @@ static int board_step(uint64_t frame,uintptr_t player,const char *all,const floa
         }
     }
     if (surf.airborne && (pose==BOARD_OFF || pose==BOARD_HIT)) goto stop;
+    if (pose!=BOARD_ON && pose!=BOARD_MOVING) surf.entry=0;
     surf.previous=cmd;
     if (pose!=surf.pose) surf.age=0;
     surf.pose=pose;
@@ -4109,7 +4184,7 @@ static int board_step(uint64_t frame,uintptr_t player,const char *all,const floa
     /* The OFF clip begins crouched, 23 cm lower than Wait. Its first
        sample is visible two updates after the selector switch. */
     if (pose==BOARD_OFF) {
-        lift*=fmaxf(0,1-surf.age/.48f);
+        lift*=fmaxf(0,1-surf.age/.39f);
         if (surf.age>0) lift+=.14f*fmaxf(0,1-(surf.age-dt)/.16f);
     }
     float mat[]={n[1]*z-n[2]*y,n[0],x,a[0], n[2]*x-n[0]*z,n[1],y,a[1]+lift, n[0]*y-n[1]*x,n[2],z,a[2]};
@@ -4125,7 +4200,10 @@ stop:
     if (surf.pose && surf.airborne && !cancel) {
         lonk_air=1; vy=surf.v[1]; lonk_air_vel[0]=surf.v[0]; lonk_air_vel[1]=surf.v[2];
     }
-    surf=(struct surf_state){.blocked=!!cmd,.recover=surf.pose && !cancel && !lonk_air?.25f:0};
+    int dismount=surf.pose && !cancel && !lonk_air;
+    float exit_v=hypotf(surf.v[0],surf.v[2]);
+    if (dismount) lonk_v=fminf(LONK_SPRINT,exit_v);
+    surf=(struct surf_state){.blocked=!!cmd,.restore=!!surf.pose,.recover=dismount && exit_v<3?.25f:0};
     return 0;
 }
 #endif

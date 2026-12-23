@@ -433,6 +433,13 @@ int runtime_survey_command(const char *line) {
         pthread_mutex_unlock(&survey_lock);
         return 1;
     }
+    if (!kind && (used=0,sscanf(line,"survey lonk vfx elemental %15s %n",word,&used))==1 &&
+        used && !line[used] && (!strcmp(word,"on") || !strcmp(word,"off"))) {
+        pthread_mutex_lock(&survey_lock);
+        element.enabled=!strcmp(word,"on");
+        pthread_mutex_unlock(&survey_lock);
+        return 1;
+    }
     if (!strncmp(line,"survey lonk worldlife",21)) {
         char arg[16];
         int request=0;
@@ -468,6 +475,8 @@ int runtime_survey_command(const char *line) {
         pthread_mutex_lock(&survey_lock);
         lonk_say("[survey] lonk: vfx active=%u gait=%d clock=%.1f fired=%d\n",
                  vfx.active, vfx.gait, vfx.clock, vfx.fired);
+        lonk_say("[survey] lonk: elemental=%s key=%s status=%s native=%d owned=%d\n",
+                 element.enabled?"on":"off",element_key[element.kind],element_status,element.native,element.owned);
         pthread_mutex_unlock(&survey_lock);
         return 1;
     }
@@ -808,7 +817,15 @@ void runtime_survey_tick(uint64_t frame) {
        Only discover and mask it here. No equip or gameplay until resume. */
     if (!running && spawn_left && spawn_body && !strcmp(spawn_name,"PouchPlayer") && spawn_find_actor(&(unsigned){0}))
         spawn_watch(frame);
-    if (dress_gate(actor,frame,running) || !running) { sound_update(0,frame); goto done; }
+    gear_frame=frame;
+    if (!nock.arrow && (arrow_fuse.watcher || arrow_fuse.arrow)) arrow_cancel(frame,0);
+    if (dress_gate(actor,frame,running) || !running) {
+        mirror_armed=false;
+        arrow_cancel(frame,0);
+        vfx_update(0,frame);
+        sound_update(0,frame);
+        goto done;
+    }
 #endif
     if (spawn_left) {
         unsigned before = stalker_count;
@@ -878,18 +895,24 @@ void runtime_survey_tick(uint64_t frame) {
     }
     if (dress_left && actor && !--dress_left) dress_run(actor);
     if (sheathe_request && actor) { sheathe_request = 0; lonk_sheathe(); }
-    if (surf.pose && (!stalk_left || !stalker_count || !actor || !lonk_twin)) surf=(struct surf_state){0};
+    if (surf.pose && (!stalk_left || !stalker_count || !actor || !lonk_twin)) surf=(struct surf_state){.restore=1};
     if (!stalk_left && rv.phase) rival_end();
     melee_update(actor, frame);
     vfx_update(actor, frame);
     duel_target(actor, frame);
     duel_camera(actor, !rival_quiet() && lonk_kind==LONK_DUEL ? duel_link.actor : 0, frame);
-    if (actor && stalker_count && !lonk_paused) arrow_update(actor,frame);
-    else if (rival_quiet() || !melee_friendly()) rival_arrow(actor,frame,0);
+    if (actor && stalk_left && stalker_count && !lonk_paused) {
+        arrow_update(actor,frame);
+        if (nock.frame!=frame && (nock.arrow || arrow_fuse.watcher)) arrow_cancel(frame,1);
+    } else {
+        mirror_armed=false;
+        arrow_cancel(frame,0);
+        if (rival_quiet() || !melee_friendly()) rival_arrow(actor,frame,0);
+    }
     sound_update(actor,frame);
     if (!lonk_paused && actor) rv.cleanup=0;
     int recording = !rec_off && stalker_count;
-    if (actor && (body_once || body_every || edge.fading || surf.pose || surf.recover>0 || lonk_climb || sneak_release > 0 || duel_bow || lonk_bow || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
+    if (actor && (body_once || body_every || edge.fading || surf.pose || surf.restore || surf.recover>0 || lonk_climb || sneak_release > 0 || duel_bow || lonk_bow || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
         static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
         uintptr_t gm = (uintptr_t)game_fn(0xba8854, w_model, 5);
         if (gm) body_track(actor, gm, frame);

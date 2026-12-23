@@ -20,6 +20,7 @@ static uintptr_t arrow_pool(uintptr_t owner, uintptr_t *shooter, unsigned *count
     return 0;
 }
 
+static int arrow_fire_ok(uintptr_t shooter,unsigned index);
 static int arrow_request(uintptr_t shooter, unsigned count, int index, const float start[3], const float velocity[3], const float stats[6], int power) {
     static const uint32_t w_init[] = {0xaa0003e8, 0xaa0003e9, 0xb900081f, 0xaa0003ee, 0xb000eeea};
     static const uint32_t w_prep[] = {0xa9bd7bfd, 0xf9000bf5, 0xa9024ff4, 0x910003fd, 0x52832e08};
@@ -35,6 +36,8 @@ static int arrow_request(uintptr_t shooter, unsigned count, int index, const flo
     unsigned char *b = arg.b;
     uint32_t key = ARROW_KEY;
     if (index < 0) {
+        /* A release may only consume the nock prepared during draw. */
+        if (lonk_gait==GAIT_BOW_SHOOT || lonk_gait==GAIT_BOW_AIR_SHOOT) return -1;
         init(b + 16);
         uint32_t any = UINT32_MAX;
         memcpy(b, &key, 4);
@@ -52,7 +55,7 @@ static int arrow_request(uintptr_t shooter, unsigned count, int index, const flo
         b[0x1970] = 1;
         return prepare(shooter, b);
     }
-    if ((unsigned)index >= count) return -1;
+    if ((unsigned)index >= count || !arrow_fire_ok(shooter,index)) return -1;
     init(b);
     memcpy(b, &vt, 8);
     memcpy(b + 0x1928, &key, 4);
@@ -145,11 +148,14 @@ static int arrow_ready(uintptr_t shooter, uintptr_t pool, unsigned count, const 
 }
 
 static bool mirror_armed;
+static uintptr_t released_slot;
+static uint64_t released_frame;
 
 /* The bow's material normally goes through inventory selection. Create
    a separate attachment with a private watcher instead. */
-static struct {
-    uintptr_t watcher, arrow;
+static KEEP struct {
+    uintptr_t watcher, arrow, copy;
+    uint32_t copy_id;
     uint64_t requested;
     char name[64];
 } arrow_fuse;
@@ -160,31 +166,44 @@ static uintptr_t arrow_component(uintptr_t actor) {
     return c && read_ptr(c + 0x18) == actor ? c : 0;
 }
 
+/* Zero is a readable empty nock. A stale ActorLink or a failed read
+   must not pass the autonomous plain-arrow check. */
 static uintptr_t arrow_material(uintptr_t c) {
-    uintptr_t link = c ? read_ptr(c + 0x130) : 0;
-    return link ? eu_link_actor(link - 0x20, 0) : 0;
+    uintptr_t link,handle;
+    if (!c || !read_mem(c+0x130,&link,sizeof link)) return UINTPTR_MAX;
+    if (!link) return 0;
+    if (!read_mem(link+8,&handle,sizeof handle)) return UINTPTR_MAX;
+    if (!handle) {
+        uint32_t id;
+        return read_mem(link+0x10,&id,4) && (!id || id==UINT32_MAX) ? 0 : UINTPTR_MAX;
+    }
+    uintptr_t actor=eu_link_actor(link-0x20,0);
+    return actor ? actor : UINTPTR_MAX;
 }
 
 /* Only mirror the live material link on the player's prepared normal
    arrow. Never pass the source actor, handle or inventory to creation. */
-static void arrow_selection(uintptr_t player, char name[64]) {
+static uintptr_t arrow_selection(uintptr_t player, char name[64]) {
     name[0] = 0;
     uintptr_t eu = pouch_eu(player), shooter;
     unsigned count;
     uint32_t key, index;
     if (!eu || !read_mem(eu + 0x3ef8, &key, 4) || key != ARROW_KEY ||
-        !read_mem(eu + 0x3efc, &index, 4)) return;
+        !read_mem(eu + 0x3efc, &index, 4)) return 0;
     uintptr_t pool = arrow_pool(player, &shooter, &count);
-    if (!pool || index >= count) return;
+    if (!pool || index >= count) return 0;
     uintptr_t slot = pool + index * 0xf8;
-    if (arrow_state(slot) != 1) return;
+    if (arrow_state(slot) != 1) return 0;
     uintptr_t actor = eu_link_actor(slot, 0);
     uintptr_t part = actor ? arrow_material(arrow_component(actor)) : 0;
+    if (!actor || part==UINTPTR_MAX) return 0;
+    if (!part) return slot;
     char item[64];
     uintptr_t components = part ? read_ptr(part + 0x228) : 0;
     if (!components || !read_ptr(components + 0x120) || !actor_name_at(part, item) ||
-        !strncmp(item, "Enemy_", 6) || !strncmp(item, "Player", 6) || !strcmp(item, "PouchPlayer")) return;
+        !strncmp(item, "Enemy_", 6) || !strncmp(item, "Player", 6) || !strcmp(item, "PouchPlayer")) return 0;
     snprintf(name, 64, "%s", item);
+    return slot;
 }
 
 static bool arrow_blast_clear(const char *item, const float start[3], const float v[3], float speed, const float you[3]) {
@@ -197,6 +216,11 @@ static bool arrow_blast_clear(const char *item, const float start[3], const floa
     return !ray_cast(start, end, hit, NULL) || arrow_distance(hit, you) > 8.f;
 }
 
+static int arrow_physical(const char *name) {
+    return name && (!strcmp(name,"Item_Enemy_106") || !strcmp(name,"Item_Enemy_69"));
+}
+static int arrow_can_attach(uintptr_t arrow,const char *name,uint64_t frame);
+static uint32_t arrow_id(uintptr_t actor);
 static void arrow_copy_material(uintptr_t player, uintptr_t arrow, const char *name, uint64_t frame) {
     static const uint32_t w_init[] = {0xaa0003e8, 0xaa0003e9, 0xb900081f, 0xaa0003ee, 0xb000eeea};
     static const uint32_t w_bool[] = {0xa9bc7bfd, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0x910003fd};
@@ -214,14 +238,19 @@ static void arrow_copy_material(uintptr_t player, uintptr_t arrow, const char *n
     void (*attach)(uintptr_t, void *, bool) = game_fn(0x1d1ee5c, w_attach, 5);
     void (*clear)(void *) = game_fn(0x1aff9c, w_clear, 5);
     void (*set_transform)(uintptr_t, void *, int) = game_fn(0x2ba758, w_set, 5);
-    if (!init || !set_bool || !create || !take || !cancel || !attach || !clear || !set_transform) return;
+    if (!cancel) return;
+    if (!arrow_physical(name) || !arrow_can_attach(arrow,name,frame)) arrow=0;
     uintptr_t *watch = &arrow_fuse.watcher;
     if (*watch && (arrow != arrow_fuse.arrow || strcmp(arrow_fuse.name, name) || frame - arrow_fuse.requested > 120)) {
         cancel(watch, true);
         *watch = 0;
         arrow_fuse.arrow = 0;
     }
-    if (!arrow || !*name) { arrow_fuse.arrow = 0; return; }
+    if (!arrow || !*name) {
+        arrow_fuse.arrow=arrow_fuse.copy=arrow_fuse.copy_id=0;
+        return;
+    }
+    if (!init || !set_bool || !create || !take || !attach || !clear || !set_transform) return;
     uintptr_t c = arrow_component(arrow);
     uintptr_t drawn = c ? read_ptr(c + 0x40) : 0;
     if (!drawn || read_ptr(c + 0x30) != drawn || read_ptr(drawn + 0x18) != arrow ||
@@ -258,10 +287,14 @@ static void arrow_copy_material(uintptr_t player, uintptr_t arrow, const char *n
     if (!take(watch, &link, 0, 0)) return;
     uintptr_t material = eu_link_actor((uintptr_t)&link - 0x20, 0);
     char actual[64];
-    if (material && actor_name_at(material, actual) && !strcmp(actual, name)) {
+    uint32_t id=arrow_id(material);
+    if (id && actor_name_at(material,actual) && arrow_physical(actual) && !strcmp(actual,name) &&
+        arrow_can_attach(arrow,name,frame) && arrow_material(c)==0) {
         uint64_t transform[10] = {0};
         set_transform(material, transform, 0);
         attach(drawn, &link, false);
+        arrow_fuse.copy=material;
+        arrow_fuse.copy_id=id;
         int linked = arrow_material(c) == material;
         int visible = linked && arrow_show(player, material);
         fprintf(stderr, "[survey] arrow: fuse=%s linked=%d world=%d frame=%llu\n",
@@ -270,29 +303,87 @@ static void arrow_copy_material(uintptr_t player, uintptr_t arrow, const char *n
     clear(&link);
 }
 
-static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
-    static uintptr_t held_by;
-    if (arrow_fuse.arrow && (!drawing || (arrow_fuse.watcher && frame - arrow_fuse.requested > 120)))
-        arrow_copy_material(player, 0, "", frame);
-    if (!drawing && !held_by) return;
-    uintptr_t him = 0, shooter;
-    for (unsigned i = 0; i < stalker_count; i++)
-        if (!strcmp(stalkers[i].name, "PouchPlayer")) him = stalkers[i].actor;
-    if (!him || him == player) { held_by = 0; return; }
+/* A token belongs to one draw and one pair of pools. Do not carry
+   release authority across a reload, even when native links survive. */
+static struct arrow_draw {
+    uintptr_t player,him,source,shooter,slot,arrow,source_slot,original;
+    uint32_t pid,hid,aid,original_id,part_id;
+    uintptr_t source_part;
+    uint64_t frame;
+    int mode;
+    char raw[64],allowed[64];
+} nock;
+static uint32_t arrow_id(uintptr_t actor) {
+    uint32_t id;
+    return actor && read_mem(actor+0x10,&id,4) && id!=UINT32_MAX ? id : 0;
+}
+static int arrow_mode(void) {
+    return lonk_kind==LONK_DUEL ? 1 : coop_active ? 2 : 0;
+}
+static int arrow_owned(const struct arrow_draw *d) {
+    if (!d->arrow || !d->aid || !d->pid || !d->hid || d->him==d->player ||
+        arrow_id(d->him)!=d->hid || arrow_id(d->player)!=d->pid || arrow_id(d->arrow)!=d->aid) return 0;
+    uintptr_t shooter,source;
+    unsigned count,n;
+    uintptr_t own=arrow_pool(d->him,&shooter,&count),other=arrow_pool(d->player,&source,&n);
+    if (!own || !other || own==other || count>6 || shooter!=d->shooter || source!=d->source ||
+        shooter==source || d->slot<own || d->slot>=own+count*0xf8 || (d->slot-own)%0xf8 ||
+        arrow_state(d->slot)!=1 || eu_link_actor(d->slot,0)!=d->arrow) return 0;
+    for (unsigned i=0;i<n;i++) if (eu_link_actor(other+i*0xf8,0)==d->arrow) return 0;
+    return 1;
+}
+static int arrow_can_attach(uintptr_t arrow,const char *name,uint64_t frame) {
+    char selected[64];
+    return !arrow_mode() && nock.frame==frame && arrow==nock.arrow && arrow_owned(&nock) &&
+           arrow_selection(nock.player,selected)==nock.source_slot && nock.source_slot &&
+           eu_link_actor(nock.source_slot,0)==nock.original && arrow_id(nock.original)==nock.original_id &&
+           arrow_material(arrow_component(nock.original))==nock.source_part &&
+           arrow_id(nock.source_part)==nock.part_id && !strcmp(selected,name) && !strcmp(name,nock.allowed);
+}
+static int arrow_copy_matches(uintptr_t part) {
+    return part && part!=UINTPTR_MAX && part==arrow_fuse.copy && arrow_fuse.copy_id &&
+           arrow_id(part)==arrow_fuse.copy_id && arrow_fuse.arrow==nock.arrow;
+}
+static int arrow_fire_ok(uintptr_t shooter,unsigned index) {
+    struct arrow_draw *d=&nock;
+    uintptr_t s;
     unsigned count;
-    uintptr_t pool = arrow_pool(him, &shooter, &count);
-    uintptr_t source=0;
-    unsigned n=0;
-    uintptr_t other=player ? arrow_pool(player,&source,&n) : 0;
-    if (!pool || count>6 || pool==other || shooter==source) return;
-    if (!drawing) {
-        if (held_by == shooter) {
-            for (unsigned i = 0; i < count; i++) {
-                uintptr_t slot = pool + i * 0xf8;
-                if (arrow_state(slot) == 1) arrow_return(shooter, slot);
-            }
-        }
-        held_by = 0;
+    char name[64];
+    if (d->shooter!=shooter || d->mode!=arrow_mode() || !arrow_owned(d) ||
+        arrow_pool(d->him,&s,&count)+index*0xf8!=d->slot ||
+        !actor_name_at(d->arrow,name) || strcmp(name,"NormalArrow")) return 0;
+    uintptr_t part=arrow_material(arrow_component(d->arrow));
+    if (part==UINTPTR_MAX) return 0;
+    if (d->mode) return !part;
+    if (released_frame!=d->frame+1 || released_slot!=d->source_slot || arrow_state(released_slot)!=2 ||
+        eu_link_actor(released_slot,0)!=d->original || arrow_id(d->original)!=d->original_id ||
+        !actor_name_at(d->original,name) || strcmp(name,"NormalArrow")) return 0;
+    uintptr_t original=arrow_material(arrow_component(d->original));
+    if (original==UINTPTR_MAX || original!=d->source_part || arrow_id(original)!=d->part_id ||
+        (!!original!=!!*d->raw) ||
+        (original && (!actor_name_at(original,name) || strcmp(name,d->raw)))) return 0;
+    if (!*d->allowed) return !part && !arrow_physical(d->raw);
+    return arrow_copy_matches(part) && part!=original && arrow_physical(d->allowed) && !strcmp(d->raw,d->allowed) &&
+           actor_name_at(part,name) && !strcmp(name,d->allowed);
+}
+static void arrow_cancel(uint64_t frame,int retire) {
+    if (arrow_fuse.arrow || arrow_fuse.watcher) arrow_copy_material(0,0,"",frame);
+    if (retire && arrow_owned(&nock)) arrow_return(nock.shooter,nock.slot);
+    nock=(struct arrow_draw){0};
+}
+static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
+    if (!drawing) { arrow_cancel(frame,1); return; }
+    uintptr_t him=0,shooter,source;
+    for (unsigned i=0;i<stalker_count;i++)
+        if (!strcmp(stalkers[i].name,"PouchPlayer")) him=stalkers[i].actor;
+    if (!him || him==player) return;
+    unsigned count,n;
+    uintptr_t pool=arrow_pool(him,&shooter,&count),other=arrow_pool(player,&source,&n);
+    if (!pool || !other || count>6 || pool==other || shooter==source) return;
+    int mode=arrow_mode();
+    if (nock.arrow && (nock.frame+1!=frame || nock.mode!=mode || nock.him!=him || nock.player!=player ||
+        nock.shooter!=shooter || nock.source!=source || !arrow_owned(&nock))) {
+        arrow_cancel(frame,1);
         return;
     }
     float pos[3], cell[3], l[3], r[3];
@@ -312,25 +403,39 @@ static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
     float m[12] = {z/h, -x*y/h, x, start[0], 0, h, y, start[1], -x/h, -z*y/h, z, start[2]};
     int index = arrow_ready(shooter, pool, count, start);
     if (index < 0) return;
-    held_by = shooter;
-    uintptr_t slot = pool + index * 0xf8;
-    uintptr_t arrow = eu_link_actor(slot, 0);
+    uintptr_t slot=pool+index*0xf8,arrow=eu_link_actor(slot,0);
+    struct arrow_draw next={.player=player,.him=him,.source=source,.shooter=shooter,
+        .slot=slot,.arrow=arrow,.pid=arrow_id(player),.hid=arrow_id(him),.aid=arrow_id(arrow),
+        .mode=mode,.frame=frame};
     char name[64];
-    if (!arrow || !actor_name_at(arrow, name) || strcmp(name, "NormalArrow") ||
-        arrow_state(slot) != 1 || !arrow_show(player, arrow)) return;
-    survey_force((void *)arrow, m, 1);
-    char selected[64], current[64];
-    if (lonk_kind == LONK_DUEL || coop_active) selected[0] = 0;
-    else arrow_selection(player, selected);
-    uintptr_t part = arrow_material(arrow_component(arrow));
-    if (part && actor_name_at(part, current) && strcmp(current, selected)) {
-        /* Retire only his arrow. The native unfuse command refunds the
-           player's inventory, which this copy never drew from. */
-        arrow_return(shooter, slot);
-        arrow_copy_material(player, 0, "", frame);
+    if (!arrow_owned(&next) || !actor_name_at(arrow,name) || strcmp(name,"NormalArrow")) return;
+    if (!mode) {
+        next.source_slot=arrow_selection(player,next.raw);
+        if (!next.source_slot) return;
+        next.original=eu_link_actor(next.source_slot,0);
+        next.original_id=arrow_id(next.original);
+        if (!next.original_id || next.original==arrow || !actor_name_at(next.original,name) ||
+            strcmp(name,"NormalArrow")) return;
+        next.source_part=arrow_material(arrow_component(next.original));
+        if (next.source_part==UINTPTR_MAX || (!!next.source_part!=!!*next.raw)) return;
+        next.part_id=arrow_id(next.source_part);
+        if (next.source_part && !next.part_id) return;
+        if (arrow_physical(next.raw)) strcpy(next.allowed,next.raw);
+    }
+    if ((arrow_fuse.watcher && frame-arrow_fuse.requested>120) ||
+        (nock.arrow && (nock.arrow!=arrow || nock.original!=next.original ||
+                        nock.original_id!=next.original_id || nock.source_part!=next.source_part ||
+                        nock.part_id!=next.part_id || strcmp(nock.raw,next.raw)))) {
+        arrow_cancel(frame,1);
         return;
     }
-    if (!part && (arrow_fuse.arrow || *selected)) arrow_copy_material(player, arrow, selected, frame);
+    nock=next;
+    uintptr_t part=arrow_material(arrow_component(arrow));
+    if (part && (!arrow_copy_matches(part) || !*next.allowed || !actor_name_at(part,name) ||
+                 strcmp(name,next.allowed))) { arrow_cancel(frame,1); return; }
+    if (!arrow_show(player,arrow)) { arrow_cancel(frame,1); return; }
+    survey_force((void *)arrow,m,1);
+    if (!part && *next.allowed) arrow_copy_material(player,arrow,next.allowed,frame);
 }
 
 static uint64_t shot_frame;
@@ -414,10 +519,13 @@ static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
         uintptr_t nocked = eu_link_actor(own + index * 0xf8, 0);
         uintptr_t material = nocked ? arrow_material(arrow_component(nocked)) : 0;
         char item[64];
-        if (material && (!actor_name_at(material, item) || !arrow_blast_clear(item, start, v, speed, you))) {
-            fprintf(stderr, "[survey] arrow: skipped close impact seq=%u\n", seq);
+        if (material && (material==UINTPTR_MAX || !actor_name_at(material,item) || !arrow_physical(item) ||
+            !arrow_blast_clear(item,start,v,speed,you))) {
+            fprintf(stderr, "[survey] arrow: rejected nock seq=%u\n", seq);
             return;
         }
+        released_slot=slot;
+        released_frame=frame;
         index = arrow_request(shooter, count, index, start, v, stats, power);
     }
     uintptr_t arrow = index >= 0 ? eu_link_actor(own + index * 0xf8, 0) : 0;
@@ -724,7 +832,6 @@ static void twin_watch(uintptr_t player, int resumed) {
     void (*equip)(uintptr_t, uint32_t, const char **, int32_t, bool, bool) =
         (void (*)(uintptr_t, uint32_t, const char **, int32_t, bool, bool))game_fn(0x1b6cd78, w_equip, 6);
     static const unsigned links[6] = {0, 3, 4, 8, 9, 10}, slots[6] = {0, 7, 8, 9, 10, 11};
-    static const char *empty = "";
     static unsigned fast, slow;
     static int changed;
     if (lonk_paused) return;
@@ -755,7 +862,7 @@ static void twin_watch(uintptr_t player, int resumed) {
             !twin_confirm(&twin_items[k],now,state==1)) continue;
         if (k<3) changed=1;
         if (!now.name[0]) continue;
-        equip(eu,slots[k],&empty,-1,0,0);
+        twin_equip(equip,eu,pe,slots[k]);
         if (!dress_watch) dress_watch=300;
         fprintf(stderr,"[survey] twins: copied slot %u %s dye=%x part=%s\n",slots[k],now.name,now.dye,now.part);
     }
@@ -773,7 +880,7 @@ static void twin_watch(uintptr_t player, int resumed) {
         uintptr_t eu = pouch_eu(stalkers[i].actor);
         if (!eu || eu == pe || eu_link_actor(eu,0)) missing_weapon = 0;
         else if (++missing_weapon >= 2) {
-            equip(eu,0,&empty,-1,0,0);
+            twin_equip(equip,eu,pe,0);
             if (!dress_watch) dress_watch = 300;
             missing_weapon = -2;
             lonk_say("[survey] twins: replacing lost weapon copy\n");
@@ -845,7 +952,10 @@ static void twin_watch(uintptr_t player, int resumed) {
         for (unsigned i = 0; i < stalker_count; i++) {
             if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
             uintptr_t eu = pouch_eu(stalkers[i].actor);
-            if (eu && eu!=pe) { for (unsigned w = 0; w < 3; w++) equip(eu, (uint32_t[]){0, 7, 8}[w], &empty, -1, 0, 0); dress_watch = dress_watch ? dress_watch : 300; }
+            if (eu && eu!=pe) {
+                for (unsigned w=0;w<3;w++) twin_equip(equip,eu,pe,(unsigned[]){0,7,8}[w]);
+                if (!dress_watch) dress_watch=300;
+            }
         }
         fprintf(stderr, "[survey] twins: you fused something (%s w%d s%d), so does he\n", fused[0] ? fused : "nothing", flag_w, flag_s);
         snprintf(seen_names, sizeof seen_names, "%s", fused); seen_w = flag_w; seen_s = flag_s;
@@ -948,7 +1058,7 @@ static enum coop_kind coop_class(const char *name) {
     for (const char *s=name+6; *s; ++s)
         if (!isalnum((unsigned char)*s) && *s!='_') return C_NONE;
     static const struct { const char *family, *suffixes; enum coop_kind kind; } roots[] = {
-        {"Toby","_Junior|_Junior_Sky|_Junior_Terminal",C_FLY},
+        {"Toby","|_Junior|_Junior_Sky|_Junior_Terminal",C_FLY},
         {"Keese","|_AllDay|_Electric|_Electric_AllDay|_Fire|_Fire_AllDay|_Ice|_Ice_AllDay|_Ice_Army",C_FLY},
         {"Wizzrobe","_Fire|_Fire_Senior|_Ice|_Ice_Senior|_Electric|_Electric_Senior",C_FLY},
         {"Lynel","_Junior|_Middle|_Senior|_Dark|_Boss|_Boss_Middle|_Boss_Senior|_Boss_Dark",C_LYNEL},
@@ -983,6 +1093,10 @@ static enum coop_kind coop_class(const char *name) {
 
 static int coop_ranged(enum coop_kind kind, float d, float dy, int ranged) {
     return !spacing[kind].close || d>15 || fabsf(dy)>1.6f || (ranged && fabsf(dy)>=1.2f);
+}
+static int coop_bow(enum coop_kind kind,float d,float dy,int ranged,float pressure,float blocked) {
+    return !spacing[kind].close || fabsf(dy)>1.6f ||
+           (pressure>3 && (coop_ranged(kind,d,dy,ranged) || blocked>=.45f));
 }
 static int coop_peel(int quiet, int hurt, int armed, int closing, float gap, float dy) {
     return !quiet && fabsf(dy)<2.5f && ((hurt && gap<5) || (armed && closing>=2 && gap<4));
@@ -1158,6 +1272,13 @@ static struct coop_track *coop_confirm(struct coop_track *winner, int urgent) {
     team.challenger=team.challenger_id=0;
     return winner;
 }
+/* Keep a pinned rescue ahead of opportunistic finishes. Within a
+   threat tier, a wounded enemy can beat a slightly shorter approach. */
+static float coop_score(const struct coop_track *t,float d,int pinned,int peel,int crowd) {
+    float priority=pinned ? 110 : peel ? 100 : crowd ? 75 : t->focused ? 50 : t->intent ? 25 : 0;
+    float finish=t->life>0 && t->life<=20 ? 6.f-.2f*t->life : 0;
+    return .55f*d+.45f*t->gap-priority-finish;
+}
 static int lonk_look_enemy(const float a[3], const float p[3], float fx, float fz, int focus, uint64_t serial, float out[3], char name[64]) {
     uint64_t keep=ray_layers;
     team.overflow=0;
@@ -1210,13 +1331,13 @@ static int lonk_look_enemy(const float a[3], const float p[3], float fx, float f
         int known=t->kind!=C_NORMAL || !strncmp(t->name,"Enemy_Bokoblin_",15) ||
                   !strncmp(t->name,"Enemy_Moriblin_",15) || !strncmp(t->name,"Enemy_Lizalfos_",15) ||
                   !strncmp(t->name,"Enemy_Zonau_Golem_",18);
-        int peel=known && coop_peel(team.quiet>0,team.hurt>0,team.armed,t->closing,t->gap,t->pos[1]-p[1]);
+        int peel=(!team.quiet && t->gap<3 && fabsf(t->pos[1]-p[1])<2.5f) ||
+                 (known && coop_peel(team.quiet>0,team.hurt>0,team.armed,t->closing,t->gap,t->pos[1]-p[1]));
         int crowd=!team.quiet && spacing[t->kind].close && fabsf(t->pos[1]-a[1])<2 &&
                   (d-spacing[t->kind].body<2.2f || t->gap<2.2f);
         if (!team.quiet && (peel || crowd || t->focused)) t->intent=2;
-        int pinned=team.peel_left && t->id==team.peel_id && !team.quiet;
-        float score=.55f*d+.45f*t->gap-(pinned ? 110 : peel ? 100 : crowd ? 75 :
-                                       t->focused ? 50 : t->intent ? 25 : 0);
+        int pinned=team.peel_left && t->id==team.peel_id && !team.quiet && !t->knocked;
+        float score=coop_score(t,d,pinned,peel,crowd);
         if (t==team.selected) score-=team.busy && !team.draw_id ? 500 : team.hold ? 15 : 3;
         else if (team.selected && team.selected->knocked && spacing[t->kind].close &&
                  d<4 && fabsf(t->pos[1]-a[1])<1.6f) score-=70;
@@ -1246,6 +1367,28 @@ static float coop_pressure(const float *a) {
     }
     return gap;
 }
+struct pack_read {
+    int nearby, tight, flanked;
+    float x,z;
+};
+static struct pack_read coop_pack(const float *a) {
+    struct pack_read pack={0};
+    float x[8],z[8];
+    for (int i=0;i<8;i++) {
+        const struct coop_track *t=&team.tracks[i];
+        if (!t->actor || !t->seen || t->life<=0 || t->age>.35f || !spacing[t->kind].close ||
+            fabsf(t->pos[1]-a[1])>1.6f) continue;
+        float dx=t->pos[0]-a[0],dz=t->pos[2]-a[2],d=hypotf(dx,dz);
+        if (d>3.2f) continue;
+        if (d<=2.8f) pack.tight++;
+        pack.x-=dx; pack.z-=dz;
+        for (int j=0;j<pack.nearby;j++)
+            if (x[j]*dx+z[j]*dz<-.5f*d) pack.flanked=1;
+        x[pack.nearby]=dx/fmaxf(.01f,d);
+        z[pack.nearby++]=dz/fmaxf(.01f,d);
+    }
+    return pack;
+}
 static int coop_segment(const float *a, const float *b, const float *p) {
     if (!coop_clear(a,b,p,1.4f)) return 0;
     for (unsigned i=0;i<8;i++) {
@@ -1274,6 +1417,20 @@ static void coop_steer(const float *a, const float *p, const float *c, float *ta
     /* Rush straight into reach when possible. Keep the two flank
        options for an obstructed line or a ranged firing position. */
     float d=hypotf(x,z);
+    struct pack_read pack=coop_pack(a);
+    if (pack.flanked && d>.01f) {
+        /* Exit across the pinching line if the centroid is symmetric.
+           Both shoulders still have to pass the ordinary route checks. */
+        float len=hypotf(pack.x,pack.z);
+        int side=len<.2f ? team.side : pack.x*z-pack.z*x>=0 ? 1 : -1;
+        for (int i=0;i<3;i++) {
+            if (!i && len<.2f) continue;
+            float dx=i ? side*z/d : pack.x/len, dz=i ? -side*x/d : pack.z/len;
+            float b[]={a[0]+1.6f*dx,a[1],a[2]+1.6f*dz};
+            if (coop_route(a,b,p)) { memcpy(target,b,12); return; }
+            if (i) side=-side;
+        }
+    }
     if (!retreat && !team.ranged && d>.01f) {
         float b[]={c[0]+radius*x/d,a[1],c[2]+radius*z/d};
         if (coop_route(a,b,p)) { memcpy(target,b,12); return; }
@@ -1778,7 +1935,9 @@ static void melee_update(uintptr_t player, uint64_t frame) {
         /* The contact list includes objects other than PlayerTgt. In a
            duel keep the same native attack ID through the sweep, so an
            early overlap cannot cancel the later shield or body hit. */
-        int consumed = melee_contacts && !(melee.mood == LONK_DUEL && melee.friendly);
+        /* Let a friendly-layer spin sweep the whole pack with one ID. */
+        int sweep=!melee.friendly && (g==GAIT_SPIN || g==GAIT_SPIN_L || g==GAIT_HEAVY_SPIN);
+        int consumed = melee_contacts && !sweep && !(melee.mood == LONK_DUEL && melee.friendly);
         if (!valid || consumed || melee_gait != g || melee.mood != lonk_kind ||
             melee.friendly != ff || frame - melee.start >= 30) {
             stop(sh,0);
@@ -1840,9 +1999,23 @@ static KEEP struct {
     uint64_t frame;
 } vfx;
 
+/* A separate handle, never a fifth member of the weapon/ground mask.
+   Observe native attachment activity by default. Only opt in after
+   checking the promoted part on the current game build. */
+static KEEP struct {
+    VfxHandle handle;
+    uintptr_t part;
+    uint32_t key;
+    int enabled,owned,kind,consumed,native;
+    uint64_t observed;
+} element;
+static const char *element_status="idle";
+static const char *const element_key[]={"none","ScraBuild_Fire","ScraBuild_Ice","ScraBuild_Electric"};
+
 /* Handles survive a plugin reload, native entry points never do. */
 static int vfx_loaded;
 static struct {
+    bool (*valid)(const VfxHandle *,uint32_t);
     void (*sleep_user)(uintptr_t, unsigned, int);
     void (*emit)(uintptr_t, const char **, VfxHandle *, int);
     void (*position)(VfxHandle *, const float *);
@@ -1857,6 +2030,7 @@ static int vfx_ready(void) {
     static int checked;
     if (!checked) {
         checked = 1;
+        fx.valid=game_fn(0x481914,(uint32_t[]){0x350002c1,0x79800408,0xb100051f,0x54000061,0x2a1f03e0},5);
         fx.sleep_user = game_fn(0x2eaf8c,(uint32_t[]){0xa9ba7bfd,0xa9016ffc,0xa90267fa,0xa9035ff8,0xa90457f6},5);
         fx.emit = game_fn(0x6d24a4,(uint32_t[]){0xa9bd7bfd,0xa90157f6,0xa9024ff4,0x910003fd,0xaa0303f6},5);
         fx.position = game_fn(0x6d25f4,(uint32_t[]){0x79800408,0xb100051f,0x54000380,0xb0019469,0xb001946b},5);
@@ -1879,7 +2053,16 @@ static uintptr_t vfx_xlink(uintptr_t actor, uintptr_t *user) {
     return x;
 }
 
+static void element_stop(void) {
+    if (element.owned) fx.stop(&element.handle);
+    element.owned=0;
+    element.observed=0;
+}
 static void vfx_stop(unsigned mask) {
+    if (mask & VFX_TRAIL) {
+        if (element.owned) element_status="stopped";
+        element_stop();
+    }
     for (unsigned i=0; i<4; i++) {
         unsigned bit = 1u<<i;
         if (!(mask & vfx.active & bit)) continue;
@@ -1888,12 +2071,16 @@ static void vfx_stop(unsigned mask) {
     }
 }
 
-static int vfx_emit(uintptr_t x, const char *key, unsigned i) {
-    if (!x || i >= 4) return 0;
+static int vfx_handle(uintptr_t x,const char *key,VfxHandle *out) {
+    if (!x) return 0;
     VfxHandle pair[2] = {{-1,0,-1,0},{-1,0,-1,0}};
     fx.emit(x,&key,pair,0);
     if (pair[0].pool != 0 || pair[0].slot < 0) return 0;
-    vfx.handles[i] = pair[0];
+    *out=pair[0];
+    return 1;
+}
+static int vfx_emit(uintptr_t x, const char *key, unsigned i) {
+    if (i>=4 || !vfx_handle(x,key,&vfx.handles[i])) return 0;
     vfx.active |= 1u<<i;
     return 1;
 }
@@ -1962,6 +2149,60 @@ static void vfx_trail(uintptr_t owner, uintptr_t w, const float p[3]) {
     else vfx_stop(VFX_TRAIL);
 }
 
+static int dragon_kind(const char *name) {
+    static const char *const names[][5]={
+        {"Item_Enemy_38","Item_Enemy_39","Item_Enemy_47","Item_Enemy_211","Item_Enemy_228"},
+        {"Item_Enemy_49","Item_Enemy_50","Item_Enemy_51","Item_Enemy_212","Item_Enemy_229"},
+        {"Item_Enemy_53","Item_Enemy_54","Item_Enemy_55","Item_Enemy_213","Item_Enemy_230"}
+    };
+    for (int i=0;i<3;i++) for (int j=0;j<5;j++) if (!strcmp(name,names[i][j])) return i+1;
+    return 0;
+}
+static void element_update(uintptr_t owner,uintptr_t eu,uintptr_t pe,uintptr_t blade,uint64_t frame) {
+    int kind=dragon_kind(twin_items[0].copied.part);
+    uintptr_t attachment=0;
+    uint32_t key=0;
+    uintptr_t part=kind ? fuse_blade(owner,eu,pe,blade,&attachment,&key) : 0;
+    element.native=0;
+    if (part!=element.part || key!=element.key || kind!=element.kind) {
+        element_stop();
+        element.part=part; element.key=key; element.kind=kind;
+    }
+    element_status=kind ? "unverified" : "ordinary";
+    if (!part) goto skip;
+    uintptr_t table=read_ptr(blade+0x228), state=table ? read_ptr(table+0x208) : 0;
+    uint16_t bits;
+    static const unsigned flags[]={0,1,4,2};
+    element_status="inactive";
+    if (!state || read_ptr(state+0x18)!=blade || !read_mem(state+0x500,&bits,2) ||
+        !(bits&flags[kind])) goto skip;
+    VfxHandle pair[2];
+    element_status="unknown";
+    if (!fx.valid || !read_mem(attachment+0x4e8+16*(kind-1),pair,sizeof pair)) goto skip;
+    if (pair[0].slot>=0) {
+        if (pair[0].pool==0 && pair[0].generation && fx.valid(pair,0)) {
+            element.native=element.consumed=1;
+            element_status="native";
+        }
+        goto skip;
+    }
+    if (pair[0].slot!=-1 || pair[0].pool!=-1) goto skip;
+    uintptr_t user=0,x=vfx_xlink(part,&user);
+    uint32_t sleep,mask;
+    element_status="asleep";
+    if (!x || !read_mem(user+0x18,&sleep,4) || !read_mem(user+0x1c,&mask,4) ||
+        (sleep&0x18) || mask) goto skip;
+    if (!element.enabled) { element_status="missing"; goto skip; }
+    if (element.owned) { element_status="owned"; return; }
+    if (element.consumed) { element_status="spent"; return; }
+    if (!element.observed) { element.observed=frame; element_status="observing"; return; }
+    element.consumed=1;
+    element.owned=vfx_handle(x,element_key[kind],&element.handle);
+    element_status=element.owned ? "owned" : "failed";
+    return;
+skip:
+    element_stop();
+}
 static void vfx_update(uintptr_t player, uint64_t frame) {
     if (!vfx_ready()) {
         if (fx.stop) vfx_stop(~0u);
@@ -1998,14 +2239,14 @@ static void vfx_update(uintptr_t player, uint64_t frame) {
         !read_mem(owner+0x10,&oid,4) || !read_mem(w+0x10,&wid,4) ||
         !read_mem(w+ACTOR_POS,p,sizeof p) || !valid_xyz(p)) goto cancel;
     if (owner != vfx.owner || w != vfx.weapon || oid != vfx.owner_id || wid != vfx.weapon_id ||
-        frame < vfx.frame || frame > vfx.frame+3 || lonk_teleports != vfx.teleports) {
+        frame != vfx.frame+1 || lonk_teleports != vfx.teleports) {
         vfx_stop(~0u);
         vfx.owner=owner; vfx.weapon=w; vfx.owner_id=oid; vfx.weapon_id=wid;
         vfx.teleports=lonk_teleports;
     }
     if (g != vfx.gait || t < vfx.clock-.5f) {
         vfx_stop(~0u);
-        vfx.gait=g; vfx.fired=0;
+        vfx.gait=g; vfx.fired=0; element.consumed=0;
     }
     vfx.clock=t; vfx.frame=frame;
     if (!vfx_window(g,t)) vfx_stop(VFX_TRAIL);
@@ -2013,6 +2254,7 @@ static void vfx_update(uintptr_t player, uint64_t frame) {
         vfx.fired |= VFX_TRAIL;
         vfx_trail(owner,w,p);
     }
+    if (vfx_window(g,t)) element_update(owner,eu,pe,w,frame);
     if (!(vfx.fired & VFX_BURST) && (g==GAIT_SPIN || g==GAIT_SPIN_L) && t>=1 && t<7) {
         vfx.fired |= VFX_BURST;
         vfx_emit(vfx_xlink(owner,NULL),g==GAIT_SPIN ? "Kaitengiri_1" : "Kaitengiri_1_L",1);

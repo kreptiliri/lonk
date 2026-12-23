@@ -207,6 +207,65 @@ static int twin_confirm(TwinWatch *w, TwinItem now, int busy) {
     return 1;
 }
 
+/* Keep the source snapshot intact. An explicit base name bypasses
+   Combined without making the watcher rediscover the same fuse. */
+static uint64_t gear_frame;
+static struct twin_check {
+    uintptr_t parent,eu,pe;
+    uint32_t key;
+    uint64_t frame;
+    TwinItem item;
+} checked_gear[3];
+static int twin_bare(unsigned k,const TwinItem *item) {
+    if (k!=0 && k!=2) return 0;
+    if (!item->detail) return 1;
+    const char *part=item->part;
+    if (!*part) return 0;
+    if (k==2) return strcmp(part,"Item_Chilled_01") && strcmp(part,"Item_Chilled_02") &&
+                     strcmp(part,"Item_Chilled_03");
+    return !strncmp(part,"SpObj_",6) || !strcmp(part,"BombFruit") || !strncmp(part,"Obj_Bomb",8);
+}
+typedef void (*TwinEquip)(uintptr_t,uint32_t,const char **,int32_t,bool,bool);
+static void twin_equip(TwinEquip equip,uintptr_t eu,uintptr_t pe,unsigned slot) {
+    static const char *empty="";
+    static char bases[3][64];
+    static const char *names[3];
+    unsigned k=slot==0 ? 0 : slot==8 ? 2 : 1;
+    if (k!=1) {
+        checked_gear[k].parent=0;
+        if (k==2 && surf.pose) surf.blocked=1;
+        TwinItem item;
+        unsigned link=k==2 ? 4 : 0;
+        if (!twin_item(k,&item)) {
+            item=(TwinItem){0};
+            eu_link_name(pe,link,item.name);
+        }
+        if (twin_bare(k,&item)) {
+            if (*item.name) {
+                if (strncmp(item.name,k==2?"Weapon_Shield_":"Weapon_",k==2?14:7)) return;
+                strcpy(bases[k],item.name);
+                names[k]=bases[k];
+                equip(eu,slot,&names[k],-1,0,0);
+                return;
+            }
+            /* A source link with an unreadable base must never initiate
+               a pouch copy. An empty slot has no equipment to promote. */
+            uint32_t state;
+            uintptr_t handle;
+            if (!pe || twin_items[k].copied.name[0] ||
+                !read_mem(pe+0x28+link*0x18,&handle,sizeof handle) || handle ||
+                !read_mem(pe+0x43a8+slot*8,&state,4) || state) return;
+        }
+    }
+    equip(eu,slot,&empty,-1,0,0);
+}
+static uintptr_t fuse_parent(uintptr_t actor,uintptr_t *component) {
+    uintptr_t table=actor ? read_ptr(actor+0x228) : 0;
+    uintptr_t part=table ? read_ptr(table+0x120) : 0;
+    if (component) *component=part;
+    if (!part || read_ptr(part+0x18)!=actor) return 0;
+    return eu_link_actor(part+0x2f0-0x20,0);
+}
 /* Track only parts we actually promoted. A detach is observed at the
    parent link, including replacement without an explicit equip call. */
 typedef struct {
@@ -234,8 +293,78 @@ static int fuse_foreign(uintptr_t actor, uintptr_t pe, uintptr_t eu) {
     for (unsigned i=0;i<n;i++) if (parts[i]==actor) return 1;
     return 0;
 }
+/* Check the actual copy before drawing a shield or writing its palette.
+   A nearby sword fuse must not be mistaken for a shield attachment. */
+static int twin_usable(uintptr_t eu,uintptr_t pe,unsigned k) {
+    unsigned link=k==2 ? 4 : 0;
+    const TwinWatch *watch=&twin_items[k];
+    uintptr_t parent=eu_link_actor(eu,link);
+    if (!parent || !pe || eu==pe || parent==eu_link_actor(pe,link)) return 0;
+    if (watch->manual && !k) return 1;
+    char name[64];
+    TwinItem manual={0};
+    const TwinItem *item=watch->manual ? &manual : &watch->copied;
+    if (k==2 && surf.pose && surf.absent>0 && !*item->name) return 1;
+    if (!watch->manual && (!watch->seeded || !*item->name || !actor_name_at(parent,name) ||
+        strcmp(item->name,name))) return 0;
+    if (k==0 && !twin_bare(k,item)) return 1;
+    int fused=!twin_bare(k,item) && item->part[0];
+    /* The creation tree walk is costly. Cache a verified bare actor
+       briefly, invalidating on recopy, identity or source changes. */
+    struct twin_check *cache=&checked_gear[k];
+    uint32_t key=fuse_key(parent+0x390);
+    if (!key) return 0;
+    if (!fused && !watch->waiting && cache->parent==parent && cache->key==key && cache->eu==eu &&
+        cache->pe==pe && gear_frame-cache->frame<12 && item->detail==cache->item.detail &&
+        !strcmp(item->part,cache->item.part)) return 1;
+    cache->parent=0;
+    uintptr_t parts[4];
+    unsigned count=fuse_parts(eu,parts,k),matches=0;
+    for (unsigned i=0;i<count;i++) {
+        uintptr_t component=0,owner=fuse_parent(parts[i],&component);
+        if (!component) continue;
+        if (!owner) return 0;
+        if (owner!=parent) continue;
+        if (!fused || ++matches>1 || !actor_name_at(parts[i],name) ||
+            strcmp(name,item->part) || fuse_foreign(parts[i],pe,eu)) return 0;
+    }
+    if (!fused) *cache=(struct twin_check){parent,eu,pe,key,gear_frame,*item};
+    return matches==(unsigned)fused;
+}
+
 static int fuse_attached(const ShownPart *p, uintptr_t parent) {
     return p->parent==parent && parent && p->parent_id==fuse_key(parent+0x390);
+}
+/* Creation order alone is ambiguous. Require a single promoted blade
+   attachment and an independent, live ActorLink back to this weapon. */
+static uintptr_t fuse_blade(uintptr_t owner,uintptr_t eu,uintptr_t pe,uintptr_t blade,
+                            uintptr_t *component,uint32_t *key) {
+    const TwinWatch *watch=&twin_items[0];
+    if (!watch->seeded || watch->manual || watch->waiting || !watch->copied.detail ||
+        !*watch->copied.part || !owner || !eu || !pe || eu==pe || !blade ||
+        eu_link_actor(eu,0)!=blade || eu_link_actor(pe,0)==blade) return 0;
+    const ShownPart *part=NULL;
+    for (int i=0;i<16;i++) {
+        const ShownPart *p=&fuse_shown[i];
+        if (p->owner!=owner || p->link || p->retired || p->hidden || !fuse_attached(p,blade)) continue;
+        if (part) return 0;
+        part=p;
+    }
+    if (!part || !part->world || !part->model || !part->key || !part->owner_id || !part->parent_id ||
+        part->owner_id!=fuse_key(owner+0x390) || !part->actor || part->actor==owner ||
+        fuse_lookup(blade+0x390,part->key)!=part->actor || fuse_key(part->actor+0x390)!=part->key ||
+        fuse_parent(part->actor,component)!=blade || fuse_foreign(part->actor,pe,eu)) return 0;
+    uintptr_t (*model)(uintptr_t)=game_fn(0xba8854,(uint32_t[]){0xf9411408,0xb4000168,0xf9400500,0xb4000100,0xf9400008},5);
+    uintptr_t parent=model ? model(blade) : 0;
+    char name[64];
+    float a[3],b[3];
+    if (!parent || model(part->actor)!=part->model || read_ptr(parent+0x60)!=part->world ||
+        read_ptr(part->model+0x60)!=part->world || !actor_name_at(blade,name) || strcmp(name,watch->copied.name) ||
+        !actor_name_at(part->actor,name) || strcmp(name,watch->copied.part) ||
+        !read_mem(part->actor+ACTOR_POS,a,12) || !valid_xyz(a) || !read_mem(blade+ACTOR_POS,b,12) ||
+        !valid_xyz(b) || hypotf(hypotf(a[0]-b[0],a[2]-b[2]),a[1]-b[1])>3) return 0;
+    *key=part->key;
+    return part->actor;
 }
 static void fuse_retire(uintptr_t owner, uintptr_t eu, uintptr_t pe, uintptr_t world) {
     uintptr_t (*model)(uintptr_t)=game_fn(0xba8854,(uint32_t[]){0xf9411408,0xb4000168,0xf9400500,0xb4000100,0xf9400008},5);
@@ -247,7 +376,9 @@ static void fuse_retire(uintptr_t owner, uintptr_t eu, uintptr_t pe, uintptr_t w
             p->owner_id!=fuse_key(owner+0x390)) continue;
         uintptr_t current=eu_link_actor(eu,p->link);
         int attached=fuse_attached(p,current);
-        int hide=!lonk_twin || twin_absent(p->link);
+        int hide=!lonk_twin || twin_absent(p->link) ||
+                 (p->link==4 && twin_bare(2,&twin_items[2].copied)) ||
+                 (!p->link && twin_bare(0,&twin_items[0].copied));
         if (attached && (!hide || p->hidden)) continue;
         if (p->retries++>=90) { p->retired=1; continue; }
         if (p->retries>2 && p->retries%15) continue;
@@ -343,11 +474,12 @@ static unsigned fuse_show(uintptr_t eu, uintptr_t world, uintptr_t owner, uintpt
                 break;
             }
             const TwinItem *item=&twin_items[k].copied;
-            if (item->detail && strcmp(item->part,name)) continue;
             float p[3], w[3];
             if (!read_mem(part+ACTOR_POS,p,sizeof p) || !read_mem(has[k]+ACTOR_POS,w,sizeof w) ||
                 !valid_xyz(p) || !valid_xyz(w) || hypotf(hypotf(p[0]-w[0],p[1]-w[1]),p[2]-w[2])>3) continue;
             uintptr_t model=get_model(part);
+            if (twin_bare(k,item) || (item->detail && strcmp(item->part,name)) ||
+                (k==2 && (twin_items[k].waiting || fuse_parent(part,NULL)!=has[k]))) continue;
             if (!model || !owner || read_ptr(model+0x60)!=fuse_menu_scene) continue;
             if (previous[k][j]!=model || last_key[k][j]!=keys[k][j]) {
                 previous[k][j]=model; last_key[k][j]=keys[k][j]; continue;
@@ -420,7 +552,9 @@ static void dress_run(uintptr_t player) {
         if (!eu || eu==pouch_eu(player)) { fprintf(stderr, "[survey] dress: PouchPlayer %#llx has no equipment user\n", (unsigned long long)stalkers[i].actor); continue; }
         if (dress_slot >= 0) {
             for (unsigned k=0;k<3;k++) if (dress_slot==(int[]){0,7,8}[k]) twin_items[k].manual=held[0]!=0;
-            equip(eu, (uint32_t)dress_slot, held[0] ? &one : &empty, held[0] ? dress_dye : -1, 0, 0);
+            if (!held[0] && (dress_slot==0 || dress_slot==8))
+                twin_equip(equip,eu,pouch_eu(player),dress_slot);
+            else equip(eu, (uint32_t)dress_slot, held[0] ? &one : &empty, held[0] ? dress_dye : -1, 0, 0);
             fprintf(stderr, "[survey] dress: slot %d <- \"%s\"\n", dress_slot, held);
         } else {   /* his own look (hair and underwear) by name, an outfit, or twinning: "" is "whatever the player has on" */
             memset(twin_items,0,sizeof twin_items);
@@ -437,7 +571,7 @@ static void dress_run(uintptr_t player) {
             equip(eu, 11, lonk_outfit ? &set_ptr[2] : lonk_twin ? &empty : &lower, -1, 0, 0);
             if (lonk_outfit) fprintf(stderr, "[survey] dress: %s, %s, %s (and your weapons)\n", set[0], set[1], set[2]);
             equip(eu, 19, &hand, -1, 0, 0);
-            if (lonk_twin) for (unsigned w = 0; w < 3; w++) equip(eu, (uint32_t[]){0, 7, 8}[w], &empty, -1, 0, 0);   /* and your sword, bow, shield */
+            if (lonk_twin) for (unsigned w = 0; w < 3; w++) twin_equip(equip,eu,pouch_eu(player),(unsigned[]){0,7,8}[w]);   /* and your sword, bow, shield */
             if (lonk_twin && !lonk_outfit) fprintf(stderr, "[survey] dress: twins (your outfit and weapons), arm %s\n", hand);
             if (!lonk_twin) fprintf(stderr, "[survey] dress: %s, %s, %s, arm %s\n", hair, upper, lower, hand);
         }
@@ -784,7 +918,7 @@ static void twin_reset(void) {
     lonk_winding = 0;
     if (lonk_emote == GAIT_EQUIP) lonk_emote_left = 0;
 }
-static int player_drawn, ride_stowed;
+static int player_drawn, ride_stowed, block_shield, block_weapon;
 /* Autonomous shots need a distinct equipped twin link. Neither the
    player's drawn state nor the count in the player's quiver is relevant. */
 static int twin_bow_ready(uintptr_t pe, uintptr_t twin) {
@@ -815,6 +949,16 @@ static void twin_draw(uintptr_t player) {
             }
         return;
     }
+    block_shield=block_weapon=1;
+    for (unsigned i=0;i<stalker_count;i++) {
+        if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
+        uintptr_t eu=pouch_eu(stalkers[i].actor);
+        if (eu && eu!=pe) {
+            block_shield=!twin_usable(eu,pe,2);
+            block_weapon=!twin_usable(eu,pe,0);
+        }
+        break;
+    }
     /* Guarding with an empty sword hand still draws the shield. Keep the
        sword's reach animation and armed poses independent of that hand. */
     int yours = drawn(pe, 0), shield = drawn(pe, 4);
@@ -844,6 +988,8 @@ static void twin_draw(uintptr_t player) {
         }
         if (!available) yours = 0;
     }
+    if (block_shield) shield=lonk_shield=0;
+    if (block_weapon) yours=0;
     if (ride_stowed || rival_quiet()) yours = shield = lonk_bow = 0;
     lonk_armed = yours;
     lonk_arm_blunt = yours && ((test_combo && test_blunt) || bb_bool(player, "WeaponBlunt") == 1);
@@ -858,7 +1004,7 @@ static void twin_draw(uintptr_t player) {
     for (unsigned i = 0; i < stalker_count; i++) {
         if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
-        if (!eu) { twin_reset(); continue; }
+        if (!eu || eu==pe) { twin_reset(); continue; }
         /* his bow never stays out without yours: the game draws it on him by itself (he's the pause menu's Link: right after
            you picked up arrows it came out and sat in his left hand 80 s, till you picked up a mushroom; measured) */
         if (lonk_bow) {
@@ -902,7 +1048,7 @@ static void twin_draw(uintptr_t player) {
             int want = k ? shield : yours;
             if (want && !drawn(eu, link)) draw(eu, link);
             else if (!want && drawn(eu, link)) sheathe(eu, link, 0);
-            if (link == 4) lonk_shield = drawn(eu, 4);
+            if (link == 4) lonk_shield = want && drawn(eu, 4);
         }
     }
 }
@@ -982,6 +1128,27 @@ static int board_palette(uintptr_t model,const float *pos,const float *old,const
 /* The slide leaves are single samples. Cross-fade only the freshly
    drawn pose over the preceding buffer, in actor-relative coordinates.
    Never include root travel, an old costume, or the player's palettes. */
+/* Use the lateral axis as a reference even when the soles point
+   straight ahead or behind. Fall back to the banked deck on bad bones. */
+static void board_flip_mat(float *mat,const float *sole,const float *waist,float yaw) {
+    float u[3];
+    for (int k=0;k<3;k++) u[k]=waist[k]-sole[k];
+    float len=hypotf(hypotf(u[0],u[2]),u[1]);
+    if (!(len>=.35f && len<=1.4f)) return;
+    for (int k=0;k<3;k++) u[k]/=len;
+    float rx=cosf(yaw),rz=-sinf(yaw);
+    float f[]={-rz*u[1],rz*u[0]-rx*u[2],rx*u[1]};
+    len=hypotf(hypotf(f[0],f[2]),f[1]);
+    if (!(len>.1f)) return;
+    for (int k=0;k<3;k++) f[k]/=len;
+    for (int k=0;k<3;k++) {
+        int i=(k+1)%3,j=(k+2)%3;
+        mat[4*k]=u[i]*f[j]-u[j]*f[i];
+        mat[4*k+1]=u[k];
+        mat[4*k+2]=f[k];
+        mat[4*k+3]=sole[k]-.075f*u[k];
+    }
+}
 static void board_fade(uint64_t frame,const float *pos,const float *cell) {
     static float prev[3];
     static uint32_t owner;
@@ -1026,9 +1193,13 @@ static void board_fade(uint64_t frame,const float *pos,const float *cell) {
 static void board_place(uintptr_t player,uintptr_t him,uint64_t frame) {
     static uint32_t last_owner,last_shield;
     int riding=surf.pose!=0;
+    surf.restore=0;
     if (!him || lonk_paused || !lonk_twin || (!riding && !last_shield)) return;
     uintptr_t eu=pouch_eu(him),pe=pouch_eu(player),board=eu?eu_link_actor(eu,4):0;
     uint32_t owner_id=fuse_key(him+0x390), key=board?fuse_key(board+0x390):0;
+    if (riding && (surf.blocked || !eu || !pe || !twin_usable(eu,pe,2))) {
+        surf.pose=0; surf.blocked=1; riding=0;
+    }
     int restore=!riding && owner_id==last_owner && key==last_shield;
     last_owner=last_shield=0;
     if (!eu || !pe || eu==pe || !board || eu_link_actor(pe,4)==board ||
@@ -1084,6 +1255,9 @@ static void board_place(uintptr_t player,uintptr_t him,uint64_t frame) {
         if (!isfinite(sole[k]) || fabsf(sole[k]-pos[k])>2.5f) return;
         mat[4*k+3]=sole[k]-.075f*n[k];
     }
+    float waist[3];
+    if ((surf.pose==BOARD_ON || surf.pose==BOARD_MOVING) && body_bone(1,12,cell,frame,waist,&src))
+        board_flip_mat(mat,sole,waist,surf.yaw);
     /* Prefer the authored socket when the drawn model exposes it and
        its pivot agrees with the boots. Armor can omit non-skinned bones. */
     float socket[3];
@@ -1101,12 +1275,12 @@ apply:
     if (!wrote && !restore) return;
     surf.samples+=wrote;
     const TwinItem *item=&twin_items[2].copied;
-    if (!item->detail || !item->part[0]) return;
+    if (!item->detail || !item->part[0] || twin_bare(2,item)) return;
     for (int j=0;j<16;j++) {
         ShownPart *part=&fuse_shown[j];
         char name[ACTOR_NAME_CAP];
         if (part->owner!=him || part->owner_id!=owner_id || part->retired || part->hidden ||
-            part->link!=4 || !fuse_attached(part,board) || !part->key ||
+            part->link!=4 || fuse_parent(part->actor,NULL)!=board || !fuse_attached(part,board) || !part->key ||
             fuse_lookup(board+0x390,part->key)!=part->actor || fuse_foreign(part->actor,pe,eu) ||
             !actor_name_at(part->actor,name) || strcmp(name,item->part) ||
             gm(part->actor)!=part->model || read_ptr(part->model+0x60)!=read_ptr(model+0x60)) continue;
@@ -1118,4 +1292,4 @@ apply:
         }
     }
 }
-static int board_step(uint64_t,uintptr_t,const char *,const float *,float,float,int);
+static int board_step(uint64_t,uintptr_t,const char *,const float *,float,float,float,int);

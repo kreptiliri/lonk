@@ -1096,9 +1096,9 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
         /* Bullet time slows his entire body slot, but the player's bow
            still draws in real time. Correct only active air shots. */
         if (shown >= GAIT_BOW_AIR_LOAD && shown < GAIT_BLOCK) rate *= bow_clock_scale;
-        if (shown == GAIT_SURF && (surf.pose==BOARD_ON || surf.pose==BOARD_MOVING)) rate=.65f;
+        if (shown == GAIT_SURF && (surf.pose==BOARD_ON || surf.pose==BOARD_MOVING)) rate=.80f;
         /* Keep the hand sweep on dismount below the follow transition speed. */
-        if (shown == GAIT_SURF && surf.pose==BOARD_OFF) rate=.64f;
+        if (shown == GAIT_SURF && surf.pose==BOARD_OFF) rate=.85f;
         if (shown == GAIT_FLIP) rate = 1.6f;
         if (shown >= GAIT_WINDUP && shown < GAIT_CHARGE && lonk_winding < .16f) rate = 2.f;
         if (shown >= GAIT_CHARGE_FWD && shown < GAIT_HEAVY_WIND) rate = fminf(1.6f, fmaxf(.65f, speed / 1.7f));

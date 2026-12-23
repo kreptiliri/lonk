@@ -459,10 +459,10 @@ static void shore_support(int wet, int supported) {
 enum { BOARD_ON=3056, BOARD_MOVING, BOARD_WAIT, BOARD_GO, BOARD_RIGHT, BOARD_LEFT,
        BOARD_BRAKE, BOARD_SPIN, BOARD_JUMP, BOARD_FALL, BOARD_LOOP, BOARD_LAND, BOARD_OFF, BOARD_HIT };
 static struct surf_state {
-    int pose, request, airborne, previous, blocked, forced;
+    int pose, request, airborne, previous, blocked, forced, entry, restore;
     uintptr_t owner, shield;
     uint32_t owner_id, shield_id, player_id;
-    float v[3], up[3], feet[2][3], joints[4][3], yaw, lean, age, time, missing, stall, gap, recover, plane[3], roll;
+    float v[3], up[3], feet[2][3], joints[4][3], yaw, lean, age, time, missing, off_wait, absent, stall, gap, recover, plane[3], roll;
     unsigned writes, samples, socket, children, buffers;
 } surf;
 static void foot_ik(uintptr_t him, uint64_t frame, int posing) {   /* (posing: a loop played where he stands) */
