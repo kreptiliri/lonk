@@ -30,6 +30,20 @@ its transform every frame like any other piece makes it show up. Nothing ever st
 so the patch starts it itself, the way the game's own C++ callers do: a 0x30-byte request
 `{actor, name, slot 0, rate 1, -1, -1, 1}` passed to `0x4dc628`.
 
+I used to borrow the menu's equip poses for walking and running. Then you'd open `+`, try on a
+weapon and get one of his strides. Now I spawn only `zzLonkActor`. [make_mod.py](../mod/make_mod.py)
+builds him from your dump in eight RomFS files.
+
+- Three belong to him alone. His actor pack has its own shooter, his ASB has the edited animation
+  tree and his BAEV is a copy of the original animation events under his name.
+- Two RSDB tables, `ActorInfo` and `GameActorInfo`, each get a copy of the inventory actor's row
+  under the new name.
+- Both actors still use `PauseMenuPlayer`. I extend its effects in `ELink2` and sounds in `SLink2`,
+  then update the resource size table (`RESTBL`) so the game allocates room for everything.
+
+That leaves the stock `PouchPlayer` pack, tree and events untouched. The equip preview still uses
+all three. When I talk about changing a menu node below, it's in Lonk's copy.
+
 ## Walking and running
 
 PouchPlayer's ASB (`AS/PouchPlayer.root.asb`) has twelve commands and only one of them moves the whole body: the pause
@@ -260,7 +274,10 @@ let me copy just that slot. I keep the actor identities of the parts I moved int
 horn can go back into the menu scene without taking its replacement with it. I've checked a rock on a
 sword. I still want a dye-only change and a quick swap between two identically named weapons in play.
 
-Swimming, climbing and gliding (new): the mod adds five whole-body loops, `Swim_Move_Slow_F`, `Swim_Wait`,
+I check the part before I ask for the copy. Only three frozen items pass the shield check. For a
+powered shield he gets the bare shield. Devices and bombs on a melee weapon get the bare weapon too.
+
+For swimming, climbing and gliding the mod adds five whole-body loops, `Swim_Move_Slow_F`, `Swim_Wait`,
 `Climb_Wall_Move_U`, `Float_Glide_N` and a sword swing, `Sword_Attack_S1`. All of PauseMenuWait's cases were taken, so
 they hang under his fall (case 15, whose leaf has nothing under it), through five bool selectors nothing reaches, on
 three of Link's bools the menu's tree only reads in branches that aren't playing then: `WeaponFire` alone swims, with
@@ -301,6 +318,29 @@ The surface checks need a real ride.
 On a clean rising jump I fit gravity from the change in your vertical speed. If it falls in the low
 range (5–13 m/s²) he uses that for this jump. Otherwise he keeps 32 m/s². I don't infer gravity from
 where you are on the map.
+
+### Shield surfing
+
+In Buddy with a copied shield he watches for `SurfingOn`. Waiting for him to land first cost him
+the whole roll. Now he can take it over halfway through a hop, or push off at 7.8 m/s upwards from
+the ground. I found room for 14 `Shield_Board_*` clips in the same 404 nodes, from `Temperature`
+3056 to 3069. They cover getting on, riding, carving both ways, braking, spinning, jumping,
+falling, landing, getting off and hitting a steep face.
+
+The shield still belongs to his equipment link 4. I move its render matrices under his boots and
+leave foot IK off so it can't plant a foot through the board. During the roll the line from his
+soles to his waist turns the shield all the way round with him. On the ground it banks into turns.
+I give a fused part the same change of position and rotation only after checking the owner, shield
+and part. Otherwise a nearby sword fuse could go for a ride. I restore the matrices on the way out.
+
+I project gravity (28.5 m/s²) onto the slope from his floor ray and take off `1 + 0.025 × speed²`
+each second. He can leave the ground over a crest. He aims a metre ahead and 2.4 m to one side of
+you. Within a metre of that lead I leave his speed alone. He speeds up if he falls behind and
+brakes if he gets ahead. He coasts through the dismount and carries his speed into the run, up to a sprint.
+
+On clear ground I use `survey lonk surf run` for a short straight ride or `survey lonk surf pose 3056`
+for the mount. `survey lonk surf status` reports the clip, speed, gap and matrix writes, including
+the fused part. `survey lonk surf off` ends the test.
 
 ### Swimming and climbing
 
@@ -535,12 +575,12 @@ duplicate probes and reads and 0.90 ms after. The ranges overlap. That's an idle
 
 ## Coming back
 
-Every frame, first thing (also while the game is paused for a load), each body piece's name is read back from the actor
-(`actor+0x218`); a piece that no longer reads back is forgotten. PouchPlayer is also forgotten as soon as his body loses
+First thing every frame, even during a load, I read each body piece's name back from the actor
+(`actor+0x218`). If I can't read it I forget the piece. I forget `zzLonkActor` as soon as his body loses
 its model (`0xba8854` returns 0): on a death or a fast travel the game takes the body apart model and gear first, and the
 name only goes much later. In between, his gear code and the twin weapon code kept calling into the dying body; on the
 second fast travel in a row the game crashed in `0xcbffa0` (his equipment user) once that memory was reused. Once he's
-forgotten, nothing touches him. If that was PouchPlayer, Lonk respawns two seconds after the player stands somewhere real again (the player
+forgotten, nothing touches him. Lonk respawns two seconds after the player stands somewhere real again (the player
 actor that exists on the loading screen sits at the origin, so that doesn't count), whether his brain runs or a single
 mood does (with the brain off he used to stay gone: I fast-travelled and lost him). Nothing of the old body
 carries over: its animation slot (freed with it), a jump or an emote in progress. Tested by dropping Link from 150 m:
@@ -654,16 +694,26 @@ The runtime mirrors your melee attack commands (`CutS1`..`CutS4`, `CutSF`, `CutD
 
 I kept the game's original effects and added six direct calls to the `PauseMenuPlayer` ELink user.
 [make_mod.py](../mod/make_mod.py) adds `SwordBlurRef`, `EffectBlur` and the spine parameters to his
-actor pack and raises the resource size entries for the enlarged data. Together with the animation
-tree that's four files in the mod manifest.
+actor pack and raises the resource size entries for the enlarged data.
 
 The white trail starts on his own weapon. A charged sword spin uses the full circle, left or right.
 For a heavy slam or landing I cast down and turn the ring, dust and flash to fit the ground. They
 can't do damage. In one heavy release the blade tip went from 1.69 m above his feet to 2 mm in one
 frame. That's where I put the impact. `survey lonk vfx` reports the active slots, gait and clip clock.
 
+For a dragon part on his blade, `survey lonk vfx elemental on` lets me try the game's fire, ice or
+electric effect. I check the weapon's active element and look for an effect already playing on the
+part before starting one. I still want to check for doubles in play, so it starts off. Use
+`survey lonk vfx elemental off` to switch it back.
+
 For sound I ask the game's SLink2 users for swing, bow and voice cues. I give the bow a callback to
 play its own draw first and wait for a confirmed shot before release. Eating already had sound.
+
+I added ten calls to `PauseMenuPlayer`, taking it from 650 to 660. The Player bank covers starting
+to swim, answering your whistle, the scrape of the shield and a surf jump. I've seen the scrape
+start and stop in play. I leave the parry, melee and arrow blocks and the three landing sounds
+(metal, wood and stone) silent until I can confirm the `ReactionHit` and `M_Col_Static` banks are loaded.
+
 I check the owner and generation before moving or stopping a sound. `survey lonk sfx on|off|status`
 controls these extra cues (on by default). In the [floating HUD](../README.md#floating-hud) they're
 under **Style & more → Poses & options**. I've counted starts and stops. The mix still needs a listen.
@@ -672,8 +722,16 @@ under **Style & more → Poses & options**. I've counted starts and stops. The m
 
 Bow mirroring uses `HoldAnimationType` cases `27`–`33` layered over ground strides (and `Fall_Loop` + bow arms in mid-air), with dedicated `A_Pose_Bow_Wait` at rest so his feet stay planted when carrying an undrawn bow. Aim pitch comes from your wrist line via bounded lean, and walking aim restores step rise and sway from relative ankle heights.
 
-- **Real recoverable arrows:** `PouchPlayer` already owns a `Shooter` component with a `NormalArrow`, but binds it to the inventory scene with a pool of 1. The mod expands `CreateNumOnInitialization` and `MaxActors` from 1 to 6 in `ShooterParam`. On aim, the runtime nocks one of Lonk's own arrows, moves it to the world scene along his wrist line, and fires it natively when your shooter counter advances, copying velocity, power and flight parameters while suppressing shots through the player. Landed arrows persist in the world and can be picked up; when all six slots are full, the oldest landed arrow is returned natively via `0x1bfa7a8` (and unused nocked arrows return on draw cancel).
-- **Fused arrows:** When you fuse a material to your arrow, the runtime reads the attached actor off your arrow's `Shootable` component (`+0x228` -> `+0x440` -> `+0x130`) and spawns a separate attachment copy for Lonk through a private asynchronous watcher, attaching it via `0x1d1ee5c` without touching your inventory, refund or durability paths. Mid-draw swaps and cancels update or clear his attachment cleanly, and nearby terrain guards reduce accidental self-hits on explosive/elemental fuses.
+The inventory shooter has one `NormalArrow`. In Lonk's own `ShooterParam` I raise both
+`CreateNumOnInitialization` and `MaxActors` to six. He nocks one, brings it into the world along his
+wrist line and fires when your shooter counter advances, copying the shot's speed, power and flight
+parameters. I check the line past you first. You can pick up landed arrows. When all six slots fill
+I return the oldest landed arrow through `0x1bfa7a8`. Cancelling a draw returns the nocked one too.
+
+I read the part on your arrow from `Shootable` and only copy two physical materials. Explosive,
+elemental and homing fuses stay on your arrow alone. For an allowed part I spawn a separate copy
+and attach it through `0x1d1ee5c`. Changing your mind mid-draw changes or clears his part without
+spending anything from your pouch. Shots he decides to take himself are always plain.
 
 In mid-air a blank aim slot can last 100 ms. I let the pose bridge that gap and two release frames.
 The actual shot still follows the shooter counter. A throw makes him turn to watch. Long slow-motion
@@ -695,11 +753,11 @@ physics step and sleep through the rest of the swing.
   (`GuardJust`). A contact in the first 0.24 s of your `GuardJust` interrupts him even if my blade check missed
   the shield. I never have to write your life or call the damage routine myself.
 
-Normally the first contact ends the attack. In a duel with friendly fire on I keep the same attack id through
-the sweep. The first thing the blade touches can be something else entirely, with your shield still to come.
+I keep the same attack id through the sweep against monsters and in a duel with friendly fire on.
+The first thing the blade touches can take no damage at all, with a monster or your shield still to come.
 I stop the sensor and restore its layer and disable bit when the window closes, he changes weapon or mood,
 you change friendly fire, or 30 frames go by. If his copy of your weapon goes missing, two failed checks of
-his link get him another one.
+his link get him another one. I keep checking even if it broke on the last kill and the fight is over.
 
 `survey lonk ff auto` switches to 14 in `duel` only. `on` and `off` override that in every mood. Arrows have
 their own sensor. I spent a while watching him draw a bow that couldn't hurt you because I'd asked for `Weapon`
@@ -741,31 +799,59 @@ goes straight back. I leave the camera transform to the game.
 
 ## Fighting beside you and Medic
 
-Every quarter second on the ground he casts 16 rays out to 18 m around himself and four out to 8 m
-around you. When you're aiming or attacking, seven more go 34 m along your facing at different slopes.
-He keeps up to eight sightings. I check the actor, instance ID and life before using one. The lock-on
-target I made for duels is called `Enemy_Drake_Attention`. Counting that as an enemy would have him
-trying to fight his own reticle.
+In **Buddy** he stays close and joins in. Give him `survey lonk fight` and he'll go looking for
+monsters on his own. Between sightings he follows you, still in **Fight**. A kill doesn't end the
+hunt. Pick **Duel** or **Nemesis** and he's after you instead.
 
-I match 44 boss and large-enemy names in 1.4.3. I use the main actor and ignore loose parts. In
-`buddy`, `fight` and `spar` he can take a path round the body or stand off with a bow for a high
-target. The shot needs a clear line past you and a ray back to the same opponent. Those arrows are
-plain, on layer 9. He only copies a fuse when he's copying your shot.
+Every quarter second on the ground he casts rays round both of you. He breaks off if either he
+or his opponent gets too far from you.
 
-If you take a hit, a threat within 5 m gets priority. With your weapon drawn he can also turn on one
-closing within 4 m. Sneaking keeps him out of it. In `fight` there's still a one in five roll for the
-barrel trick if there's room. After a kill he waits for two clear scans before he can cheer, longer
-for a boss. I can't tell from an empty patch of ground whether a whole boss fight is over. I still
-need real camps and bosses to check his choices and the shots.
+| Mode | Around Lonk | Around you | Chase limit |
+|---|---|---|---|
+| Buddy or Spar | 16 rays to 18 m | 4 rays to 8 m | 24 m |
+| Fight | 24 rays to 32 m | 4 rays to 14 m | 54 m |
+
+When you're aiming or attacking, seven more go 34 m along your facing at different slopes. He keeps
+up to eight sightings. I check the actor, instance ID and life before using one. I match 44 boss
+and large-enemy names in 1.4.3, ignoring loose parts and the `Enemy_Drake_Attention` I made for
+duels. Otherwise he'd try to fight his own reticle.
+
+He favours wounded enemies. Normally a change of target takes two scans. He can switch straight away if he loses sight of his
+target, kills it or has to get a monster off you. Take a hit and a threat within 5 m gets priority.
+With your weapon drawn he watches for one closing within 4 m. Sneaking keeps him out of it.
+
+He used to spend 2.6 s circling a Bokoblin the way he circles you. Now he sprints in from beyond
+4 m. Once he's facing the right way and in reach, 0.12 s of approach and 0.36 s of wind-up can
+put him into his first cut in 0.48 s. He leaves a 0.16 s opening after a burst. He mixes dash cuts,
+combos and jump attacks even with a two-hander. If the enemy has four points of life or less he skips the wind-up.
+
+Two close fighters within 2.8 m can get a charged 360° spin. If they get on opposite sides of him
+he tries to work round the outside. When rushed he can dodge or brace behind his shield and come
+straight back with a counter. He'll close on a reachable ground target out to 15 m. For a flyer he
+looks for a bow shot right away. He needs a clear line past you and a ray back to the same opponent.
+Those plain arrows use layer 9 and his equipped bow's base attack. In a duel I keep the power at 1.
+
+I use **Wave ×3** in the [floating HUD](../README.md#floating-hud) to give him three opponents.
+The survey has one spawn slot, so the panel watches the log for each arrival before sending the next
+request. In one fight he got all three killing blows and left dinner 64 cm from you. He waits for
+two clear scans before he can cheer, longer for a boss. An empty patch of ground still can't tell
+me whether a whole boss fight is over.
 
 I can measure what he does to a monster. I don't get a reliable hit back from the monster on his menu body.
 For now, crowded within 1.55 m for 0.55 s between attacks, he staggers and loses four points off my own
 counter. He can retreat and eat as often as he needs to when he's on your side.
 
-Medic watches **your** life. A drop leaving 1 to 16 quarter-hearts gives him 10 s to get to you. He breaks
-off the fight and, on land within 2.4 m of you and less than 1.8 m above or below you, asks for one
-`Item_Fruit_A` at your feet. That starts a 45 s wait before he can do it again. You pick it up and eat it
-yourself. Recover above four hearts and he calls it off. He won't do it in `stay`, while he's mad at you,
+**Medic** watches your life. A hit leaving you alive on four hearts or less gives him 10 s to get
+within 2.4 m of you and less than 1.8 m above or below you. I tried cooked dishes first. Without
+the recipe data they had no healing value of their own. Eight roasts, including fish, did.
+
+- With 7–16 quarter-hearts left he picks one of four meals worth 2¼ or 3 hearts.
+- With 1–6 left he picks from the other four, worth 4½ or 6 hearts.
+
+He checks four spots by your feet for flat, dry ground and a little room downhill. On a gentle
+slope he used to go back and forth between helping and fighting. Now he sticks with the delivery.
+The 45 s wait starts only when the game accepts the spawn request. You pick it up and eat it yourself.
+Recover above four hearts and he calls it off. He won't do it in `stay`, while he's mad at you,
 during a rivalry or with friendly fire on.
 
 ## How a duel ends
@@ -828,6 +914,6 @@ one C file, `games/totk/runtime/world_survey.c`. It includes these in order from
 
 That's a unity build. A `static` helper in an earlier file is visible to the ones below it. Compile the
 entry point once. `KEEP` puts a variable in `__DATA,__lonk_keep`. On reload I match symbols by name and
-size and copy the ones that still match. An ordinary static starts over (the wait between Medic apples,
+size and copy the ones that still match. An ordinary static starts over (the wait between Medic meals,
 for instance). Keep the declarations in order. Touch `world_survey.c` after changing an included file
 for an incremental app build. Make doesn't see those changes. The plugin script recompiles it every time.

@@ -2,29 +2,33 @@
 
 A second Link for *Tears of the Kingdom*. He follows you around, copies your jumps, hides from you and brings
 you a pepper when you're cold. Dress him like you and go find a Bokoblin. He'll fight beside you. Come out
-of it with a heart left and he might bring you an apple. Swing at him twice and you might have another fight.
+of it with a heart left and he might bring you dinner. Swing at him twice and you might have another fight.
 
 [Trying it](#trying-it) takes an Apple silicon Mac, a source build of [MacNativeGames](https://github.com/ly05010419/MacNativeGames),
 your own dump of 1.4.3 and a copy of your profile. It's single player. The [floating HUD](#floating-hud) is optional.
 
 ## Where he's at
 
-- **He has a body, Link's own.** Link himself can't be spawned twice, so he's the Link from the inventory screen, which
-  I spawn with the game's own actor manager. That one looked invisible outside the menu, but it turned out he was just
-  teleporting himself to the middle of the map every frame. Pinned next to you, he's there.
+- **He has a body, Link's own.** Link himself can't be spawned twice, so I made a copy of the inventory
+  Link. He looked invisible outside the menu, but it turned out he was just teleporting himself to the
+  middle of the map every frame. Pinned next to you, he's there. Open `+` and the original still tries
+  on your weapons the way he always did.
 - **He gets dressed.** As your twin he waits out of sight while his clothes go on. He watches your armor,
   dyes, weapons and fused parts. Give him an outfit of his own and he still copies your weapons.
 - **He runs and sprints** with Link's own strides. He finds the ground with physics rays, so sky islands,
   caves and bridges count. I bend his knees to put his feet on slopes. Uphill he uses Link's longer steps.
 - **He climbs and swims.** He catches the wall in a hang, fits his hands and feet to it and checks there's
   room to pull himself up. In deep water he swims with a push on each stroke and treads water when you stop.
+- **He shield surfs.** Equip a shield, let him copy it in Buddy and [take him downhill](docs/how-it-works.md#shield-surfing).
+  He rolls onto it in the air, carves along beside you and coasts as he puts it away.
 - **He glides** off a ledge beside you, banking into turns. He hasn't got a paraglider of his own yet.
   On horseback or at the controls of a vehicle, look behind you. He tries to follow on foot over dry ground.
   If the route runs out he waits for you to get off.
 - **He sees.** A ring of rays tells him what's nearby. He also reads what you're doing from your animation
   commands. If you die he comes back a couple of seconds after you do.
 - **He can hurt things.** His sword has its own attack body. I turn it on for the part of the swing that
-  hits. I caught him taking a monster's last point of life while Link stood still targeting it.
+  hits. Corner him with two monsters and he can spin through both. He dodges out of a tight spot,
+  comes straight back swinging and draws his bow for flyers.
 - **He can hurt you too.** Hold ZL in a duel and you can lock onto him, block and parry. His cuts and arrows
   can kill you. I use `survey lonk ff off` for practice.
 
@@ -45,7 +49,7 @@ and play when you stand still.
 | wander | picks somewhere he can walk to, goes there and looks around or has a snack |
 | hide | finds a spot you can't see. Find him and he runs |
 | race | races you up to 44 m along a clear stretch. From the panel he waits for you to set off |
-| fight | goes after an enemy with his weapon or bow. Sometimes he still plants a bomb barrel and runs |
+| fight | hunts monsters farther afield, follows you between sightings and keeps looking after a kill |
 | spar | joins in against an enemy he's seen you fighting |
 | flee | takes the clearest way away from you |
 | party | celebrates |
@@ -53,17 +57,22 @@ and play when you stand still.
 | photo | gets in your shot, over your shoulder for a selfie |
 | duel | circles, guards, dodges and attacks you. Hold ZL to target him. Whistle to end it |
 
-Take a hit that leaves you alive on four hearts or less and he can break off a fight to bring you an
-apple. That's **Medic**. He has to reach you on land and you have to pick it up. He won't do it during
-a rivalry or with friendly fire active. **Nemesis** is a hunt you start yourself.
+Pick **Buddy** and he stays close. Pick **Fight** for [PvE](docs/how-it-works.md#fighting-beside-you-and-medic)
+and he looks for monsters out to 32 m and can chase them up to 54 m from you. In **Duel** you're
+his opponent. In **Nemesis** he hides and hunts you.
+
+Take a hit that leaves you alive on four hearts or less and he can break off a fight to bring you
+one of eight roasted meals. That's **Medic**. He saves the best ones for when you're down to a heart
+and a half. He needs a flat, dry spot near your feet. Pick it up and eat it yourself. He won't do
+it during a rivalry or with friendly fire active.
 
 While he's following you he watches you too.
 
 - Target an enemy and he turns to face it. He can join in, circle round a big enemy or try a clear bow
   shot at a flying one. If something closes in on you he can switch targets. Sneak and he holds back.
 - He copies your side hops, flips, one- and two-handed attacks and bow shots, even in the air. He fires
-  real arrows you can pick up and copies a fuse without spending yours. Throw something and he'll turn
-  to watch it go.
+  real arrows you can pick up. He has six of his own to reuse, copies only two physical fuses and
+  leaves your pouch alone. Throw something and he'll turn to watch it go.
 - He crouches and follows your footsteps through low passages. On a jump he watches how fast your rise
   slows down so he can jump with you in low gravity.
 - Take out the camera and he tries to get in the shot. In a selfie he's behind your shoulder.
@@ -72,13 +81,12 @@ While he's following you he watches you too.
   might settle down and have a snack.
 - Swing at him once and you can get a prank. Swing twice in 4 s facing him within 3 m, clear of enemies,
   and he can put on the Yiga set and challenge you. **With friendly fire on Auto this can kill you.**
-- Whistle and he comes running. Whistle again within 5 s and he stays till the next one. In a duel or
-  a hunt the first whistle calls it off.
+- Whistle and he comes running. Whistle again within 5 s and he stays till the next one. In Duel or
+  Nemesis the first whistle calls it off. In Fight he comes back for 15 s, then resumes hunting.
 
 ## Where he's going
 
-I'd like to take him shield surfing, give him a paraglider of his own and get the inventory poses back
-the way they were. I'd also like him to know when a monster actually hits him.
+I'd like to give him a paraglider of his own and have him know when a monster actually hits him.
 
 ## What I built
 
@@ -88,8 +96,9 @@ This repo contains my runtime sources, an integration patch and tools. You suppl
 - `patches/lonk.patch`: the ordered includes in `world_survey.c` and address definitions in `game_version.h`.
 - `patches/BASE_COMMIT`: the MacNativeGames commit the patch applies to.
 - `apply.sh`: applies the patch and copies the modules into `games/totk/runtime/lonk/`.
-- `mod/make_mod.py` builds four private RomFS files from your dump. It edits his animation tree and actor
-  pack (six arrows and sword blur), adds six effect calls to ELink and updates the resource size table.
+- [mod/make_mod.py](mod/make_mod.py) builds an [eight-file RomFS overlay](docs/how-it-works.md#picking-a-body)
+  from your dump. Lonk gets his own actor (`zzLonkActor`), animations and shooter. The inventory keeps
+  the stock `PouchPlayer` for equip previews.
 - `tools/plugin.sh`: builds his code as a hot-reload plugin (see below).
 - `tools/lonk_panel.swift`: a floating control panel (see below).
 - `tools/observatory/`: the readers for the whole-session recordings (`lens.py`, python 3, nothing to install).
@@ -126,7 +135,8 @@ python3.14 "$port/build_app.py" "/path/to/base.xci" -k "/path/to/prod.keys" \
 
 The build tree contains both `build/v143` and `extracted/v143/romfs`. Build his mod there
 with [asb](https://github.com/dt-12345/asb). Use a fresh output folder each time. Keep the mod and the
-`mod.work` folder next to it private. Both contain data from your game.
+extracted files private. If you're updating from a build that used `PouchPlayer` for Lonk, rebuild
+the overlay and restart with it.
 
 ```sh
 tree="$work/totk"
@@ -187,10 +197,12 @@ if you want it set from his first frame. His timers count 60ths of a second.
 | `survey lonk start [mood]` | spawn him or change his mood. Omit the mood and he picks for himself. Give him one and the brain stays off |
 | `survey lonk <mood> <frames>` | pick any name in the [mood table](#where-hes-at), including `stay`, `party`, `mad`, `photo` and `spar`. Try `survey lonk buddy 3600` for a minute |
 | `survey lonk brain <frames>` | let him choose again |
+| `survey lonk fight` | keep hunting monsters until you change moods. Use `survey lonk start fight` if he isn't there yet |
 | `survey lonk duel` | start a duel with him. Whistle to disengage. Give him 10 s before another |
 | `survey lonk ff auto\|on\|off\|status` | Auto lets his melee hit you in a duel, On in every mood, Off in none. He only aims arrows at you in a duel with friendly fire enabled. `ff status` reports the setting |
-| `survey lonk sfx on\|off\|status` | switch his extra swing, bow and voice cues on or off, or check playback counts. On by default |
+| `survey lonk sfx on\|off\|status` | switch his extra sounds on or off, including swimming and surfing, or check playback counts. On by default |
 | `survey lonk vfx` | check active effects and the current clip clock |
+| `survey lonk vfx elemental on\|off` | try fire, ice or electricity on his dragon-part weapons. Off by default |
 | `survey lonk nemesis [on\|off\|status]` | start him first, let him dress and get clear of enemies. Bare `nemesis` toggles the hunt. `nemesis status` reports phase, life, apples left, cooldown and friendly fire |
 | `survey lonk twin` / `survey lonk naked` | copy your clothes and weapons, dyes and fuses included, or go back to his underwear |
 | `survey lonk outfit <set\|random>` | keep copying your weapons with a different set of clothes. Sets are listed below |
@@ -228,18 +240,24 @@ The translucent panel floats over the game, even in full screen. The game keeps 
 the camera with the backtick key (`` ` ``) to click or drag the panel. **⌥L** hides and shows it. **Mini** folds it down
 to **Expand**. If it says **⌥L busy**, use Mini and Expand. The top right button changes from Hide to Quit.
 
-- **Buddy**, **Brain** and **Stay** change what he's doing. **Call Buddy** breaks off a fight with you and
-  calls him over, spawning him if he's missing. **Spawn twin** sends `twin` then `start`, with his brain on.
+- **Buddy** keeps him beside you. **Fight** sends him after monsters. **Brain** lets him choose and
+  **Guard** tells him to stay. **Call Buddy** calls him back, spawning him if he's missing.
+  **Spawn twin** sends `twin` then `start`, with his brain on.
 - **Duel · 1v1** and **Nemesis** start fights with you. **Auto**, **On** and **Off** set friendly fire.
   **Stop** stops him. **Save 15s** writes the last 15 seconds of both Links.
+- Under **Enemies**, **Random Foe** puts a skirmish enemy 10 m ahead. **Wave ×3** asks for three
+  different ones in a staggered line. With a live log the panel waits for each spawn before asking
+  for the next. **Spawn ▾** lets you pick from 21 enemies under **Skirmish** and **Bosses & Heavy**.
 - **Style & more** has **Twins**, **Yiga**, **Wild** and **Random**, the outfits, emotes, other moods and
   poses. **Poses & options** has **Nemesis off**, **Nemesis status**, **Friendly fire status**,
-  **SFX on**, **SFX off**, **SFX status**, the switches for picking Buddy and Stalk, and **Quit HUD**.
+  **SFX on**, **SFX off**, **SFX status**, **VFX status**, the switches for picking Buddy and Stalk, and **Quit HUD**.
 
-The first argument defaults to `TOTK_INPUT_FILE`. A second can point at a different log. I normally let it
-read `~/Library/Logs/MacNativeGames/totk.log`. **Sent** means the line was written. The panel shows the two
-newest matching log lines and updates mood and friendly fire highlights from them. A highlight can
-outlast a mood, so check status if you're unsure.
+The strip shows his mode, friendly fire (**FF**), **SFX** and how fresh the log is. The highlights
+follow the log too. **Live** means it changed in the last 8 s. **Stale** or **Offline** means you
+can't count on those settings being current. In Mini, hover over **Expand** for the same readout.
+
+The first argument defaults to `TOTK_INPUT_FILE`. A second can point at a different log. Otherwise
+the panel uses `TOTK_LOG_FILE` or the port's usual `totk.log`. **Sent** means it wrote the command.
 
 ### Recording a run
 
@@ -262,6 +280,8 @@ like Link, `find in rock` to find where he got into a wall and `compare feet` to
 | Command | What it does |
 |---|---|
 | `survey lonk pose <name>` | play a loop for 5 s. `swim`, `fastswim` (preview), `tread`, `climb`, `cling`, `climbdown`, `climbleft`, `climbright`, `glide`, `swing`, `bowidle`, `bowwalk`, `bowair` or `off` |
+| `survey lonk surf run` / `survey lonk surf off` | try a straight ride for up to 5 s or end the test. Use Buddy with a copied shield on clear ground |
+| `survey lonk surf pose <3056..3069>` / `survey lonk surf status` | preview one of 14 clips or check his pose, speed and shield placement |
 | `survey lonk testclimb <up m> <sideways m>` / `survey lonk testclimb off` | hold him on a wall near you or let him go. `survey lonk testjump` makes him climb-jump |
 | `survey lonk swim <lift> <tread lift> <tilt> <push>` | tune his two heights, head-up angle and stroke surge |
 | `survey lonk drawat\|putat <0..1>` | set when the weapon moves between his hand and his back during the clip |
@@ -298,9 +318,9 @@ Changes to the RomFS mod need a new mod build and a restart.
 - **Water, walls and air.** I've measured a wall grab and pull-up and a short test glide. The first turn
   onto a wall and the switch to landing can jerk. I still want to try the new shore transitions, updrafts,
   riding routes, shrine corners and low-gravity jumps with someone playing.
-- **Clothes and the menu.** He shares the inventory Link's animation tree. Holding items or previewing
-  weapons can still play the wrong pose in the menu. I'm still checking the first visible frame, dye-only
-  changes and fast swaps between weapons with the same name.
+- **Clothes and fuses.** I'm still checking dye-only changes and fast swaps between weapons with the
+  same name. He uses a bare shield for powered fuses. I still want to try more downhill runs with
+  fused shields and check for doubled effects on dragon parts.
 - **Reactions and sound.** The camp check finds the prop, so even an unlit fire can count. I still need
   to check the cues during ordinary play and listen to the mix.
 
