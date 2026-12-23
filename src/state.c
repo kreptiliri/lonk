@@ -70,7 +70,7 @@ static KEEP char dress_name[64];
 static KEEP int lonk_outfit;   /* "survey lonk outfit <set>": an armor set's number (Armor_<n>_Head/Upper/Lower), 0 = his own look */
 static KEEP int lonk_twin;   /* "survey lonk twin": he wears what you wear (and changes when you do); "survey lonk naked" undoes it */
 static int lonk_watch_cmds;   /* "survey peek watchcmds": log the player's slot commands whenever they change */
-static KEEP int dress_dye;   /* "survey equip <slot> <Name> [dye]": the colour variation, 0 = undyed */
+static KEEP int dress_dye;   /* "survey equip <slot> <Name> [dye]": the colour variation, -1 = default, 0 = blue */
 static KEEP unsigned dress_left, dress_watch;
 static KEEP int lonk_gait = -1;   /* the gait last set on PouchPlayer (pouch_gait), -1 = not yet */   /* a fresh PouchPlayer gets dressed 60 frames in; then isAllCreated is logged */
 static KEEP struct { uintptr_t actor; char name[64]; } stalkers[STALK_MAX];
@@ -433,6 +433,9 @@ static void spawn_request(const char *tag, const char *name, const float *off, u
     fprintf(stderr, "[survey] tag=%s status=spawn_requested frame=%llu ok=%d result=%u preactor=%p\n", tag, (unsigned long long)frame, ok, result, pre);
     if (ok && pre) { spawn_pre = (uintptr_t)pre; spawn_left = SPAWN_WATCH_FRAMES; }
 }
+#if defined(TOTK_GAME_V143)
+static void dress_begin(uintptr_t owner, uint32_t id, uint64_t frame);
+#endif
 static void spawn_watch(uint64_t frame) {
     unsigned at = 0;
     uintptr_t actor = spawn_find_actor(&at);
@@ -452,10 +455,13 @@ static void spawn_watch(uint64_t frame) {
             stalker_id[stalker_count] = id;
             stalkers[stalker_count].actor = actor;
             strcpy(stalkers[stalker_count++].name, spawn_name);
-        }
 #if defined(TOTK_GAME_V143)
-        if (spawn_body && !strcmp(spawn_name, "PouchPlayer")) { pouch_idle_left = 30; pouch_idle_tries = 10; dress_slot = -1; dress_left = 60; lonk_gait = -1; }
+            if (companion) {
+                pouch_idle_left=30; pouch_idle_tries=10; dress_slot=-1; dress_left=60; lonk_gait=-1;
+                if (lonk_twin || lonk_outfit) dress_begin(actor,id,frame);
+            }
 #endif
+        }
     } else if (!--spawn_left) {
         /* Keep polling the same preactor throughout backoff. A late body
            registered here cancels the retry before another can be submitted. */

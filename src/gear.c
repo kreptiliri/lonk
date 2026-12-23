@@ -103,10 +103,10 @@ static void drop_run(void) {
 static uintptr_t pouch_eu(uintptr_t actor) {
     static const uint32_t w_eu[] = {0xf9411408, 0xb4000068, 0xf9411900, 0xd65f03c0};
     uintptr_t (*get_eu)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xcbffa0, w_eu, 4);
-    return get_eu ? get_eu(actor) : 0;
+    return get_eu && actor ? get_eu(actor) : 0;
 }
-static unsigned dress_show(uintptr_t eu, uintptr_t world, bool quiet);
-static void dress_log(const char *when, uintptr_t player) {
+static unsigned dress_show(uintptr_t eu, uintptr_t world, uintptr_t pe);
+static void dress_log(const char *when) {
     static const uint32_t w_done[] = {0x52887508, 0x8b080008, 0xb9400109, 0x7100053f, 0x54000500, 0xb9400909};
     uint32_t (*all_created)(uintptr_t) = (uint32_t (*)(uintptr_t))game_fn(0x1b7be9c, w_done, 6);
     for (unsigned i = 0; i < stalker_count; i++) {
@@ -121,55 +121,150 @@ static void dress_log(const char *when, uintptr_t player) {
                 (unsigned long long)eu, all_created ? all_created(eu) : 0xffffffffu, state[9], state[10], state[11], state[19],
                 (unsigned long long)link[0][1], (unsigned long long)link[0][2], (unsigned long long)link[1][1], (unsigned long long)link[1][2],
                 (unsigned long long)link[2][1], (unsigned long long)link[2][2]);
-        if (all_created && all_created(eu)) {   /* again every check: a piece's model can arrive after the piece (real armor loads first) */
-            static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
-            uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_model, 5);
-            uintptr_t world_model = player && get_model ? get_model(player) : 0;
-            dress_show(eu, world_model ? read_ptr(world_model + 0x60) : 0, false);
-        }
     }
 }
 /* Every frame once he's dressed: the game keeps putting his pieces back in the menu's scene (that's the flashing, then no legs), so they
    go back to the world scene each frame. Logs how often that was needed every 10 s. */
-static unsigned fuse_show(uintptr_t eu, uintptr_t world, bool quiet);
-static void fuse_orphans_hide(uintptr_t eu, uintptr_t world);
-static unsigned fuse_parts(uintptr_t eu, uintptr_t out[4], unsigned only);
-/* Nearby creation numbers can also identify the player's new weapon.
-   Only undo scene changes we made ourselves, even after an actor address is reused. */
-static struct { uintptr_t actor, model; uint32_t key; } fuse_shown[16];
-static unsigned fuse_next;
-static void fuse_remember(uintptr_t actor, uintptr_t model) {
-    uint32_t key = fuse_key(actor + 0x390);
-    unsigned i = 0;
-    while (i < 16 && fuse_shown[i].actor != actor) i++;
-    if (i == 16) i = fuse_next++ % 16;
-    fuse_shown[i].actor = actor;
-    fuse_shown[i].model = model;
-    fuse_shown[i].key = key;
+static unsigned fuse_show(uintptr_t eu, uintptr_t world, uintptr_t owner, uintptr_t pe);
+/* Read a single snapshot of the same pouch bank used by empty-name equip.
+   No GameData reference or borrowed string survives the callback. */
+typedef struct { uintptr_t desc; int32_t index; uint8_t array, pad[3]; } PouchRef;
+_Static_assert(sizeof(PouchRef)==16, "pouch reference");
+typedef struct {
+    char name[64], part[64];
+    uint32_t dye;
+    int detail;
+} TwinItem;
+
+static int pouch_string(uintptr_t p, char out[64]) {
+    return p && read_mem(p,out,64) && memchr(out,0,64);
 }
-static int fuse_was_shown(uintptr_t actor, uintptr_t model) {
-    for (unsigned i = 0; i < 16; i++)
-        if (fuse_shown[i].actor == actor && fuse_shown[i].model == model &&
-            fuse_shown[i].key == fuse_key(actor + 0x390)) return 1;
+
+static int twin_item(unsigned k, TwinItem *out) {
+    static const uint32_t index_key[] = {0x90b81999,0x90b81999,0x90b81999,0x05777012,0xedb97ebf,0xeecbbe92};
+    const PouchRef *(*category)(uintptr_t,unsigned) = game_fn(0xd61a80,(uint32_t[]){0x51002028,0x71000d1f,0x54000169,0xb9418809,0x91002008},5);
+    bool (*child)(uintptr_t,PouchRef *,const PouchRef *,uint32_t) = game_fn(0x16fac0,(uint32_t[]){0x340007e3,0xf9400049,0xb40007a9,0xf9400528,0xb4000768},5);
+    bool (*integer)(uintptr_t,int32_t *,const PouchRef *,uint32_t) = game_fn(0x710a20,(uint32_t[]){0xd10103ff,0xa9017bfd,0xa90257f6,0xa9034ff4,0x910043fd},5);
+    bool (*element)(uintptr_t,PouchRef *,const PouchRef *,uint32_t,int32_t) = game_fn(0x282ed8,(uint32_t[]){0x34000563,0xf9400049,0xb4000529,0xf9400528,0xb40004e8},5);
+    bool (*color)(uintptr_t,uint32_t *,const PouchRef *,uint32_t) = game_fn(0x980288,(uint32_t[]){0xa9bc7bfd,0xf9000bf7,0xa90257f6,0xa9034ff4,0x910003fd},5);
+    bool (*name)(uintptr_t,const char **,const PouchRef *,uint32_t) = game_fn(0x6e76d0,(uint32_t[]){0xd10143ff,0xa9017bfd,0xf90013f7,0xa90357f6,0xa9044ff4},5);
+    *out = (TwinItem){0};
+    if (k>=6 || !category || !child || !integer || !element || !color || !name ||
+        read_ptr(survey_main+0x395dff0)!=survey_main+0x3ad66b0 ||
+        read_ptr(survey_main+0x39601e8)!=survey_main+0x3a81678) return 0;
+    uintptr_t gd=read_ptr(survey_main+0x3ad66b0), pm=read_ptr(survey_main+0x3a81678);
+    if (!gd || !pm) return 0;
+    const PouchRef *root=category(pm,(unsigned[]){0,1,3,4,4,4}[k]);
+    PouchRef indices={0}, item={0}, combined={0};
+    int32_t i=-1;
+    if (!root || (k>=3 && !child(gd,&indices,root,0x07d8b094)) ||
+        !integer(gd,&i,k>=3 ? &indices : root,index_key[k])) return 0;
+    if (i==-1) {
+        if (k>=3) strcpy(out->name,(const char *[]){"Armor_999_Head","Armor_Default_Upper","Armor_Default_Lower"}[k-3]);
+        out->detail=1;
+        return 1;
+    }
+    const char *s="";
+    if (i<0 || !element(gd,&item,root,0x4290322e,i) || !name(gd,&s,&item,0x25efa387) ||
+        !pouch_string((uintptr_t)s,out->name) || !out->name[0]) return 0;
+    if (k>=3) out->detail=color(gd,&out->dye,&item,0x9a5f7490);
+    else if (k!=1 && child(gd,&combined,&item,0x42a18401)) {
+        s="";
+        out->detail=name(gd,&s,&combined,0x25efa387) && pouch_string((uintptr_t)s,out->part);
+    }
+    return 1;
+}
+
+typedef struct {
+    TwinItem copied, pending;
+    int seeded, waiting, manual;
+} TwinWatch;
+static KEEP TwinWatch twin_items[6];
+static int twin_absent(unsigned link) {
+    unsigned k=link==0 || link==11 ? 0 : link==3 || link==14 ? 1 : link==4 ? 2 : 3;
+    return k<3 && twin_items[k].seeded && !twin_items[k].manual && !twin_items[k].copied.name[0];
+}
+static int twin_changed(const TwinItem *a, const TwinItem *b) {
+    return strcmp(a->name,b->name) || (a->detail && b->detail &&
+        (a->dye!=b->dye || strcmp(a->part,b->part)));
+}
+static int twin_confirm(TwinWatch *w, TwinItem now, int busy) {
+    if (!w->seeded || !twin_changed(&w->copied,&now)) {
+        if (!w->seeded || now.detail) w->copied=now;
+        w->seeded=1;
+        w->waiting=0;
+        return 0;
+    }
+    if (!w->waiting || twin_changed(&w->pending,&now) || w->pending.detail!=now.detail) {
+        w->pending=now;
+        w->waiting=1;
+        return 0;
+    }
+    if (busy) return 0;
+    w->copied=now;
+    w->manual=0;
+    w->waiting=0;
+    return 1;
+}
+
+/* Track only parts we actually promoted. A detach is observed at the
+   parent link, including replacement without an explicit equip call. */
+typedef struct {
+    uintptr_t owner, actor, model, menu, world, parent;
+    uint32_t owner_id, key, parent_id;
+    unsigned link, retries;
+    int retired, hidden;
+} ShownPart;
+static KEEP ShownPart fuse_shown[16];
+static KEEP unsigned fuse_next;
+static ShownPart *fuse_record(uintptr_t actor, uintptr_t model) {
+    uint32_t key=fuse_key(actor+0x390);
+    for (unsigned i=0;i<16;i++) {
+        ShownPart *p=&fuse_shown[i];
+        if (p->actor==actor && p->model==model && p->key==key) return p;
+    }
+    return NULL;
+}
+static int fuse_foreign(uintptr_t actor, uintptr_t pe, uintptr_t eu) {
+    if (!pe || !eu || eu==pe) return 1;
+    for (unsigned i=0;i<20;i++)
+        if (actor==eu_link_actor(pe,i) || actor==eu_link_actor(eu,i)) return 1;
+    uintptr_t parts[4];
+    unsigned n=fuse_parts(pe,parts,3);
+    for (unsigned i=0;i<n;i++) if (parts[i]==actor) return 1;
     return 0;
 }
-static unsigned fuse_hide_left;   /* out of twins: his weapons hide, so their fused parts go to the menu's scene too, a few times over 2 s */
-static void fuse_hide_all(uintptr_t eu, uintptr_t world) {
-    static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
-    static const uint32_t w_bind[] = {0xaa0003e8, 0xf9403000, 0xf100001f, 0xfa411004, 0x54000081};
-    uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_model, 5);
-    void (*bind)(uintptr_t, uintptr_t) = (void (*)(uintptr_t, uintptr_t))game_fn(0x585d58, w_bind, 5);
-    uintptr_t parts[4];
-    unsigned n = fuse_parts(eu, parts, 3);
-    if (!get_model || !bind || !fuse_menu_scene) return;
-    for (unsigned i = 0; i < n; i++) {
-        uintptr_t model = get_model(parts[i]);
-        if (!model || read_ptr(model + 0x60) != world) continue;
-        char text[64] = "?";
-        actor_name_at(parts[i], text);
-        if (!fuse_was_shown(parts[i], model)) continue;
-        bind(model, fuse_menu_scene);
-        fprintf(stderr, "[survey] fuse: %s hidden with his weapons\n", text);
+static int fuse_attached(const ShownPart *p, uintptr_t parent) {
+    return p->parent==parent && parent && p->parent_id==fuse_key(parent+0x390);
+}
+static void fuse_retire(uintptr_t owner, uintptr_t eu, uintptr_t pe, uintptr_t world) {
+    uintptr_t (*model)(uintptr_t)=game_fn(0xba8854,(uint32_t[]){0xf9411408,0xb4000168,0xf9400500,0xb4000100,0xf9400008},5);
+    void (*bind)(uintptr_t,uintptr_t)=game_fn(0x585d58,(uint32_t[]){0xaa0003e8,0xf9403000,0xf100001f,0xfa411004,0x54000081},5);
+    if (!model || !bind || !world || !pe || pe==eu) return;
+    for (unsigned i=0;i<16;i++) {
+        ShownPart *p=&fuse_shown[i];
+        if (!p->key || !p->owner_id || p->owner!=owner || p->retired || p->world!=world || p->menu!=fuse_menu_scene ||
+            p->owner_id!=fuse_key(owner+0x390)) continue;
+        uintptr_t current=eu_link_actor(eu,p->link);
+        int attached=fuse_attached(p,current);
+        int hide=!lonk_twin || twin_absent(p->link);
+        if (attached && (!hide || p->hidden)) continue;
+        if (p->retries++>=90) { p->retired=1; continue; }
+        if (p->retries>2 && p->retries%15) continue;
+        if (fuse_lookup(owner+0x390,p->key)!=p->actor) { p->retired=1; continue; }
+        if (fuse_foreign(p->actor,pe,eu)) continue;
+        if (!hide) {
+            uintptr_t parts[4];
+            unsigned n=fuse_parts(eu,parts,3), j=0;
+            while (j<n && parts[j]!=p->actor) ++j;
+            if (j<n) continue;
+        }
+        if (model(p->actor)!=p->model) { p->retired=1; continue; }
+        if (read_ptr(p->model+0x60)==world) bind(p->model,p->menu);
+        if (read_ptr(p->model+0x60)==p->menu) {
+            p->retired=!attached; p->hidden=attached;
+            p->retries=0;
+        }
     }
 }
 static void dress_keep(uintptr_t player) {
@@ -183,10 +278,11 @@ static void dress_keep(uintptr_t player) {
     for (unsigned i = 0; i < stalker_count; i++) {
         if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
-        if (eu && world && all_created(eu)) moved += dress_show(eu, world, true);
-        if (eu && world && lonk_twin) moved += fuse_show(eu, world, true);   /* (each new part logged once) */
-        if (eu && world) fuse_orphans_hide(eu, world);
-        if (eu && world && !lonk_twin && fuse_hide_left && (fuse_hide_left = tick_down(fuse_hide_left)) % 30 == 0) fuse_hide_all(eu, world);
+        uintptr_t pe=pouch_eu(player);
+        if (!eu || !world || !pe || eu==pe) continue;
+        fuse_retire(stalkers[i].actor,eu,pe,world);
+        moved+=dress_show(eu,world,pe);
+        if (lonk_twin && all_created(eu)) moved += fuse_show(eu,world,stalkers[i].actor,pe);   /* (each new part logged once) */
     }
     if (++frames == 600) { fprintf(stderr, "[survey] dress keep: %u pieces moved back to the world in 600 frames\n", moved); frames = moved = 0; }
 }
@@ -203,99 +299,76 @@ static void dress_keep(uintptr_t player) {
    sword d86c, its rock d86d; his d86f, d870). So: the few actors numbered just after his weapon, near it, stuck in the
    menu's scene. Read only, a few reads a frame. */
 static unsigned fuse_turn;
-static unsigned fuse_show(uintptr_t eu, uintptr_t world, bool quiet) {
+static unsigned fuse_show(uintptr_t eu, uintptr_t world, uintptr_t owner, uintptr_t pe) {
     static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
     static const uint32_t w_bind[] = {0xaa0003e8, 0xf9403000, 0xf100001f, 0xfa411004, 0x54000081};
     static const uint32_t w_mask[] = {0x79449008, 0xb9401009, 0x6b08013f, 0x1a883128, 0x34000168};
     uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_model, 5);
     void (*bind)(uintptr_t, uintptr_t) = (void (*)(uintptr_t, uintptr_t))game_fn(0x585d58, w_bind, 5);
     void (*set_mask)(uintptr_t, uint32_t) = (void (*)(uintptr_t, uint32_t))game_fn(0x50138c, w_mask, 5);
-    if (!get_model || !bind || !set_mask || !fuse_menu_scene || !world) return 0;
+    if (!get_model || !bind || !set_mask || !fuse_menu_scene || !world || world==fuse_menu_scene) return 0;
     unsigned moved = 0;
     /* the search is a few thousand small reads (3.0 of his 3.4 ms a frame, measured): every 15 frames, or at once when
        his weapon, bow or shield changes */
     static uintptr_t found[3][4], had[3];
     static unsigned got[3], age;
-    static uint32_t keys[3][4];
+    static uint32_t keys[3][4], parent_id[3];
+    static uintptr_t last_eu, last_world, previous[3][4];
+    static uint32_t last_key[3][4];
+    if (last_eu!=eu || last_world!=world) {
+        memset(previous,0,sizeof previous);
+        memset(had,0,sizeof had);
+        memset(got,0,sizeof got);
+        last_eu=eu; last_world=world;
+    }
     uintptr_t has[3] = {eu_link_actor(eu, 0), eu_link_actor(eu, 3), eu_link_actor(eu, 4)};
     unsigned turn = 3;
     if (++age >= 5) { age = 0; turn = ++fuse_turn % 3; }
     for (unsigned k = 0; k < 3; k++) {
-        if (has[k] == had[k] && k != turn) continue;
+        uint32_t id=has[k] ? fuse_key(has[k]+0x390) : 0;
+        if (has[k]!=had[k] || id!=parent_id[k]) memset(previous[k],0,sizeof previous[k]);
+        else if (k!=turn) continue;
+        parent_id[k]=id;
         got[k] = fuse_parts(eu, found[k], k);
         had[k] = has[k];
         for (unsigned j = 0; j < got[k]; j++) keys[k][j] = fuse_key(found[k][j] + 0x390);
     }
-    uintptr_t parts[4];
-    unsigned n = 0;
-    for (unsigned k = 0; k < 3; k++)
-        for (unsigned j = 0; j < got[k] && n < 4; j++) {
-            int dup = 0;
-            for (unsigned i = 0; i < n; i++) dup |= parts[i] == found[k][j];
-            if (dup) continue;
-            float pos[3];
+    for (unsigned k=0;k<3;k++) {
+        if (!has[k] || twin_absent((unsigned[]){0,3,4}[k])) continue;
+        for (unsigned j=0;j<got[k];j++) {
             char name[ACTOR_NAME_CAP];
-            uintptr_t part = found[k][j];
-            if (!has[k] || !keys[k][j] || fuse_lookup(has[k] + 0x390, keys[k][j]) != part ||
-                !actor_name_at(part, name) || !read_mem(part + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos)) {
-                had[k] = 0;
-                got[k] = 0;
+            uintptr_t part=found[k][j];
+            if (!keys[k][j] || fuse_lookup(has[k]+0x390,keys[k][j])!=part || !actor_name_at(part,name)) {
+                had[k]=0; got[k]=0;
                 break;
             }
-            parts[n++] = part;
+            const TwinItem *item=&twin_items[k].copied;
+            if (item->detail && strcmp(item->part,name)) continue;
+            float p[3], w[3];
+            if (!read_mem(part+ACTOR_POS,p,sizeof p) || !read_mem(has[k]+ACTOR_POS,w,sizeof w) ||
+                !valid_xyz(p) || !valid_xyz(w) || hypotf(hypotf(p[0]-w[0],p[1]-w[1]),p[2]-w[2])>3) continue;
+            uintptr_t model=get_model(part);
+            if (!model || !owner || read_ptr(model+0x60)!=fuse_menu_scene) continue;
+            if (previous[k][j]!=model || last_key[k][j]!=keys[k][j]) {
+                previous[k][j]=model; last_key[k][j]=keys[k][j]; continue;
+            }
+            uintptr_t parent_model=get_model(has[k]);
+            if (!parent_model || read_ptr(parent_model+0x60)!=world || fuse_foreign(part,pe,eu)) continue;
+            ShownPart *record=fuse_record(part,model);
+            if (record && (record->retired || !fuse_attached(record,has[k]))) continue;
+            bind(model,world);
+            if (read_ptr(model+0x60)!=world) continue;
+            if (!record) record=&fuse_shown[fuse_next++%16];
+            *record=(ShownPart){owner,part,model,fuse_menu_scene,world,has[k],fuse_key(owner+0x390),
+                keys[k][j],parent_id[k],(unsigned[]){0,3,4}[k],0,0,0};
+            set_mask(model,UINT32_MAX);
+            moved++;
+            if (moved==1) fprintf(stderr,"[survey] fuse: %s into the world\n",name);
         }
-    for (unsigned i = 0; i < n; i++) {
-        uintptr_t model = get_model(parts[i]);
-        if (!model || read_ptr(model + 0x60) != fuse_menu_scene) continue;
-        fuse_remember(parts[i], model);
-        bind(model, world);
-        set_mask(model, 0xffffffffu);
-        moved++;
-        static uintptr_t told[4];
-        char text[64];
-        if (!quiet || told[i] != parts[i]) { actor_name_at(parts[i], text); fprintf(stderr, "[survey] fuse: %s (fused on his weapons) into the world\n", text); }
-        told[i] = parts[i];
     }
     return moved;
 }
-/* Before he re-copies a weapon, bow or shield, the parts fused on his old ones are noted; 1.5 s later any of them still
-   alive (found in the actor tree under its number), not on his new weapons and still drawn in the world goes back to the
-   menu's scene, out of sight: once the old shield's horn stayed on after a re-copy, a second one floating on him (tested). */
-static uintptr_t orphan[4];
-static uint32_t orphan_key[4];
-static unsigned orphan_n, orphan_left;
-static void fuse_orphans_note(uintptr_t eu) {
-    if (orphan_left) return;
-    uintptr_t parts[4];
-    unsigned n = fuse_parts(eu, parts, 3);
-    for (unsigned i = 0; i < n; i++) { orphan[i] = parts[i]; orphan_key[i] = fuse_key(parts[i] + 0x390); }
-    orphan_n = n; orphan_left = n ? 90 : 0;
-}
-static void fuse_orphans_hide(uintptr_t eu, uintptr_t world) {
-    static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
-    static const uint32_t w_bind[] = {0xaa0003e8, 0xf9403000, 0xf100001f, 0xfa411004, 0x54000081};
-    if (!orphan_left || --orphan_left) return;
-    uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_model, 5);
-    void (*bind)(uintptr_t, uintptr_t) = (void (*)(uintptr_t, uintptr_t))game_fn(0x585d58, w_bind, 5);
-    uintptr_t from = 0, now[4];
-    for (unsigned k = 0; k < 3 && !from; k++) from = eu_link_actor(eu, (unsigned[]){0, 3, 4}[k]);
-    unsigned n = fuse_parts(eu, now, 3);
-    if (!get_model || !bind || !fuse_menu_scene || !world || !from) return;
-    for (unsigned i = 0; i < orphan_n; i++) {
-        int still_his = 0;
-        for (unsigned j = 0; j < n; j++) still_his |= now[j] == orphan[i];
-        if (still_his || fuse_lookup(from + 0x390, orphan_key[i]) != orphan[i]) continue;
-        uintptr_t model = get_model(orphan[i]);
-        if (!model || read_ptr(model + 0x60) != world) continue;
-        char text[64] = "?";
-        if (!fuse_was_shown(orphan[i], model)) continue;
-        actor_name_at(orphan[i], text);
-        bind(model, fuse_menu_scene);
-        fprintf(stderr, "[survey] fuse: %s was left over from his old weapon, hidden\n", text);
-    }
-    orphan_n = 0;
-}
-static unsigned dress_show(uintptr_t eu, uintptr_t world, bool quiet) {
+static unsigned dress_show(uintptr_t eu, uintptr_t world, uintptr_t pe) {
     static const uint32_t w_valid[] = {0xa9bd7bfd, 0xf9000bf5, 0xa9024ff4, 0x910003fd, 0xb9401008};
     static const uint32_t w_get[] = {0xd10183ff, 0xa9017bfd, 0xf90013f9, 0xa9035ff8, 0xa90457f6};
     static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
@@ -314,18 +387,17 @@ static unsigned dress_show(uintptr_t eu, uintptr_t world, bool quiet) {
         if (!valid(link)) continue;
         link_ref ref = get(link);
         if (!ref.actor) continue;
-        uintptr_t model = get_model(ref.actor), scene = model ? read_ptr(model + 0x60) : 0;
-        if (model && !lonk_twin && (slot < 8 || (slot >= 11 && slot < 18))) set_mask(model, 0);   /* out of twins: weapons stay hidden */
-        else if (model && world && scene != world) {
-            bind(model, world);
-            set_mask(model, 0xffffffffu);
-            moved++;
-            if (scene) fuse_menu_scene = scene;
-            if (!quiet) {
-                char text[64] = {0};
-                read_mem(read_ptr(ref.actor + GAME_ACTOR_NAME), text, sizeof text - 1);
-                fprintf(stderr, "[survey] dress show: link %d %s (%#llx) model=%#llx scene %#llx -> %#llx\n", slot, text, (unsigned long long)ref.actor,
-                    (unsigned long long)model, (unsigned long long)scene, (unsigned long long)world);
+        if (ref.actor!=eu_link_actor(pe,slot)) {
+            uintptr_t model=get_model(ref.actor), scene=model ? read_ptr(model+0x60) : 0;
+            int weapon=slot<8 || (slot>=11 && slot<18);
+            if (model && (twin_absent(slot) || (!lonk_twin && weapon))) set_mask(model,0);
+            else if (scene && world && scene!=world) {
+                bind(model,world);
+                if (read_ptr(model+0x60)==world) {
+                    set_mask(model,UINT32_MAX);
+                    fuse_menu_scene=scene;
+                    ++moved;
+                }
             }
         }
         if (ref.held) __atomic_fetch_sub((int32_t *)(ref.actor + 0x1b0), 1, __ATOMIC_SEQ_CST);
@@ -345,11 +417,15 @@ static void dress_run(uintptr_t player) {
     for (unsigned i = 0; i < stalker_count; i++) {
         if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
-        if (!eu) { fprintf(stderr, "[survey] dress: PouchPlayer %#llx has no equipment user\n", (unsigned long long)stalkers[i].actor); continue; }
+        if (!eu || eu==pouch_eu(player)) { fprintf(stderr, "[survey] dress: PouchPlayer %#llx has no equipment user\n", (unsigned long long)stalkers[i].actor); continue; }
         if (dress_slot >= 0) {
+            for (unsigned k=0;k<3;k++) if (dress_slot==(int[]){0,7,8}[k]) twin_items[k].manual=held[0]!=0;
             equip(eu, (uint32_t)dress_slot, held[0] ? &one : &empty, held[0] ? dress_dye : -1, 0, 0);
             fprintf(stderr, "[survey] dress: slot %d <- \"%s\"\n", dress_slot, held);
         } else {   /* his own look (hair and underwear) by name, an outfit, or twinning: "" is "whatever the player has on" */
+            memset(twin_items,0,sizeof twin_items);
+            if (lonk_twin) for (unsigned k=0;k<6;k++)
+                twin_items[k].seeded=twin_item(k,&twin_items[k].copied);
             static char set[3][24];
             static const char *set_ptr[3];
             for (int k = 0; k < 3; k++) {
@@ -363,13 +439,195 @@ static void dress_run(uintptr_t player) {
             equip(eu, 19, &hand, -1, 0, 0);
             if (lonk_twin) for (unsigned w = 0; w < 3; w++) equip(eu, (uint32_t[]){0, 7, 8}[w], &empty, -1, 0, 0);   /* and your sword, bow, shield */
             if (lonk_twin && !lonk_outfit) fprintf(stderr, "[survey] dress: twins (your outfit and weapons), arm %s\n", hand);
-            else if (!lonk_twin) fuse_hide_left = 120;   /* (his weapons hide: their fused parts too) */
             if (!lonk_twin) fprintf(stderr, "[survey] dress: %s, %s, %s, arm %s\n", hair, upper, lower, hand);
         }
         dress_watch = 600;
     }
-    dress_log("called", player);
+    dress_log("called");
 }
+/* Only newly admitted actors enter this gate. Hold every ActorLink until
+   the complete group has been checked, staged and (body last) revealed. */
+typedef struct { uintptr_t actor, model, first; uint32_t id, count; } DressPiece;
+static KEEP struct {
+    uintptr_t owner, body;
+    uint32_t id;
+    uint64_t start, sample;
+    unsigned age, saved;
+    int submitted, outfit, twin;
+    char want[4][64];
+    DressPiece ready[4];
+    struct { uintptr_t instance; uint32_t mask; } masks[32];
+} dressing;
+static void dress_begin(uintptr_t owner, uint32_t id, uint64_t frame) {
+    memset(&dressing,0,sizeof dressing);
+    dressing.owner=owner;
+    dressing.id=id;
+    dressing.start=frame;
+    fuse_menu_scene=0;
+}
+static unsigned dress_instances(uintptr_t model, int body, uintptr_t *first) {
+    uint32_t n;
+    uint16_t cap;
+    uintptr_t array=model ? read_ptr(model+0x18) : 0;
+    if (!array || !read_mem(model+16,&n,4) || !read_mem(model+0x248,&cap,2)) return 0;
+    if (n>cap) n=cap;
+    if (n>32) return 0;
+    if (body && model!=dressing.body) { dressing.body=model; dressing.saved=0; dressing.sample=0; }
+    for (unsigned i=0;i<n;i++) {
+        uintptr_t instance=read_ptr(array+0x38*i);
+        uint32_t mask;
+        if (!instance || !read_mem(instance+8,&mask,4)) return 0;
+        if (!i) *first=instance;
+        if (!body) continue;
+        unsigned j=0;
+        while (j<dressing.saved && dressing.masks[j].instance!=instance) ++j;
+        if (j==32) return 0;
+        if (j==dressing.saved) {
+            dressing.masks[j].instance=instance;
+            dressing.masks[j].mask=mask;
+            ++dressing.saved;
+        }
+    }
+    return n;
+}
+static int dress_stable(uint64_t frame, int complete, const DressPiece pieces[4]) {
+    if (!complete) { dressing.sample=0; return 0; }
+    int stable=dressing.sample && frame==dressing.sample+1 && !memcmp(dressing.ready,pieces,sizeof dressing.ready);
+    memcpy(dressing.ready,pieces,sizeof dressing.ready);
+    dressing.sample=frame;
+    return stable;
+}
+static int dress_expected(unsigned k, const char *name) {
+    return k<4 && dressing.want[k][0] && !strcmp(name,dressing.want[k]);
+}
+static int dress_gate(uintptr_t player, uint64_t frame, int running) {
+    uintptr_t owner=dressing.owner;
+    if (!owner) return 0;
+    unsigned i=0;
+    while (i<stalker_count && stalkers[i].actor!=owner) ++i;
+    if (i==stalker_count || owner==player || stalker_id[i]!=dressing.id || !stalker_live(i)) {
+        dressing.owner=0;
+        return 0;
+    }
+    uintptr_t (*model)(uintptr_t)=game_fn(0xba8854,(uint32_t[]){0xf9411408,0xb4000168,0xf9400500,0xb4000100,0xf9400008},5);
+    void (*mask)(uintptr_t,uint32_t)=game_fn(0x50138c,(uint32_t[]){0x79449008,0xb9401009,0x6b08013f,0x1a883128,0x34000168},5);
+    void (*bind)(uintptr_t,uintptr_t)=game_fn(0x585d58,(uint32_t[]){0xaa0003e8,0xf9403000,0xf100001f,0xfa411004,0x54000081},5);
+    uint32_t (*done)(uintptr_t)=game_fn(0x1b7be9c,(uint32_t[]){0x52887508,0x8b080008,0xb9400109,0x7100053f,0x54000500,0xb9400909},6);
+    typedef struct { uintptr_t actor; uint8_t held, pad[23]; } Ref;
+    bool (*valid)(uintptr_t)=game_fn(0x1b2f20,(uint32_t[]){0xa9bd7bfd,0xf9000bf5,0xa9024ff4,0x910003fd,0xb9401008},5);
+    Ref (*get)(uintptr_t)=game_fn(0x1afbe4,(uint32_t[]){0xd10183ff,0xa9017bfd,0xf90013f9,0xa9035ff8,0xa90457f6},5);
+    if (!model || !mask || !bind || !done || !valid || !get) { dressing.owner=0; return 0; }
+    uintptr_t body=model(owner), pm=player ? model(player) : 0, first=0;
+    int fresh=!dressing.saved;
+    unsigned n=body && body!=pm ? dress_instances(body,1,&first) : 0;
+    if (n) {
+        mask(body,0);
+        if (fresh) fprintf(stderr,"[survey] gate: hidden frame=%llu since=%llu instances=%u mask=%x -> %x\n",
+            (unsigned long long)frame,(unsigned long long)(frame-dressing.start),n,dressing.masks[0].mask,(unsigned)read_ptr(first+8));
+    }
+    if (running && drop_request[0]) {
+        drop_run(); drop_request[0]=0;
+        if (!companion_present()) dressing.owner=0;
+        return 1;
+    }
+    if (running && ++dressing.age>=300) {
+        fprintf(stderr,"[survey] gate: outfit unavailable, dropping hidden companion\n");
+        strcpy(drop_request,"PouchPlayer");
+        drop_run();
+        drop_request[0]=0;
+        dressing.owner=stalk_left=lonk_respawn_left=dress_left=pouch_idle_left=0;
+        return 1;
+    }
+    uintptr_t world=pm ? read_ptr(pm+0x60) : 0;
+    uintptr_t eu=pouch_eu(owner), pe=player ? pouch_eu(player) : 0;
+    if (!n || !world || !eu || !pe || eu==pe || read_ptr(body+0x60)!=world) {
+        dressing.sample=0;
+        return 1;
+    }
+    int submit=running && (!dressing.submitted || dressing.outfit!=lonk_outfit || dressing.twin!=lonk_twin);
+    if (submit) {
+        for (unsigned k=0;k<3;k++) {
+            char *target=dressing.want[k];
+            if (lonk_outfit) snprintf(target,64,"Armor_%03d_%s",lonk_outfit,(const char *[]){"Head","Upper","Lower"}[k]);
+            else if (!lonk_twin) strcpy(target,(const char *[]){"Armor_999_Head","Armor_Default_Upper","Armor_Default_Lower"}[k]);
+            else {
+                TwinItem item;
+                if (twin_item(k+3,&item)) strcpy(target,item.name);
+                else eu_link_name(pe,k+8,target);
+                if (!*target) return 1;
+            }
+        }
+        strcpy(dressing.want[3],"PlayerRaulHand");
+        int pending=dress_slot;
+        dress_slot=-1;
+        dress_run(player);
+        dress_slot=pending;
+        if (pending<0) dress_left=0;
+        dressing.twin=lonk_twin; dressing.outfit=lonk_outfit;
+        dressing.submitted=1; dressing.sample=0;
+        fprintf(stderr,"[survey] gate: submitted frame=%llu %s %s %s\n",(unsigned long long)frame,
+                dressing.want[0],dressing.want[1],dressing.want[2]);
+    }
+    Ref refs[20]={0};
+    uintptr_t models[20]={0};
+    DressPiece pieces[4]={0};
+    uint64_t flags=0;
+    int complete=running && dressing.submitted && !submit && done(eu) && read_mem(eu+0x4600,&flags,8) && !(flags&(1ull<<45));
+    unsigned need=(flags&(1ull<<21)) ? 9 : 15, have=0;
+    for (unsigned l=0;l<20;l++) {
+        uintptr_t link=eu+0x20+l*0x18;
+        if (!valid(link)) continue;
+        refs[l]=get(link);
+        uintptr_t a=refs[l].actor;
+        if (!a || a==owner || a==player || a==eu_link_actor(pe,l)) continue;
+        uintptr_t m=model(a), instance=0;
+        if (!m || m==body || m==pm) continue;
+        unsigned count=dress_instances(m,0,&instance);
+        if (!count) continue;
+        mask(m,0);
+        models[l]=m;
+        unsigned k=l==18 ? 3 : l>=8 && l<=10 ? l-8 : 4;
+        char name[ACTOR_NAME_CAP];
+        uint32_t id;
+        if (k<4 && actor_name_at(a,name) && dress_expected(k,name) && read_mem(a+16,&id,4) && id) {
+            pieces[k]=(DressPiece){a,m,instance,id,count};
+            have|=1u<<k;
+        }
+    }
+    int reveal=dress_stable(frame,complete && (have&need)==need,pieces);
+    if (reveal) for (unsigned l=0;l<20;l++) {
+        uintptr_t m=models[l];
+        if (!m || (!lonk_twin && (l<8 || (l>=11 && l<18)))) continue;
+        uintptr_t scene=read_ptr(m+0x60);
+        if (scene && scene!=world && (!fuse_menu_scene || scene==fuse_menu_scene)) {
+            fuse_menu_scene=scene;
+            bind(m,world);
+        }
+        if (read_ptr(m+0x60)!=world) {
+            if ((l>=8 && l<=10) || l==18) reveal=0;
+            models[l]=0;
+        }
+    }
+    if (reveal && read_ptr(body+0x60)==world) {
+        for (unsigned l=0;l<20;l++)
+            if (models[l] && (lonk_twin || (l>=8 && l<=10) || l>=18)) mask(models[l],UINT32_MAX);
+        /* Restore only still-attached instances of this exact body. */
+        uintptr_t array=read_ptr(body+0x18);
+        for (unsigned j=0;j<n;j++) {
+            uintptr_t inst=read_ptr(array+0x38*j);
+            for (unsigned k=0;k<dressing.saved;k++) if (inst==dressing.masks[k].instance)
+                __atomic_store_n((uint32_t *)(inst+8),dressing.masks[k].mask,__ATOMIC_RELEASE);
+        }
+        fprintf(stderr,"[survey] gate: reveal frame=%llu after=%llu links=%x world=1 body=%x\n",
+                (unsigned long long)frame,(unsigned long long)(frame-dressing.start),have,(unsigned)read_ptr(first+8));
+        dressing.owner=0;
+    } else if (dressing.age==90 || dressing.age==180)
+        fprintf(stderr,"[survey] gate: pending age=%u done=%d have=%x need=%x\n",dressing.age,complete,have,need);
+    for (unsigned l=0;l<20;l++) if (refs[l].actor && refs[l].held)
+        __atomic_fetch_sub((int32_t *)(refs[l].actor+0x1b0),1,__ATOMIC_SEQ_CST);
+    return dressing.owner!=0;
+}
+
 /* The name of the piece in one link of an equipment user ("" if none; links as in dress_show), through the same calls */
 static void eu_link_name(uintptr_t eu, unsigned index, char out[64]) {
     static const uint32_t w_valid[] = {0xa9bd7bfd, 0xf9000bf5, 0xa9024ff4, 0x910003fd, 0xb9401008};
@@ -615,7 +873,6 @@ static void twin_draw(uintptr_t player) {
         }
     }
 }
-/* Twins: once a second, what the player has on (weapon, bow, shield, head, upper, lower, and what's fused on the first
-   three); what changed is copied onto him (the equip copies your fuse too) */
+/* Watch individual pouch slots independently of the slow repair and tree scan. */
 static int lonk_paused;   /* World clock or ownership check suspended companion writes. */
 static int lonk_recopy;   /* "survey lonk recopy": re-copy your weapons, bow and shield now (a test of the fuse re-copy) */

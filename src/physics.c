@@ -467,7 +467,7 @@ enum { ACTOR_NAME_CAP = 64 };
 static int actor_name_at(uintptr_t actor, char out[ACTOR_NAME_CAP]);
 static void weapon_scan_area(uintptr_t base, size_t size, uintptr_t self, const char *who, const char *path);
 static uintptr_t pouch_eu(uintptr_t actor);
-static uintptr_t fuse_menu_scene;   /* the menu's scene his pieces come from (dress_show sees it) */
+static KEEP uintptr_t fuse_menu_scene;   /* the menu's scene his pieces come from (dress_show sees it) */
 static uintptr_t fuse_node_ok(uintptr_t n) { return n >= 0x100000000ull && n <= 0x7fffffffffffull && !(n & 7) ? n : 0; }
 static uint32_t fuse_key(uintptr_t n) { uint32_t k = 0; read_mem(n + 0x18, &k, 4); return k; }
 static uintptr_t fuse_root(uintptr_t from) {

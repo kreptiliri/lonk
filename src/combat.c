@@ -328,6 +328,7 @@ static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
     if (!part && (arrow_fuse.arrow || *selected)) arrow_copy_material(player, arrow, selected, frame);
 }
 
+static uint64_t shot_frame;
 static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
     static uintptr_t last_owner, last_shooter;
     static uint64_t last_frame;
@@ -413,6 +414,7 @@ static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
     char name[64];
     int shown = arrow && arrow != eu_link_actor(slot, 0) && actor_name_at(arrow, name) &&
                 !strcmp(name, "NormalArrow") && arrow_show(player, arrow);
+    if (shown) shot_frame=frame;
     fprintf(stderr, "[survey] arrow: frame=%llu seq=%u slot=%d world=%d wrist=%d speed=%.2f power=%d\n",
             (unsigned long long)frame, seq, index, shown, wrist, speed, power);
 }
@@ -495,6 +497,7 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
         if (ally && original != 9) return;
         const float stats[] = {40,-.1f,3,-.2f,1,-9.8f};
         if (arrow_request(shooter,count,i,start,v,stats,1) != (int)i) return;
+        shot_frame=frame;
         flight.shooter = shooter; flight.slot = slot; flight.arrow = arrow;
         flight.sensor = sh; flight.original = original; flight.id = id;
         enemy_shot = ally;
@@ -651,38 +654,54 @@ static int duel_incoming(uintptr_t player, uint64_t frame, const char *cmd, cons
     return result;
 }
 
-static void twin_watch(uintptr_t player) {
+static void twin_watch(uintptr_t player, int resumed) {
     static const uint32_t w_equip[] = {0xd10383ff, 0xa9087bfd, 0xa9096ffc, 0xa90a67fa, 0xa90b5ff8, 0xa90c57f6};
     void (*equip)(uintptr_t, uint32_t, const char **, int32_t, bool, bool) =
         (void (*)(uintptr_t, uint32_t, const char **, int32_t, bool, bool))game_fn(0x1b6cd78, w_equip, 6);
     static const unsigned links[6] = {0, 3, 4, 8, 9, 10}, slots[6] = {0, 7, 8, 9, 10, 11};
-    static char seen[6][64];
     static const char *empty = "";
-    uintptr_t pe = pouch_eu(player);
-    if (!equip || !pe) return;
-    int changed = 0;
-    for (unsigned k = 0; k < 6; k++) {
-        unsigned slot = slots[k];
-        char now[64];
-        eu_link_name(pe, links[k], now);
-        if (!now[0] || !strcmp(now, seen[k])) continue;
-        int first = !seen[k][0];
-        snprintf(seen[k], sizeof seen[0], "%s", now);
-        if (first) continue;   /* just started watching: dress_run already copied it */
-        if (k >= 3 && lonk_outfit) continue;   /* (in an outfit of his own: only your weapons) */
-        for (unsigned i = 0; i < stalker_count; i++) {
-            if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
-            uintptr_t eu = pouch_eu(stalkers[i].actor);
-            if (eu) { if (k < 3) fuse_orphans_note(eu); equip(eu, slot, &empty, -1, 0, 0); dress_watch = dress_watch ? dress_watch : 300; }
-        }
-        fprintf(stderr, "[survey] twins: you put on %s, so does he\n", now);
-        changed = 1;
+    static unsigned fast, slow;
+    static int changed;
+    if (lonk_paused) return;
+    slow+=lonk_ticks;
+    fast+=lonk_ticks;
+    if (fast<3 && slow<60 && !lonk_recopy && !resumed) return;
+    fast%=3;
+    uintptr_t pe=pouch_eu(player), eu=0;
+    for (unsigned i=0;i<stalker_count;i++) {
+        if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
+        if (eu || !stalker_live(i)) return;
+        eu=pouch_eu(stalkers[i].actor);
     }
+    if (!equip || !pe || !eu || eu==pe) return;
+    int detailed=1;
+    for (unsigned k=0;k<6;k++) {
+        if (k>=3 && lonk_outfit) continue;
+        TwinItem now;
+        if (!twin_item(k,&now)) {
+            now=(TwinItem){0};
+            eu_link_name(pe,links[k],now.name);
+            if (k==0 || k==2) detailed=0;
+            if (!now.name[0]) continue;
+        }
+        if ((k==0 || k==2) && !now.detail) detailed=0;
+        uint32_t state;
+        if (!read_mem(eu+0x43a8+8*slots[k],&state,4) ||
+            !twin_confirm(&twin_items[k],now,state==1)) continue;
+        if (k<3) changed=1;
+        if (!now.name[0]) continue;
+        equip(eu,slots[k],&empty,-1,0,0);
+        if (!dress_watch) dress_watch=300;
+        fprintf(stderr,"[survey] twins: copied slot %u %s dye=%x part=%s\n",slots[k],now.name,now.dye,now.part);
+    }
+    /* Keep expensive tree checks and combat repair on their slow clock. */
+    if (slow<60 && !lonk_recopy) return;
+    slow%=60;
     /* A native hit can consume the twin's copy without changing the
        player's equipment name. Repair just that slot, with a grace
        period for asynchronous equipment swaps and a bounded retry rate. */
     static int missing_weapon;
-    if (changed || lonk_paused || (!coop_active && lonk_kind != LONK_DUEL && lonk_kind != LONK_SPAR) ||
+    if (changed || (!coop_active && lonk_kind != LONK_DUEL && lonk_kind != LONK_SPAR) ||
         !eu_link_actor(pe,0)) missing_weapon = 0;
     else for (unsigned i = 0; i < stalker_count; i++) {
         if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
@@ -696,6 +715,7 @@ static void twin_watch(uintptr_t player) {
         }
         break;
     }
+    if (detailed && !lonk_recopy) { changed=0; return; }
     /* fusing keeps the weapon's name, so what's fused on yours is watched too (all three re-copied: the equip copies the fuse) */
     /* (names sorted and once each; "Weapon_" ones left out: mid-swap your new weapon showed up as a part for a second, and he
        re-copied everything over and over; and a change counts once it's held for two checks) */
@@ -730,9 +750,10 @@ static void twin_watch(uintptr_t player) {
     snprintf(was_names, sizeof was_names, "%s", fused); was_w = flag_w; was_s = flag_s;
     static unsigned settle;   /* (you just put something on and he copied it, fuse and all: let it settle) */
     if (changed) settle = 3;
+    changed=0;
     if (seen_w == -9) seen_w = flag_w;
     if (seen_s == -9) seen_s = flag_s;
-    if (!fused_watching || settle) {
+    if ((!fused_watching || settle) && !lonk_recopy) {
         snprintf(seen_names, sizeof seen_names, "%s", fused); seen_w = flag_w; seen_s = flag_s;
         if (settle) settle--;
         fused_watching = 1;
@@ -759,7 +780,7 @@ static void twin_watch(uintptr_t player) {
         for (unsigned i = 0; i < stalker_count; i++) {
             if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
             uintptr_t eu = pouch_eu(stalkers[i].actor);
-            if (eu) { fuse_orphans_note(eu); for (unsigned w = 0; w < 3; w++) equip(eu, (uint32_t[]){0, 7, 8}[w], &empty, -1, 0, 0); dress_watch = dress_watch ? dress_watch : 300; }
+            if (eu && eu!=pe) { for (unsigned w = 0; w < 3; w++) equip(eu, (uint32_t[]){0, 7, 8}[w], &empty, -1, 0, 0); dress_watch = dress_watch ? dress_watch : 300; }
         }
         fprintf(stderr, "[survey] twins: you fused something (%s w%d s%d), so does he\n", fused[0] ? fused : "nothing", flag_w, flag_s);
         snprintf(seen_names, sizeof seen_names, "%s", fused); seen_w = flag_w; seen_s = flag_s;
@@ -1571,5 +1592,249 @@ cancel:
     /* Retain the consumed pass through pauses, gear changes and reloads.
        Only leaving the attack or wrapping the clip rearms it. */
     vfx_stop(~0u);
+}
+#endif
+
+#if defined(TOTK_GAME_V143)
+/* SLink owns the second half of a mode-one result. Keep handles, never
+   resolved event addresses or pointers into a previous plugin image. */
+typedef struct { VfxHandle effect, sound; } SoundPair;
+_Static_assert(sizeof(SoundPair)==16 && offsetof(SoundPair,sound)==8, "SLink pair");
+enum { S_SWING, S_BOW, S_VOICE, S_COUNT };
+typedef struct {
+    SoundPair pair;
+    uintptr_t manager, pool, user, actor, model;
+    uint32_t id;
+    unsigned left;
+} SoundSlot;
+static KEEP struct {
+    SoundSlot slots[S_COUNT];
+    unsigned cooldown[S_COUNT], teleports, starts, positions, stops, ended;
+    uint64_t frame;
+    int mute, gait, swung, air, aiming;
+    float clock;
+} sfx;
+static struct {
+    void (*emit)(uintptr_t,const char **,SoundPair *,uint32_t);
+    bool (*valid)(const SoundPair *,uint32_t);
+    void (*position)(VfxHandle *,const float *);
+    void (*stop)(VfxHandle *,int32_t);
+    uintptr_t (*model)(uintptr_t);
+    bool (*drawn)(uintptr_t,uint32_t);
+} sound;
+static int sound_ready(void) {
+    static int checked;
+    if (!checked) {
+        checked=1;
+        sound.emit=game_fn(0x6d24a4,(uint32_t[]){0xa9bd7bfd,0xa90157f6,0xa9024ff4,0x910003fd,0xaa0303f6},5);
+        sound.valid=game_fn(0x481914,(uint32_t[]){0x350002c1,0x79800408,0xb100051f,0x54000061,0x2a1f03e0},5);
+        sound.position=game_fn(0x2b859c,(uint32_t[]){0x79800408,0xb100051f,0x54000340,0xf001b529,0xf001b52b},5);
+        sound.stop=game_fn(0xab5b6c,(uint32_t[]){0xd10143ff,0xa9017bfd,0xa9025ff8,0xa90357f6,0xa9044ff4},5);
+        sound.model=game_fn(0xba8854,(uint32_t[]){0xf9411408,0xb4000168,0xf9400500,0xb4000100,0xf9400008},5);
+        sound.drawn=game_fn(0x3e322c,(uint32_t[]){0xd101c3ff,0xa9017bfd,0xf90013fb,0xa90367fa,0xa9045ff8},5);
+    }
+    return sound.emit && sound.valid && sound.position && sound.stop && sound.model && sound.drawn;
+}
+
+static unsigned sound_pool(uintptr_t manager, uintptr_t pool) {
+    uint32_t count, stride;
+    uint8_t ready;
+    if (!manager || !pool || read_ptr(survey_main+0x3acf090)!=manager ||
+        !read_mem(manager+0x8c,&ready,1) || !ready || !read_mem(manager+0x2c,&count,4) ||
+        count>32768 || read_ptr(survey_main+0x3acf108)!=pool ||
+        !read_mem(survey_main+0x3acf118,&stride,4) || stride!=0x110 ||
+        pool>UINTPTR_MAX-count*stride) return 0;
+    return count;
+}
+static int sound_owned(const SoundSlot *s) {
+    VfxHandle h=s->pair.sound;
+    if (!s->user || s->pair.effect.slot!=-1 || h.pool!=1 || h.slot<0 || !h.generation ||
+        (unsigned)h.slot>=sound_pool(s->manager,s->pool)) return 0;
+    uintptr_t event=s->pool+0x110*h.slot;
+    uint32_t gen;
+    return read_mem(event+0x20,&gen,4) && gen==h.generation &&
+           read_ptr(event+0x28)==s->user && sound.valid(&s->pair,1);
+}
+
+/* Resolve only unique, non-reusing stock calls in the current bank. */
+static int sound_key(uintptr_t u, int kind, const char *key) {
+    char name[64];
+    uint32_t flags, bank, n;
+    uint8_t ready;
+    uintptr_t d=read_ptr(u+0x58), r=d ? read_ptr(d+0x18) : 0;
+    if (!r || !pouch_string(read_ptr(d+0x10),name) || !read_mem(u+0x18,&flags,4) ||
+        (flags&0x80a) || !read_mem(r+0x18,&bank,4)) return 0;
+    uintptr_t b=read_ptr(r+0x20+(bank==1 ? 8 : 0)), info=b ? read_ptr(b+8) : 0;
+    if (!info || !read_mem(b+0xb0,&ready,1) || !ready || !read_mem(info+8,&n,4)) return 0;
+    if (kind==S_VOICE) {
+        if (strcmp(name,"PauseMenuPlayer") || n!=650) return 0;
+    } else if (kind==S_BOW) {
+        if ((strcmp(name,"Weapon_Bow_Wood") || n!=43) && (strcmp(name,"Weapon_Bow_Metal") || n!=42)) return 0;
+    } else {
+        static const char *const users[]={"Weapon_Direct_Sword_Metal","Weapon_Direct_Sword_Wood",
+            "Weapon_Direct_Sword_Stone","Weapon_Direct_Lsword_Metal","Weapon_Direct_Lsword_Wood","Weapon_Direct_Lsword_Stone"};
+        unsigned i=0;
+        while (i<6 && strcmp(name,users[i])) ++i;
+        if (i==6 || n!=((i==0 || i==2) ? 271u : 267u)) return 0;
+    }
+    uintptr_t index=read_ptr(b+0x20), calls=read_ptr(b+0x28);
+    if (!index || !calls) return 0;
+    unsigned lo=0, hi=n;
+    while (lo<hi) {
+        unsigned mid=(lo+hi)/2;
+        uint16_t id, bits;
+        char text[128];
+        if (!read_mem(index+2*mid,&id,2) || id>=n) return 0;
+        uintptr_t call=calls+0x30*id;
+        if (!read_mem(read_ptr(call),text,sizeof text) || !memchr(text,0,sizeof text)) return 0;
+        int cmp=strcmp(text,key);
+        if (cmp<0) lo=mid+1;
+        else if (cmp>0) hi=mid;
+        else {
+            if (!read_mem(call+10,&bits,2) || (bits&8)) return 0;
+            for (unsigned j=mid ? mid-1 : mid+1;j<n && j<=mid+1;j+=2) {
+                if (!read_mem(index+2*j,&id,2) || id>=n ||
+                    !read_mem(read_ptr(calls+0x30*id),text,sizeof text) ||
+                    !memchr(text,0,sizeof text) || !strcmp(text,key)) return 0;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* On action edges only. Leave authored AS/Skl playback alone, including
+   the native one-hand bite. Never adopt or cancel those events. */
+static int sound_busy(const SoundSlot *s, unsigned count, const SoundSlot *old) {
+    int replacing=old->left && old->pool==s->pool && sound_owned(old);
+    struct { uint8_t pad[32]; uint32_t gen, unused; uintptr_t user; uint8_t rest[224]; } events[32];
+    _Static_assert(sizeof events[0]==0x110,"event stride");
+    for (unsigned i=0;i<count;i+=32) {
+        unsigned n=count-i<32 ? count-i : 32;
+        if (!read_mem(s->pool+0x110*i,events,n*sizeof events[0])) return 1;
+        for (unsigned j=0;j<n;j++) {
+            if (!events[j].gen || events[j].user!=s->user) continue;
+            if (replacing && (unsigned)old->pair.sound.slot==i+j && old->pair.sound.generation==events[j].gen) continue;
+            return 1;
+        }
+    }
+    return 0;
+}
+static void sound_clear(SoundSlot *s) {
+    if (!s->left) return;
+    if (sound_owned(s)) { sound.stop(&s->pair.sound,0); ++sfx.stops; }
+    else ++sfx.ended;
+    *s=(SoundSlot){0};
+}
+static int sound_visible(uintptr_t model, uintptr_t world) {
+    uint32_t count, mask;
+    uint16_t limit;
+    uintptr_t array=model ? read_ptr(model+0x18) : 0;
+    if (!array || !world || read_ptr(model+0x60)!=world || !read_mem(model+16,&count,4) ||
+        !read_mem(model+0x248,&limit,2)) return 0;
+    if (count>limit) count=limit;
+    for (unsigned i=0;i<count && i<32;i++)
+        if (read_mem(read_ptr(array+0x38*i)+8,&mask,4) && mask) return 1;
+    return 0;
+}
+static void sound_tick(unsigned kind, uintptr_t player, uintptr_t owner, const char *key) {
+    SoundSlot *s=&sfx.slots[kind];
+    if (!s->left && (!key || sfx.cooldown[kind])) return;
+    uintptr_t actor=owner, pm=sound.model(player), world=pm ? read_ptr(pm+0x60) : 0;
+    uintptr_t model=owner && owner!=player ? sound.model(owner) : 0;
+    if (model==pm || !sound_visible(model,world)) goto cancel;
+    if (kind!=S_VOICE) {
+        unsigned link=kind==S_BOW ? 3 : 0;
+        uintptr_t eu=pouch_eu(owner), pe=pouch_eu(player);
+        if (!lonk_twin || !eu || !pe || eu==pe || !sound.drawn(eu,link)) goto cancel;
+        actor=eu_link_actor(eu,link);
+        char name[ACTOR_NAME_CAP];
+        if (!actor || actor==player || actor==owner || !actor_name_at(actor,name)) goto cancel;
+        for (unsigned i=0;i<3;i++) if (actor==eu_link_actor(pe,(unsigned[]){0,3,4}[i])) goto cancel;
+        if (kind==S_BOW) {
+            if (strncmp(name,"Weapon_Bow_",11)) goto cancel;
+        } else {
+            uintptr_t wc=read_ptr(read_ptr(actor+0x228)+0x508);
+            if ((strncmp(name,"Weapon_Sword_",13) && strncmp(name,"Weapon_Lsword_",14)) ||
+                !wc || read_ptr(wc)!=survey_main+0x367f250 || read_ptr(wc+0x18)!=actor) goto cancel;
+        }
+        model=sound.model(actor);
+        if (model==pm || !sound_visible(model,world)) goto cancel;
+    }
+    uintptr_t table=read_ptr(actor+0x228), x=table ? read_ptr(table+0x68) : 0;
+    uintptr_t u=x ? read_ptr(x+0x78) : 0;
+    uint32_t id, state;
+    float p[3];
+    if (!u || read_ptr(x)!=survey_main+0x3956b78 || read_ptr(x+0x10)!=actor ||
+        read_ptr(u)!=survey_main+0x3918138 || !read_mem(actor+0x10,&id,4) || !id ||
+        !read_mem(actor+0x24,&state,4) || state!=4 ||
+        !read_mem(actor+ACTOR_POS,p,sizeof p) || !valid_xyz(p)) goto cancel;
+    if (s->left && (actor!=s->actor || id!=s->id || u!=s->user || model!=s->model)) goto cancel;
+    if (s->left && lonk_ticks>=s->left) sound_clear(s);
+    if (s->left) s->left-=lonk_ticks;
+    float you[3];
+    if (!read_mem(player+ACTOR_POS,you,sizeof you) || !valid_xyz(you) ||
+        arrow_distance(you,p)>(kind==S_VOICE ? 8.f : 40.f)) goto cancel;
+    if (key && !sfx.cooldown[kind]) {
+        SoundSlot next={.pair={{-1,0,-1,0},{-1,0,-1,0}},.manager=read_ptr(survey_main+0x3acf090),
+            .pool=read_ptr(survey_main+0x3acf108),.actor=actor,.id=id,.user=u,.model=model,.left=kind==S_VOICE ? 90 : 45};
+        unsigned count=sound_pool(next.manager,next.pool);
+        if (!count || !sound_key(u,kind,key) || sound_busy(&next,count,s) || read_ptr(x+0x78)!=u) goto cancel;
+        sound_clear(s);
+        sound.emit(x,&key,&next.pair,1);
+        if (!sound_owned(&next)) return;
+        *s=next;
+        ++sfx.starts;
+        sfx.cooldown[kind]=kind==S_VOICE ? 180 : kind==S_BOW ? 3 : 9;
+    }
+    if (!sound_owned(s)) goto cancel;
+    sound.position(&s->pair.sound,p);
+    ++sfx.positions;
+    return;
+cancel:
+    sound_clear(s);
+}
+static void sound_update(uintptr_t player, uint64_t frame) {
+    static int loaded;
+    if (!sound_ready()) return;
+    int reset=!loaded || !player || !stalk_left || lonk_paused || sfx.mute || lonk_pose>=0 ||
+        frame<sfx.frame || frame>sfx.frame+3 || lonk_teleports!=sfx.teleports;
+    loaded=1;
+    sfx.frame=frame; sfx.teleports=lonk_teleports;
+    for (unsigned i=0;i<S_COUNT;i++) {
+        if (reset) sound_clear(&sfx.slots[i]);
+        if (!lonk_paused) sfx.cooldown[i]=tick_down(sfx.cooldown[i]);
+    }
+    int g=lonk_gait, aiming=g==GAIT_BOW_AIM || g==GAIT_BOW_AIR_AIM;
+    const char *cue[S_COUNT]={0};
+    if (lonk_air && !sfx.air && vy>0 && g==GAIT_JUMP) cue[S_VOICE]="PV405";
+    sfx.air=lonk_air;
+    /* Leave one callback for the bow's authored Draw before fallback. */
+    if (shot_frame==frame && frame) {
+        shot_frame=0;
+        cue[S_BOW]="Release1";
+        sfx.cooldown[S_BOW]=0;   /* a short draw must not swallow the shot */
+    }
+    else if (aiming && sfx.aiming==1 && lonk_bow) cue[S_BOW]="Draw";
+    else if (!aiming && sfx.aiming) sound_clear(&sfx.slots[S_BOW]);
+    sfx.aiming=aiming ? (sfx.aiming ? 2 : 1) : 0;
+    if (g!=sfx.gait || (vfx.gait==g && vfx.clock<sfx.clock-.5f)) sfx.swung=0;
+    sfx.gait=g; sfx.clock=vfx.clock;
+    if (!sfx.swung && vfx.frame==frame && vfx.gait==g &&
+        (vfx_window(g,vfx.clock) || ((g==GAIT_SPIN || g==GAIT_SPIN_L || g==GAIT_HEAVY_SPIN) && vfx.clock<8))) {
+        sfx.swung=1;
+        cue[S_SWING]="AttackSwing";
+        if (g==GAIT_FINISH || g==GAIT_HEAVY_FINISH) cue[S_VOICE]="PV001";
+    }
+    if (reset) return;
+    uintptr_t owner=0;
+    for (unsigned i=0;i<S_COUNT;i++) if (cue[i] || sfx.slots[i].left) {
+        if (!owner) for (unsigned j=0;j<stalker_count;j++) {
+            if (strcmp(stalkers[j].name,"PouchPlayer")) continue;
+            if (owner || !stalker_live(j)) { owner=0; break; }
+            owner=stalkers[j].actor;
+        }
+        sound_tick(i,player,owner,cue[i]);
+    }
 }
 #endif

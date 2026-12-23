@@ -400,6 +400,22 @@ int runtime_survey_command(const char *line) {
         return 1;
     }
 #if defined(TOTK_GAME_V143)
+    if (!kind && (used=0, sscanf(line,"survey lonk sfx %15s %n",word,&used))==1 && used && !line[used]) {
+        pthread_mutex_lock(&survey_lock);
+        if (!strcmp(word,"off")) sfx.mute=1;
+        else if (!strcmp(word,"on")) sfx.mute=0;
+        else if (strcmp(word,"status")) {
+            pthread_mutex_unlock(&survey_lock);
+            fprintf(stderr,"[survey] rejected: lonk sfx on|off|status\n");
+            return 1;
+        }
+        unsigned active=0;
+        for (unsigned i=0;i<S_COUNT;i++) active+=!!sfx.slots[i].left;
+        lonk_say("[survey] lonk: sfx %s active=%u starts=%u positions=%u stops=%u ended=%u\n",
+                 sfx.mute ? "off" : "on",active,sfx.starts,sfx.positions,sfx.stops,sfx.ended);
+        pthread_mutex_unlock(&survey_lock);
+        return 1;
+    }
     if (!strncmp(line,"survey lonk worldlife",21)) {
         char arg[16];
         int request=0;
@@ -762,12 +778,22 @@ void runtime_survey_tick(uint64_t frame) {
 #ifdef SURVEY_SPAWN
     if (stalker_count) PART(1, stalkers_check());
 #if defined(TOTK_GAME_V143)
-    if (!companion_permission(actor)) goto done;
+    int running=companion_permission(actor), resumed=resume_world;
+    /* A pending creation can acquire its model on a stopped world clock.
+       Only discover and mask it here. No equip or gameplay until resume. */
+    if (!running && spawn_left && spawn_body && !strcmp(spawn_name,"PouchPlayer") && spawn_find_actor(&(unsigned){0}))
+        spawn_watch(frame);
+    if (dress_gate(actor,frame,running) || !running) { sound_update(0,frame); goto done; }
 #endif
     if (spawn_left) {
         unsigned before = stalker_count;
         spawn_watch(frame);
-        if (before != stalker_count) goto done;   /* check the new model next tick */
+        if (before != stalker_count) {
+#if defined(TOTK_GAME_V143)
+            dress_gate(actor,frame,0);
+#endif
+            goto done;
+        }
     }
     if (request.kind == 3 && actor && !spawn_left) {   /* tag "prop": a thing on its own, not a piece of him */
         spawn_body = strcmp(request.tag, "prop") != 0; spawn_request(request.tag, request.name, request.off, frame, actor); request.kind = 0;
@@ -817,6 +843,7 @@ void runtime_survey_tick(uint64_t frame) {
     duel_camera(actor, !rival_quiet() && lonk_kind==LONK_DUEL ? duel_link.actor : 0, frame);
     if (actor && stalker_count && !lonk_paused) arrow_update(actor,frame);
     else if (rival_quiet() || !melee_friendly()) rival_arrow(actor,frame,0);
+    sound_update(actor,frame);
     if (!lonk_paused && actor) rv.cleanup=0;
     int recording = !rec_off && stalker_count;
     if (actor && (body_once || body_every || lonk_climb || sneak_release > 0 || duel_bow || lonk_bow || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
@@ -830,10 +857,10 @@ void runtime_survey_tick(uint64_t frame) {
     if (mark_wanted) { mark_wanted = 0; mark_start("you asked", mark_note); }
     if (mark_due_ns && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= mark_due_ns) { mark_due_ns = 0; mark_alarm_ns = t0; mark_alarm_files++; mark_start(mark_why, ""); }
     mark_continue();
-    if (lonk_twin && stalker_count && actor && frame % 60 == 0) twin_watch(actor);
+    if (lonk_twin && stalker_count && actor) twin_watch(actor,resumed);
     if (lonk_twin && stalker_count && actor && !lonk_paused) PART(2, twin_draw(actor));
-    if (dress_watch && actor && (--dress_watch % 30) == 0) dress_log(dress_watch ? "waiting" : "done watching", actor);
-    else if (stalker_count && actor) PART(3, dress_keep(actor));
+    if (dress_watch && actor && (--dress_watch % 30) == 0) dress_log(dress_watch ? "waiting" : "done watching");
+    if (stalker_count && actor) PART(3, dress_keep(actor));
     if (anim_info_request && actor) {
         anim_info_request = 0;
         anim_log("player", actor);
