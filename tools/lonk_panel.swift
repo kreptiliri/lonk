@@ -115,6 +115,7 @@ final class Panel: NSObject, NSApplicationDelegate {
     var compact = false
     var more = false
     var mood = ""
+    var brain = false
     var fire = ""
     var sound = ""
     var nemesis = false
@@ -133,6 +134,10 @@ final class Panel: NSObject, NSApplicationDelegate {
     var spawnTimer: Timer?
     var spawnDeadline = Date.distantPast
     var retrySpawn = false
+    var spawnPending = false
+    var spawnFrame: String?
+    var spawnPreactor: String?
+    var spawnIssues = 0
 
     func registerShortcut() {
         var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -196,7 +201,7 @@ final class Panel: NSObject, NSApplicationDelegate {
         let right = first ? screen.maxX - 16 : panel.frame.maxX
         let top = first ? screen.maxY - 16 : panel.frame.maxY
         let width: CGFloat = compact ? 146 : 322
-        let height: CGFloat = compact ? 40 : more ? 416 : 314
+        let height: CGFloat = compact ? 40 : more ? 448 : 314
         let glass = Glass(frame: NSMakeRect(0, 0, width, height))
         glass.material = .hudWindow
         glass.blendingMode = .behindWindow
@@ -298,7 +303,8 @@ final class Panel: NSObject, NSApplicationDelegate {
             if more {
                 row(265, [("Twins", "twin"), ("Yiga", "outfit yiga"), ("Wild", "outfit wild"), ("Random", "outfit random")])
                 func menu(_ name: String, _ x: CGFloat, _ y: CGFloat, _ items: [(String, String)]) {
-                    let b = pill(name + "  ▾", x, y, 144, name) {}
+                    let w: CGFloat = ["Surf": 78, "Elemental VFX": 126, "Obs": 78][name] ?? 144
+                    let b = pill(name + "  ▾", x, y, w, name == "Obs" ? "Observatory recording" : name) {}
                     b.performClickAction = { [weak self, weak b] in
                         guard let b else { return }
                         let menu = NSMenu()
@@ -319,6 +325,9 @@ final class Panel: NSObject, NSApplicationDelegate {
                     ("SFX on", "sfx on"), ("SFX off", "sfx off"), ("SFX status", "sfx status"), ("VFX status", "vfx"),
                     ("Disable Buddy", "nobuddy"), ("Allow Buddy", "buddyok"), ("Disable Stalk", "nostalk"),
                     ("Allow Stalk", "stalkok"), ("Quit HUD", "")])
+                menu("Surf", 14, 361, [("Run", "surf run"), ("Off", "surf off")])
+                menu("Elemental VFX", 98, 361, [("On", "vfx elemental on"), ("Off", "vfx elemental off")])
+                menu("Obs", 230, 361, [("Observatory on", "obs on"), ("Lite", "obs lite"), ("Off", "obs off")])
             }
             status.frame = NSMakeRect(14, height - 46, 294, 36)
             status.font = .systemFont(ofSize: 11, weight: .medium)
@@ -371,71 +380,94 @@ final class Panel: NSObject, NSApplicationDelegate {
         }
         readLog() // Drain any older prop results before submitting.
         spawns = batch
+        spawnIssues = 0
         spawnTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.readLog()
-            guard !self.spawns.isEmpty else { return }
-            if Date() >= self.spawnDeadline {
-                if self.freshness != "Live" {
-                    // Without a log, pace the writes and leave the result unconfirmed.
-                    self.spawns.removeFirst()
-                    self.submitSpawn()
-                } else {
-                    self.finishSpawns()
-                    self.toast("Spawn unconfirmed · check the game", failed: true)
-                }
-            } else if self.retrySpawn {
+            guard let spawn = self.spawns.first else { return }
+            if self.spawnPending && Date() >= self.spawnDeadline {
+                self.advanceSpawn("Unconfirmed · " + spawn.enemy.title, failed: true)
+            }
+            if !self.spawnPending || self.retrySpawn {
                 self.submitSpawn()
             }
         }
+        if let first = batch.first { toast("Requested " + first.enemy.title) }
         submitSpawn()
     }
 
     func submitSpawn() {
-        guard let spawn = spawns.first else { return finishSpawns() }
+        guard let spawn = spawns.first else { return }
         if !retrySpawn {
             spawnDeadline = Date().addingTimeInterval(freshness == "Live" ? 12 : 0.9)
-            toast("Requested \(spawn.enemy.title)")
         }
         retrySpawn = false
-        if !appendLines([spawn.line]) { finishSpawns() }
+        spawnPending = true
+        if !appendLines([spawn.line]) {
+            advanceSpawn("Couldn’t send · " + spawn.enemy.title, failed: true)
+        }
     }
 
-    func finishSpawns() {
-        spawnTimer?.invalidate()
-        spawnTimer = nil
-        spawns.removeAll()
+    func advanceSpawn(_ message: String, failed: Bool = false) {
+        spawns.removeFirst()
+        spawnPending = false
+        spawnFrame = nil
+        spawnPreactor = nil
         retrySpawn = false
+        if spawns.isEmpty {
+            spawnTimer?.invalidate()
+            spawnTimer = nil
+        }
+        if failed { spawnIssues += 1 }
+        let summary = spawnIssues == 0 ? "" : " · \(spawnIssues) failed or unconfirmed"
+        toast(message + summary, failed: spawnIssues > 0)
+        // Submit from the timer only after draining this poll's older replies.
     }
 
     func consumeSpawn(_ result: Substring) {
-        guard let spawn = spawns.first, let status = result.split(separator: " ", maxSplits: 1).first else { return }
-        switch status {
-        case "spawned":
-            guard result.contains(" name=\(spawn.enemy.actor) ") else { return }
-            toast("Spawned \(spawn.enemy.title)")
-            spawns.removeFirst()
-            submitSpawn()
-        case "busy":
-            retrySpawn = true
-        case "spawn_call":
-            break
-        case "spawn_requested" where result.contains(" ok=1 "):
-            break
-        default:
-            finishSpawns()
-            toast("Couldn’t spawn \(spawn.enemy.title)", failed: true)
+        guard spawnPending, let spawn = spawns.first else { return }
+        let fields = result.split(separator: " ")
+        func field(_ prefix: String) -> String? {
+            fields.first { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) }
         }
+        guard let status = fields.first else { return }
+        switch status {
+        case "busy":
+            if spawnFrame == nil { retrySpawn = true }
+            return
+        case "spawn_call":
+            guard spawnFrame == nil, field("name=") == spawn.enemy.actor else { return }
+            spawnFrame = field("frame=")
+            retrySpawn = false
+            return
+        case "spawn_requested":
+            guard let spawnFrame, field("frame=") == spawnFrame, spawnPreactor == nil else { return }
+            if field("ok=") == "1", let pre = field("preactor="), !["0", "0x0", "(nil)"].contains(pre) {
+                spawnPreactor = pre
+                return
+            }
+        case "spawned", "spawn_no_actor":
+            guard let spawnPreactor, field("preactor=") == spawnPreactor else { return }
+            if status == "spawned" {
+                guard field("name=") == spawn.enemy.actor else { return }
+                advanceSpawn("Spawned " + spawn.enemy.title)
+                return
+            }
+        case "disabled", "no_player", "spawn_unavailable":
+            guard spawnFrame == nil else { return }
+        default: return
+        }
+        advanceSpawn("Couldn’t spawn " + spawn.enemy.title, failed: true)
     }
 
     func isSelected(_ command: String) -> Bool {
-        command == (nemesis ? "nemesis on" : mood) || command == fire || command == sound
+        command == (nemesis ? "nemesis on" : brain ? "brain " + duration : mood) || command == fire || command == sound
     }
 
     func highlight() {
         for (key, button) in choices { button.selected = isSelected(key) }
         let name = mood.split(separator: " ").first.map(String.init) ?? ""
-        let mode = nemesis ? "Nemesis" : ["stay": "Guard", "stop": "Off", "": "—"][name] ?? name.capitalized
+        let mode = nemesis ? "Nemesis" : brain ? "Brain" : ["stay": "Guard", "stop": "Off", "": "—"][name] ?? name.capitalized
         let ff = fire.split(separator: " ").last?.capitalized ?? "—"
         let sfx = sound.split(separator: " ").last?.capitalized ?? "—"
         badge.stringValue = mode
@@ -470,6 +502,7 @@ final class Panel: NSObject, NSApplicationDelegate {
         if command.hasSuffix(" " + duration) || command == "stop" || command == "start buddy" || command == "twin\nstart" {
             nemesis = false
             mood = command
+            brain = command == "brain " + duration || command == "twin\nstart"
         }
         if command == "nemesis on" || command == "nemesis off" { nemesis = command == "nemesis on" }
         if command == "start buddy" { mood = "buddy " + duration }
@@ -509,6 +542,7 @@ final class Panel: NSObject, NSApplicationDelegate {
         logOffset = 0
         logID = nil
         mood = ""
+        brain = false
         fire = ""
         sound = ""
         nemesis = false
@@ -527,27 +561,38 @@ final class Panel: NSObject, NSApplicationDelegate {
             freshness = "Offline"
             return
         }
-        if id != logID || end < logOffset {
+        let attaching = id != logID || end < logOffset
+        if attaching {
             resetLog()
             changed = true
             logID = id
         }
         freshness = end == 0 ? "Offline" : modified.timeIntervalSinceNow > -8 ? "Live" : "Stale"
         guard end > logOffset else { return }
-        let start = max(logOffset, end - min(end, 16384))
+        let start = attaching && logOffset == 0 ? end - min(end, 16384) : logOffset
         do {
             let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: logPath))
             defer { try? file.close() }
             try file.seek(toOffset: start)
-            guard let data = try file.read(upToCount: Int(end - start)),
-                  let newline = data.lastIndex(of: 10) else { return }
-            // Leave an incomplete last line for the next tick.
-            changed = true
-            logOffset = start + UInt64(newline + 1)
-            for line in String(decoding: data[...newline], as: UTF8.self).split(separator: "\n") {
-                consume(line)
+            logOffset = start
+            var cursor = start
+            var pending = Data()
+            while cursor < end, let chunk = try file.read(upToCount: Int(min(65536, end - cursor))), !chunk.isEmpty {
+                cursor += UInt64(chunk.count)
+                guard let newline = chunk.lastIndex(of: 10) else {
+                    pending.append(chunk)
+                    continue
+                }
+                pending.append(chunk[...newline])
+                for line in String(decoding: pending, as: UTF8.self).split(separator: "\n") {
+                    consume(line)
+                }
+                // Carry split lines across chunks. Re-read the final partial line on the next poll.
+                pending = chunk.suffix(from: newline + 1)
+                logOffset = cursor - UInt64(pending.count)
+                recent = Array(recent.suffix(2))
+                changed = true
             }
-            recent = Array(recent.suffix(2))
             showRecent()
         } catch {
             freshness = "Offline"
@@ -573,6 +618,11 @@ final class Panel: NSObject, NSApplicationDelegate {
         guard message.hasPrefix("lonk: ") || message.hasPrefix("trace: f=") else { return }
         let words = message.split(separator: " ", maxSplits: 4)
         if message.hasPrefix("lonk: frame=") || message.hasPrefix("trace: f=") || message.hasPrefix("lonk: -> ") {
+            if message.hasPrefix("lonk: frame=") {
+                let fields = message.split(separator: " ")
+                if fields.contains("brain=1") { brain = true }
+                if fields.contains("brain=0") { brain = false }
+            }
             if words.count >= 3 { mood = String(words[2]) + " " + duration }
             return
         }
@@ -589,14 +639,18 @@ final class Panel: NSObject, NSApplicationDelegate {
         } else if message.hasPrefix("lonk: starting: body + ") || message.hasPrefix("lonk: already here, now: ") {
             nemesis = false
             mood = String(message.split(separator: " ").last ?? "") + " " + duration
+            brain = mood == "brain " + duration
         } else if message == "lonk: stopped" {
             nemesis = false
+            brain = false
             mood = "stop"
         } else if message.hasPrefix("lonk: rival: unavailable") || message.hasPrefix("lonk: start rejected") {
             mood = ""
+            brain = false
         } else if words.count == 5, words[2] == "for", words[4].hasPrefix("frames,") {
             nemesis = false
             mood = words[3] == "0" ? "stop" : String(words[1]) + " " + duration
+            brain = mood == "brain " + duration
         }
         recent.append(message)
     }

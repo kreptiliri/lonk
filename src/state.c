@@ -13,8 +13,22 @@
 #define runtime_survey_cancel_user survey_local_cancel_user
 #endif
 #define KEEP __attribute__((section("__DATA,__lonk_keep")))
+#define KEEP_DESC_MAGIC 0x4b454550u /* "KEEP" */
+struct keep_desc { uint32_t magic, flags; const char *name; void *ptr; size_t size; };
+_Static_assert(sizeof(struct keep_desc) == 32, "keep_desc must be 32 bytes");
+#ifndef LONK_TEST_HOST
+#define KEEP_REG(var) KEEP_REG_AS(#var, var)
+#define KEEP_REG_AS(label, var) \
+    static const struct keep_desc keep_desc_##var \
+    __attribute__((used, aligned(8), no_sanitize("address"), section("__DATA,__lonk_keep_desc"))) = \
+        { KEEP_DESC_MAGIC, 0u, (label), &(var), sizeof(var) }
+#else
+#define KEEP_REG(var) _Static_assert(1, "test host")
+#define KEEP_REG_AS(label, var) _Static_assert(1, "test host")
+#endif
+
 #define LONK_ACTOR "zzLonkActor"
-static int is_lonk_name(const char *s) { return s && !strcmp(s,LONK_ACTOR); }
+static int __attribute__((unused)) is_lonk_name(const char *s) { return s && !strcmp(s,LONK_ACTOR); }
 
 enum { SCENE_SLOT = GAME_ADDR(0x4663f08), FORCE_MATRIX = GAME_ADDR(0x69a18c), ACTOR_POS = GAME_ACTOR_POS, ACTOR_ROT = GAME_ACTOR_ROT };
 static uintptr_t survey_main;
@@ -23,7 +37,12 @@ static _Atomic int survey_enabled;
 /* "survey spawn <tag> <ActorName>": one actor 2 m in front of the player and 1.5 m up, through the game's own
    engine::actor::ActorMgr::requestCreateActorAsync (game_version.h). Test profile only, like the rest of the survey. */
 #if defined(GAME_ADDR_0xa5fdf8) && defined(GAME_ADDR_0x46479e0)
+/* The unity build uses SURVEY_SPAWN to include the companion modules.
+   Only 1.4.3 has their physics, body and gear ABI. Basic spawn also works on 1.0.0. */
+#define SURVEY_ACTOR_SPAWN 1
+#ifdef TOTK_GAME_V143
 #define SURVEY_SPAWN 1
+#endif
 enum { SPAWN_CREATE = GAME_ADDR(0xa5fdf8), SPAWN_MGR = GAME_ADDR(0x46479e0), SPAWN_WATCH_FRAMES = 300 };
 /* engine::actor::BaseProcMgr::CreateArg, 0x98 bytes (layout documented by totk-lotuskit structs/engineActor.hpp; the
    reads of +0x48..+0x88 in requestCreateActorAsync are the same in 1.0.0 and 1.4.3). Strings in this sead are one pointer. */
@@ -53,6 +72,9 @@ static spawn_create_fn survey_spawn_create;
 static KEEP uintptr_t spawn_pre;
 static KEEP unsigned spawn_left;
 static KEEP char spawn_name[64], spawn_tag[64];
+KEEP_REG(spawn_pre); KEEP_REG(spawn_left); KEEP_REG(spawn_name); KEEP_REG(spawn_tag);
+#endif
+#ifdef SURVEY_SPAWN
 /* Lonk: every body piece spawned by "survey spawn" is placed each frame at one anchor (so the pieces read as one figure),
    through forceSetMatrix, yaw only. "survey stalk <frames> [m/s [stop m]]" walks it to the player; "survey lonk ..." runs
    the behaviours or the dice brain. Survives your input (you're playing). */
@@ -197,6 +219,23 @@ static unsigned lonk_teleports;   /* (how many times he's been put somewhere ove
 static KEEP unsigned lonk_respawn_left;   /* his body vanished (you died, a loading zone) while the brain runs: he's back after this */
 static KEEP float trail[TRAIL_MAX][3];   /* the player's recent footsteps: ground heights Lonk can stand on */
 static KEEP unsigned trail_count, trail_head;
+
+KEEP_REG(pouch_request); KEEP_REG(height_request); KEEP_REG(peek_request);
+KEEP_REG(pouch_anim_name); KEEP_REG(pouch_anim_slot); KEEP_REG(pouch_place_request);
+KEEP_REG(anim_info_request); KEEP_REG(drop_request); KEEP_REG(pouch_idle_left); KEEP_REG(pouch_idle_tries);
+KEEP_REG(dress_slot); KEEP_REG(dress_name); KEEP_REG(lonk_outfit); KEEP_REG(lonk_twin);
+KEEP_REG(dress_dye); KEEP_REG(dress_left); KEEP_REG(dress_watch); KEEP_REG(lonk_gait);
+KEEP_REG(stalkers); KEEP_REG(stalker_id); KEEP_REG(stalker_count); KEEP_REG(stalk_left);
+KEEP_REG(lonk_phase_left); KEEP_REG(stalk_speed); KEEP_REG(stalk_stop);
+KEEP_REG(lonk_kind); KEEP_REG(lonk_brain); KEEP_REG(lonk_entered); KEEP_REG(lonk_anchored);
+KEEP_REG(lonk_gifted); KEEP_REG(ground_mode); KEEP_REG(spawn_body);
+KEEP_REG(lonk_anchor); KEEP_REG(lonk_wander); KEEP_REG(lonk_flee); KEEP_REG(lonk_v);
+KEEP_REG(lonk_goto); KEEP_REG(lonk_goto_speed); KEEP_REG(lonk_goto_set);
+KEEP_REG(lonk_emote); KEEP_REG(lonk_emoted); KEEP_REG(lonk_emote_left); KEEP_REG(lonk_emote_late);
+KEEP_REG(lonk_air); KEEP_REG(lonk_dive_height); KEEP_REG(lonk_pop_frames);
+KEEP_REG(lonk_push_speed); KEEP_REG(lonk_out_frames); KEEP_REG(lonk_rate);
+KEEP_REG(lonk_bob); KEEP_REG(lonk_body); KEEP_REG(lonk_trace); KEEP_REG(lonk_respawn_left);
+KEEP_REG(trail); KEEP_REG(trail_count); KEEP_REG(trail_head);
 #endif
 #ifndef LONK_PLUGIN   /* the app's: the plugin uses these through it */
 _Atomic int runtime_survey_pending;
@@ -214,25 +253,43 @@ static KEEP struct { int kind; char tag[64]; float xyz[3]; unsigned hold; char n
 static KEEP unsigned hold_left;
 static KEEP float hold_xyz[3];
 static KEEP char hold_tag[64];
+KEEP_REG(request); KEEP_REG(hold_left); KEEP_REG(hold_xyz); KEEP_REG(hold_tag);
 static _Thread_local int in_tick;
 static uint64_t tick_ns_sum, tick_ns_max;   /* time spent in the survey's frame tick, since the last stats line */
 static unsigned tick_n;
-static uint64_t part_ns[4];   /* of it: his step, stalkers check, twin_draw, dress_keep */
+#ifdef SURVEY_SPAWN
+static uint64_t part_ns[7];   /* of it: step, stalkers check, twin_draw, dress_keep, combat, body+ik, rec */
 #define PART(i, x) do { uint64_t t_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); x; part_ns[i] += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_; } while (0)
 
 /* his decisions ("[survey] lonk: ..." lines): printed, and kept for the flight recorder's next frame, so a mark shows
    what he decided on the frame he decided it (they were only in the game log, with no frame to line them up by) */
+/* Leaf lock: callers may already hold survey_lock. */
+static pthread_mutex_t said_lock = PTHREAD_MUTEX_INITIALIZER;
 static char lonk_said[200];
 static void lonk_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void lonk_say(const char *fmt, ...) {
     char buf[400];
     va_list ap;
     va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
-    fputs(buf, stderr);
+    fprintf(stderr, "%s", buf);
     const char *t = strncmp(buf, "[survey] lonk: ", 15) ? buf : buf + 15;
-    size_t n = strlen(lonk_said), m = strcspn(t, "\n");
+    size_t m = strcspn(t, "\n");
+    pthread_mutex_lock(&said_lock);
+    size_t n = strlen(lonk_said);
     if (n + 3 + m < sizeof lonk_said) { if (n) { memcpy(lonk_said + n, " ; ", 3); n += 3; } memcpy(lonk_said + n, t, m); lonk_said[n + m] = 0; }
+    pthread_mutex_unlock(&said_lock);
 }
+static void __attribute__((unused)) lonk_said_take(char *dst, size_t cap) {
+    pthread_mutex_lock(&said_lock);
+    if (cap) {
+        size_t n = strnlen(lonk_said, cap - 1);
+        memcpy(dst, lonk_said, n);
+        dst[n] = 0;
+    }
+    lonk_said[0] = 0;
+    pthread_mutex_unlock(&said_lock);
+}
+#endif
 
 static int read_mem(uintptr_t address, void *out, size_t size) {
     if (!address || address > UINTPTR_MAX - size) return 0;
@@ -345,7 +402,7 @@ void runtime_survey_init(Module *m) {
         runtime_fail("survey requires verified game-version forceSetMatrix entry");
     survey_main = (uintptr_t)m->base;
     survey_force = (void (*)(void *, const float *, uint32_t))(m->base + FORCE_MATRIX);
-#ifdef SURVEY_SPAWN
+#ifdef SURVEY_ACTOR_SPAWN
     /* requestCreateActorAsync's entry: the six register saves are the same in 1.0.0 and 1.4.3, the frame differs */
 #if defined(TOTK_GAME_V143)
     const uint32_t spawn_entry[] = {0xa9ba7bfd, 0xa9016ffc, 0x910003fd, 0xa90267fa, 0xa9035ff8, 0xa90457f6, 0xa9054ff4, 0xd10ac3ff, 0xf94037a9, 0x39438408};
@@ -370,6 +427,7 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
                 tag, status, (unsigned long long)frame, (unsigned long long)actor, xyz[0], xyz[1], xyz[2]);
     else fprintf(stderr, "[survey] tag=%s status=%s frame=%llu actor=0\n", tag, status, (unsigned long long)frame);
 }
+#ifdef SURVEY_ACTOR_SPAWN
 #ifdef SURVEY_SPAWN
 /* The created actor, once the PreActor holds it: a pointer in the PreActor's first 0x100 bytes whose actor name is the
    requested one (1.2.1 keeps it at +0x20; found by name here so a moved field shows in the log instead of misreading). */
@@ -391,6 +449,7 @@ static int stalker_live(unsigned i) {
     stalker_id[i] = id;
     return 1;
 }
+#endif
 static uintptr_t spawn_find_actor(unsigned *at) {
     for (unsigned off = 0; off < 0x100; off += 8) {
         uintptr_t actor = read_ptr(spawn_pre + off), name = actor ? read_ptr(actor + GAME_ACTOR_NAME) : 0;
@@ -409,6 +468,7 @@ static void spawn_offset_xz(const float pos[3], const float rot[9], const float 
 static const float *spawn_where;   /* set: the next spawn goes exactly there instead of relative to the player */
 static void spawn_request(const char *tag, const char *name, const float *off, uint64_t frame, uintptr_t player) {
     if (spawn_left) return;
+#ifdef SURVEY_SPAWN
     if (spawn_body && is_lonk_name(name)) {
         if (companion_present()) { lonk_respawn_left = 0; return; }
         /* Keep retry armed across unavailable managers and rejected requests.
@@ -416,6 +476,7 @@ static void spawn_request(const char *tag, const char *name, const float *off, u
         lonk_respawn_left = 120;
         if (stalker_count >= STALK_MAX) return;
     }
+#endif
     float pos[3], rot[9];
     void *mgr = (void *)read_ptr(survey_main + SPAWN_MGR);
     if (!survey_spawn_create || !mgr) { fprintf(stderr, "[survey] tag=%s status=spawn_unavailable fn=%d mgr=%p\n", tag, survey_spawn_create != 0, mgr); return; }
@@ -434,7 +495,8 @@ static void spawn_request(const char *tag, const char *name, const float *off, u
     static uint32_t result;
     static void *pre;
     create_name = spawn_name; result = 0xffffffffu; pre = NULL;
-    strcpy(spawn_name, name); strcpy(spawn_tag, tag);
+    snprintf(spawn_name, sizeof spawn_name, "%s", name);
+    snprintf(spawn_tag, sizeof spawn_tag, "%s", tag);
     fprintf(stderr, "[survey] tag=%s status=spawn_call frame=%llu name=%s player=%.3f,%.3f,%.3f at=%.3f,%.3f,%.3f mgr=%p\n", tag,
             (unsigned long long)frame, spawn_name, pos[0], pos[1], pos[2], arg.position[0], arg.position[1], arg.position[2], mgr);
     bool ok = survey_spawn_create(mgr, &create_name, &arg, NULL, 1 /* CreatePriority::High */, NULL, NULL, NULL, 0, &result, &pre);
@@ -448,13 +510,16 @@ static void spawn_watch(uint64_t frame) {
     unsigned at = 0;
     uintptr_t actor = spawn_find_actor(&at);
     float xyz[3];
+#ifdef SURVEY_SPAWN
     int companion = spawn_body && is_lonk_name(spawn_name);
+#endif
     uint32_t id;
     if (actor && read_mem(actor + ACTOR_POS, xyz, sizeof xyz) && valid_xyz(xyz) &&
         read_mem(actor + 0x10, &id, sizeof id) && id) {
         fprintf(stderr, "[survey] tag=%s status=spawned frame=%llu preactor=%#llx actor=%#llx (preactor+%#x) name=%s xyz=%.3f,%.3f,%.3f\n", spawn_tag,
                 (unsigned long long)frame, (unsigned long long)spawn_pre, (unsigned long long)actor, at, spawn_name, xyz[0], xyz[1], xyz[2]);
         spawn_left = 0;
+#ifdef SURVEY_SPAWN
         if (companion) {
             lonk_respawn_left = 0;
             if (companion_present()) return;
@@ -470,7 +535,9 @@ static void spawn_watch(uint64_t frame) {
             }
 #endif
         }
+#endif
     } else if (!--spawn_left) {
+#ifdef SURVEY_SPAWN
         /* Keep polling the same preactor throughout backoff. A late body
            registered here cancels the retry before another can be submitted. */
         if (companion && lonk_respawn_left > 1) {
@@ -479,12 +546,15 @@ static void spawn_watch(uint64_t frame) {
             return;
         }
         if (companion) lonk_respawn_left = 1;
+#endif
         uint64_t head[8] = {0}; read_mem(spawn_pre, head, sizeof head);
         fprintf(stderr, "[survey] tag=%s status=spawn_no_actor frame=%llu preactor=%#llx head=%llx %llx %llx %llx %llx %llx %llx %llx\n", spawn_tag,
                 (unsigned long long)frame, (unsigned long long)spawn_pre, (unsigned long long)head[0], (unsigned long long)head[1], (unsigned long long)head[2],
                 (unsigned long long)head[3], (unsigned long long)head[4], (unsigned long long)head[5], (unsigned long long)head[6], (unsigned long long)head[7]);
     }
 }
+#endif
+#ifdef SURVEY_SPAWN
 static float frand(float lo, float hi) { return lo + (hi - lo) * (float)arc4random_uniform(1u << 24) / (float)(1u << 24); }
 static void lonk_enter(int kind, unsigned frames) {
     lonk_kind = kind; lonk_entered = 0; lonk_gifted = 0; lonk_phase_left = frames; lonk_emoted = 0;
@@ -493,6 +563,7 @@ static void lonk_enter(int kind, unsigned frames) {
 /* The dice: mostly stalking, sometimes in the way, a gift, a wander or right behind you. */
 static KEEP int lonk_no_buddy, lonk_no_stalk;
 static KEEP int lonk_home = -1;   /* the mood you set with the brain off: a reaction (fleeing your sword, your whistle) comes back to it */
+KEEP_REG(lonk_no_buddy); KEEP_REG(lonk_no_stalk); KEEP_REG(lonk_home);
 static float lonk_pace;   /* the player's speed over the last few seconds (m/s), and how long they've stood still */
 static unsigned lonk_still;
 static int lonk_climate;   /* the player is freezing or too hot (the menu's flags): he'd like to bring a pepper or a melon */

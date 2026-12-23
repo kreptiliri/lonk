@@ -166,9 +166,9 @@ running before moving him. The actors must still have their own IDs, models, ani
 blackboards and share the world scene. I wait for the player's animation clock to change twice before
 resuming writes, timers and respawns. Then I take fresh movement samples. A movie can stop that clock too.
 
-That check can't put the inventory poses back. The menu reads the same animation tree as Lonk and I've
-used its weapon branches for other clips. I still need to separate those branches and check the real
-equip preview with the menu open.
+The pause check keeps him still while you try on gear. The equip poses come from the stock
+`PouchPlayer` tree. Only `zzLonkActor` uses the repurposed weapon branches, so the `+` menu
+shows the original equip animations again.
 
 He watches the player's animation slots the same way his own are read (`[as+0x20]`, 0x48 apart, the command's name at
 `+0x10`): slot 0 is the body (`Wait`, `Move`, `Jump`, `Land`...), slot 4 the face, then skin colour and the Zonai arm.

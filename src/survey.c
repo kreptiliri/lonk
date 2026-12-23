@@ -1,5 +1,6 @@
-int runtime_survey_command(const char *line) {
-    if (strncmp(line, "survey ", 7)) return 0;
+/* Called with survey_lock held. Keep early returns and new setters under the
+   same lock as the frame tick. Helpers here may only take leaf locks. */
+static int survey_command_locked(const char *line) {
     char op[16], tag[64], name[64] = {0}; float xyz[3] = {0}; unsigned hold = 0; int used = 0, kind = 0;
     if (sscanf(line, "survey %15s %63s %n", op, tag, &used) == 2 && used && !line[used] && !strcmp(op, "pos")) kind = 1;
     used = 0;
@@ -7,7 +8,7 @@ int runtime_survey_command(const char *line) {
         used && !line[used] && valid_xyz(xyz) && hold >= 1 && hold <= 600) kind = 2;
     used = 0;
     float off[3] = {2.0f, 0.0f, 1.5f};   /* optional: survey spawn <tag> <Name> [forward [sideways [up]]] metres; tag "prop" stays on its own */
-#ifdef SURVEY_SPAWN
+#ifdef SURVEY_ACTOR_SPAWN
     if (sscanf(line, "survey spawn %63s %63s %n", tag, name, &used) == 2 && used && !line[used]) kind = 3;
     else if ((used = 0, sscanf(line, "survey spawn %63s %63s %f %n", tag, name, &off[0], &used) == 3 && used && !line[used]) ||
              (used = 0, sscanf(line, "survey spawn %63s %63s %f %f %n", tag, name, &off[0], &off[1], &used) == 4 && used && !line[used]) ||
@@ -17,6 +18,8 @@ int runtime_survey_command(const char *line) {
     if (kind == 3) {
         for (const char *p = name; *p; ++p) if (!isalnum((unsigned char)*p) && *p != '_') kind = 0;
     }
+#endif
+#ifdef SURVEY_SPAWN
 #if defined(TOTK_GAME_V143)
     if (!strncmp(line,"survey lonk surf ",17)) {
         char arg[64]={0}; sscanf(line+17,"%63[^\r\n]",arg);
@@ -26,11 +29,9 @@ int runtime_survey_command(const char *line) {
         else if (!strcmp(arg,"run")) request=1;
         else if (sscanf(arg,"pose %d %n",&t,&used)==1 && used && !arg[used] && t>=BOARD_ON && t<=BOARD_HIT) request=t;
         else if (strcmp(arg,"status")) { lonk_say("[survey] surf pose 3056..3069, run, off, status\n"); return 1; }
-        pthread_mutex_lock(&survey_lock);
         if (request) surf.request=request;
         lonk_say("[survey] surf pose=%d speed=%.2f up=%.3f gap=%.3f samples=%u socket=%u buffers=%u child=%u ik=%u\n",
                  surf.pose,hypotf(surf.v[0],surf.v[2]),surf.up[1],surf.gap,surf.samples,surf.socket,surf.buffers,surf.children,surf.pose?fik_writes-surf.writes:0);
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
 #endif
@@ -41,7 +42,6 @@ int runtime_survey_command(const char *line) {
         if (frames > 36000 || !isfinite(speed) || speed < 0 || speed > 20 || !isfinite(stop) || stop < 0 || stop > 30) {
             fprintf(stderr, "[survey] rejected: stalk <0..36000 frames> [0..20 m/s [0..30 m]]\n"); return 1;
         }
-        pthread_mutex_lock(&survey_lock);
 
 #if defined(TOTK_GAME_V143)
         rival_end();
@@ -49,7 +49,6 @@ int runtime_survey_command(const char *line) {
         stalk_left = survey_enabled ? frames : 0; stalk_speed = speed; stalk_stop = stop; lonk_brain = 0; lonk_enter(LONK_STALK, 0);
         fprintf(stderr, "[survey] stalk: %u frames, %.2f m/s, stop at %.2f m, %u stalkers\n", stalk_left, speed, stop, stalker_count);
         if (stalk_left) atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     /* "survey lonk <brain|stalk|block|behind|wander|gift|flee> <frames>", "survey lonk stop", "survey ground <player|physics|trail|terrain>" */
@@ -58,23 +57,21 @@ int runtime_survey_command(const char *line) {
         int mode = -1;
         for (int g = 0; g < GROUND_MODES; g++) if (!strcmp(word, ground_names[g])) mode = g;
         if (mode < 0) { fprintf(stderr, "[survey] rejected: ground <player|physics|trail|terrain>\n"); return 1; }
-        pthread_mutex_lock(&survey_lock); ground_mode = mode; pthread_mutex_unlock(&survey_lock);
+        ground_mode = mode;
         lonk_say("[survey] lonk: ground=%s\n", ground_names[mode]);
         return 1;
     }
     /* "survey pouch": make spawned PouchPlayers draw; "survey height": log the terrain height under the player */
     if (!kind && !strncmp(line, "survey peek ", 12)) {
-        pthread_mutex_lock(&survey_lock);
         snprintf(peek_request, sizeof peek_request, "%s", line + 12);
         peek_request[strcspn(peek_request, "\r\n")] = 0;
         atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     char anim[64] = {0};
     if (!kind && (used = 0, sscanf(line, "survey drop %63[A-Za-z0-9_] %n", anim, &used)) == 1 && used && !line[used]) {
-        pthread_mutex_lock(&survey_lock); snprintf(drop_request, sizeof drop_request, "%s", anim);
-        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
+        snprintf(drop_request, sizeof drop_request, "%s", anim);
+        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
         return 1;
     }
 #if defined(TOTK_GAME_V143)
@@ -83,11 +80,10 @@ int runtime_survey_command(const char *line) {
     if (!kind && (dress || ((((used = 0, sscanf(line, "survey equip %d %63[A-Za-z0-9_-] %n", &slot, anim, &used)) == 2 && used && !line[used]) ||
                              ((used = 0, sscanf(line, "survey equip %d %63[A-Za-z0-9_-] %d %n", &slot, anim, &dye, &used)) == 3 && used && !line[used])) &&
                             slot >= 0 && slot < 20 && dye >= -1 && dye < 64))) {
-        pthread_mutex_lock(&survey_lock);
         rival_end();
         dress_dye = dye;
         dress_slot = dress ? -1 : slot; snprintf(dress_name, sizeof dress_name, "%s", dress || !strcmp(anim, "-") ? "" : anim); dress_left = 1;
-        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
+        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
         return 1;
     }
 #endif
@@ -96,7 +92,6 @@ int runtime_survey_command(const char *line) {
     int jump_trial = (used = 0, sscanf(line, "survey lonk testcombo jump %n", &used)) == 0 && used && !line[used];
     int blunt_trial = (used = 0, sscanf(line, "survey lonk testcombo blunt %n", &used)) == 0 && used && !line[used];
     if (!kind && (charge_trial || jump_trial || blunt_trial || ((used = 0, sscanf(line, "survey lonk testcombo %n", &used)) == 0 && used && !line[used]))) {
-        pthread_mutex_lock(&survey_lock);
         if (stalk_left && stalker_count) {
             test_charge = charge_trial;
             test_jump_cut = jump_trial;
@@ -105,41 +100,32 @@ int runtime_survey_command(const char *line) {
             test_guard_sword = 1;
             test_dodge = 0;
         }
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     /* Lonk only: 0 guard, -1/1 side hops, 2 flip, 3 forward hop, 4 sword guard. */
     int direction;
     if (!kind && (used = 0, sscanf(line, "survey lonk testlock %d %n", &direction, &used)) == 1 &&
         used && !line[used] && direction >= -1 && direction <= 4) {
-        pthread_mutex_lock(&survey_lock);
         if (stalk_left && stalker_count) { test_lock = direction == 4 ? 180 : 480; test_guard_sword = direction == 4; test_dodge = test_guard_sword ? 0 : direction; }
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     if (!kind && (used = 0, sscanf(line, "survey lonk testimpact %n", &used)) == 0 && used && !line[used]) {
-        pthread_mutex_lock(&survey_lock);
         if (stalk_left && stalker_count && lonk_kind == LONK_DUEL) test_impact = 360;
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     char test_pose[16];
     if (!kind && (used = 0, sscanf(line, "survey lonk test%15s %n", test_pose, &used)) == 1 && used && !line[used] &&
         (!strcmp(test_pose, "sneak") || !strcmp(test_pose, "step"))) {
-        pthread_mutex_lock(&survey_lock);
         if (stalk_left && stalker_count) {
             test_sneak = 360;
             if (!strcmp(test_pose, "step")) test_step = 46;
         }
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     float test_height;
     if (!kind && (used = 0, sscanf(line, "survey lonk testland %f %n", &test_height, &used)) == 1 && used && !line[used]) {
-        pthread_mutex_lock(&survey_lock);
         if (isfinite(test_height) && test_height >= 0.3f && test_height <= 5 && stalk_left && stalker_count) lonk_test_land = test_height;
         else fprintf(stderr, "[survey] rejected: lonk testland 0.3..5 m requires a live companion\n");
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     char emote[32];   /* "survey lonk emote <eat|meal|yuck|jump|sulk|look|lookup|surprise>": one now */
@@ -149,9 +135,7 @@ int runtime_survey_command(const char *line) {
         int g = -1;
         for (unsigned k = 0; k < sizeof names / sizeof *names; k++) if (!strcmp(emote, names[k].name)) g = names[k].gait;
         if (g < 0) { fprintf(stderr, "[survey] lonk emote: unknown %s\n", emote); return 1; }
-        pthread_mutex_lock(&survey_lock);
         if (!lonk_air) { lonk_emote_start(g); if (g == GAIT_JUMP) lonk_jump = LONK_JUMP; }
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     float draw_at;   /* "survey lonk drawat|putat <0..1>": when, in his draw / put away clip, the weapon gets to his hand / his back */
@@ -169,10 +153,8 @@ int runtime_survey_command(const char *line) {
         int m = -1;
         for (int k = 0; k < MAD_KINDS; k++) if (!strcmp(mad, mad_names[k])) m = k;
         if (!hit && m < 0) { fprintf(stderr, "[survey] lonk hit: unknown %s\n", mad); return 1; }
-        pthread_mutex_lock(&survey_lock);
         rival_end();
         lonk_mad_force = m; lonk_enter(LONK_MAD, 600); lonk_emote_start(GAIT_SURPRISE);
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     char outfit[32];   /* "survey lonk outfit <set|random>": a whole armor set (the lowest-numbered one of each name) */
@@ -185,30 +167,25 @@ int runtime_survey_command(const char *line) {
         unsigned count = sizeof sets / sizeof *sets, pick = arc4random_uniform(count);
         for (unsigned k = 0; k < count; k++) if (!strcmp(outfit, sets[k].name) || (!strcmp(outfit, "random") && k == pick)) { n = sets[k].n; snprintf(outfit, sizeof outfit, "%s", sets[k].name); }
         if (!n) { fprintf(stderr, "[survey] lonk outfit: unknown set\n"); return 1; }
-        pthread_mutex_lock(&survey_lock);
         rival_end();
         lonk_outfit = n; lonk_twin = 1; dress_slot = -1; dress_left = 1;   /* (his clothes only: he keeps your weapons. Out of twins his
                                                                                  weapons hid and their fused parts floated on alone, seen) */
         lonk_say("[survey] lonk: puts on the %s set\n", outfit);
-        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
+        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
         return 1;
     }
     int nostalk = (used = 0, sscanf(line, "survey lonk nostalk %n", &used)) == 0 && used && !line[used];
     if (!kind && (nostalk || ((used = 0, sscanf(line, "survey lonk stalkok %n", &used)) == 0 && used && !line[used]))) {
-        pthread_mutex_lock(&survey_lock);
         lonk_no_stalk = nostalk;
         if (nostalk && lonk_kind == LONK_STALK && lonk_brain) lonk_phase_left = 0;
         lonk_say("[survey] lonk: stalk mode %s\n", nostalk ? "off" : "back on");
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     int nobuddy = (used = 0, sscanf(line, "survey lonk nobuddy %n", &used)) == 0 && used && !line[used];
     if (!kind && (nobuddy || ((used = 0, sscanf(line, "survey lonk buddyok %n", &used)) == 0 && used && !line[used]))) {
-        pthread_mutex_lock(&survey_lock);
         lonk_no_buddy = nobuddy;
         if (nobuddy && lonk_kind == LONK_BUDDY && lonk_brain) lonk_phase_left = 0;   /* and out of it now: he rolls again */
         lonk_say("[survey] lonk: buddy mode %s\n", nobuddy ? "off (whistle still calls him)" : "back on");
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     if ((used = 0, sscanf(line, "survey lonk pose %15s %n", word, &used)) == 1 && used && !line[used]) {
@@ -231,11 +208,10 @@ int runtime_survey_command(const char *line) {
     if (!strncmp(line, "survey lonk mark", 16) && (!line[16] || isspace((unsigned char)line[16]))) {   /* "survey lonk mark [note]": the recorder's last 15 s to a file */
         const char *note = line + 16;
         while (isspace((unsigned char)*note)) note++;
-        pthread_mutex_lock(&survey_lock);
         snprintf(mark_note, sizeof mark_note, "%s", note);
         for (size_t n = strlen(mark_note); n && isspace((unsigned char)mark_note[n - 1]); n--) mark_note[n - 1] = 0;
         mark_wanted = 1;
-        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
+        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
         return 1;
     }
     char onoff[8];
@@ -258,7 +234,7 @@ int runtime_survey_command(const char *line) {
         alarms_off = !strcmp(onoff, "off"); lonk_say("[survey] lonk: alarms %s\n", alarms_off ? "off" : "on"); return 1;
     }
     if ((used = 0, sscanf(line, "survey lonk obs %n", &used)) == 0 && used && !line[used]) {   /* the session recording's status */
-        fprintf(stderr, "[obs] session %s: %s, %llu frames written, %.1f MB, %llu dropped, ring %u, %u scans (%u lost), writer %s\n", obs_is_off() ? "OFF" : "on", obs_path[0] ? obs_path : "(not yet)",
+        fprintf(stderr, "[obs] session %s: %s, %llu frames written, %.1f MB, %llu dropped, ring %u, %u scans (%u lost), writer %s\n", obs_is_off() ? "OFF" : obs_lite ? "lite" : "on", obs_path[0] ? obs_path : "(not yet)",
                 (unsigned long long)atomic_load(&obs_frames_out), atomic_load(&obs_bytes) / 1048576.0, (unsigned long long)atomic_load(&obs_dropped),
                 atomic_load(&obs_w) - atomic_load(&obs_r), obs_scans_done, obs_scans_lost, atomic_load(&obs_thread_on) ? "running" : "stopped");
         return 1;
@@ -266,16 +242,20 @@ int runtime_survey_command(const char *line) {
     if ((used = 0, sscanf(line, "survey lonk scan %7[a-z] %n", onoff, &used)) == 1 && used && !line[used] && (!strcmp(onoff, "you") || !strcmp(onoff, "him"))) {
         obs_scan_ask(!strcmp(onoff, "him"), 2); fprintf(stderr, "[obs] scan round %s asked\n", onoff); return 1;
     }
-    if ((used = 0, sscanf(line, "survey lonk obs %7[a-z] %n", onoff, &used)) == 1 && used && !line[used] && (!strcmp(onoff, "on") || !strcmp(onoff, "off"))) {
-        pthread_mutex_lock(&survey_lock);
-        obs_off = !strcmp(onoff, "off");
+    if ((used = 0, sscanf(line, "survey lonk obs %7[a-z] %n", onoff, &used)) == 1 && used && !line[used] && (!strcmp(onoff, "on") || !strcmp(onoff, "off") || !strcmp(onoff, "lite"))) {
+        if (!strcmp(onoff, "lite")) {
+            obs_off = 0;
+            obs_set_lite(1);
+        } else {
+            obs_off = !strcmp(onoff, "off");
+            if (!obs_off) obs_set_lite(0);
+        }
         if (obs_off) {
             pthread_mutex_lock(&obs_near_lock);
             obs_near_player = 0;
             pthread_mutex_unlock(&obs_near_lock);
         }
-        pthread_mutex_unlock(&survey_lock);
-        fprintf(stderr, "[obs] session recording %s\n", obs_off ? "off" : "on"); return 1;
+        fprintf(stderr, "[obs] session recording %s\n", obs_off ? "off" : obs_lite ? "lite" : "on"); return 1;
     }
     if ((used = 0, sscanf(line, "survey lonk rec %7[a-z] %n", onoff, &used)) == 1 && used && !line[used] && (!strcmp(onoff, "on") || !strcmp(onoff, "off"))) {
         rec_off = !strcmp(onoff, "off"); lonk_say("[survey] lonk: recorder %s\n", rec_off ? "off" : "on"); return 1;
@@ -352,27 +332,26 @@ int runtime_survey_command(const char *line) {
     }
     int twin = (used = 0, sscanf(line, "survey lonk twin %n", &used)) == 0 && used && !line[used];
     if (!kind && (twin || ((used = 0, sscanf(line, "survey lonk naked %n", &used)) == 0 && used && !line[used]))) {
-        pthread_mutex_lock(&survey_lock);
         rival_end();
         if (!twin) twin_reset();
         lonk_twin = twin; lonk_outfit = 0; dress_slot = -1; dress_left = 1;
         lonk_say("[survey] lonk: %s\n", twin ? "twins! he dresses like you" : "back in his underwear");
-        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
+        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
         return 1;
     }
 #endif
     int anim_slot = 0;
     if (!kind && (((used = 0, sscanf(line, "survey pouchanim %63[A-Za-z0-9_] %n", anim, &used)) == 1 && used && !line[used]) ||
                   ((used = 0, sscanf(line, "survey pouchanim %63[A-Za-z0-9_] %d %n", anim, &anim_slot, &used)) == 2 && used && !line[used] && anim_slot >= -1 && anim_slot < 8))) {
-        pthread_mutex_lock(&survey_lock); snprintf(pouch_anim_name, sizeof pouch_anim_name, "%s", anim); pouch_anim_slot = anim_slot;
-        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
+        snprintf(pouch_anim_name, sizeof pouch_anim_name, "%s", anim); pouch_anim_slot = anim_slot;
+        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
         return 1;
     }
     int place = (used = 0, sscanf(line, "survey pouchplace %n", &used)) == 0 && used && !line[used];
     int info = (used = 0, sscanf(line, "survey animinfo %n", &used)) == 0 && used && !line[used];
     if (!kind && (place || info)) {
-        pthread_mutex_lock(&survey_lock); if (place) pouch_place_request = 1; else anim_info_request = 1;
-        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
+        if (place) pouch_place_request = 1; else anim_info_request = 1;
+        atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
         return 1;
     }
     int pouch = (used = 0, sscanf(line, "survey pouch %n", &used)) == 0 && used && !line[used];
@@ -382,10 +361,8 @@ int runtime_survey_command(const char *line) {
         ray_layers = layers; fprintf(stderr, "[survey] ray layers %llx\n", layers); return 1;
     }
     if (!kind && (pouch || height)) {
-        pthread_mutex_lock(&survey_lock);
         if (pouch) pouch_request = 1; else height_request = 1;
         atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     float go[3] = {0, 0, 1.5f};
@@ -394,7 +371,6 @@ int runtime_survey_command(const char *line) {
         if (!isfinite(go[0]) || !isfinite(go[1]) || fabsf(go[0]) > 50 || fabsf(go[1]) > 50 || !(go[2] > 0.1f && go[2] <= 12)) {
             fprintf(stderr, "[survey] rejected: lonk goto <right> <forward> [m/s] (metres up to 50, 0.1..12 m/s)\n"); return 1;
         }
-        pthread_mutex_lock(&survey_lock);
         lonk_goto[0] = go[0]; lonk_goto[1] = go[1]; lonk_goto_speed = go[2]; lonk_goto_set = 1;
 
 #if defined(TOTK_GAME_V143)
@@ -402,7 +378,6 @@ int runtime_survey_command(const char *line) {
 #endif
         stalk_left = survey_enabled ? 36000 : 0; lonk_brain = 0; lonk_enter(LONK_WANDER, 36000);
         if (stalk_left) atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     /* "survey lonk start": the whole Lonk in one line, his body (PouchPlayer, 4 m in front) and the brain for an hour */
@@ -413,16 +388,14 @@ int runtime_survey_command(const char *line) {
         return 1;
     }
     if (!kind && (used = 0, sscanf(line, "survey lonk sheathe %n", &used)) == 0 && used && !line[used]) {
-        pthread_mutex_lock(&survey_lock); sheathe_request = 1; atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
+        sheathe_request = 1; atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
         return 1;
     }
 #if defined(TOTK_GAME_V143)
     if (!kind && (used=0, sscanf(line,"survey lonk sfx %15s %n",word,&used))==1 && used && !line[used]) {
-        pthread_mutex_lock(&survey_lock);
         if (!strcmp(word,"off")) sfx.mute=1;
         else if (!strcmp(word,"on")) sfx.mute=0;
         else if (strcmp(word,"status")) {
-            pthread_mutex_unlock(&survey_lock);
             fprintf(stderr,"[survey] rejected: lonk sfx on|off|status\n");
             return 1;
         }
@@ -436,14 +409,11 @@ int runtime_survey_command(const char *line) {
             lonk_say("[survey] sfx: id=%u req=%u starts=%u stops=%u busy=%u bank=%u\n",
                      sound_specs[i].id,st->req,st->starts,st->stops,st->busy,st->bank);
         }
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     if (!kind && (used=0,sscanf(line,"survey lonk vfx elemental %15s %n",word,&used))==1 &&
         used && !line[used] && (!strcmp(word,"on") || !strcmp(word,"off"))) {
-        pthread_mutex_lock(&survey_lock);
         element.enabled=!strcmp(word,"on");
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     if (!strncmp(line,"survey lonk worldlife",21)) {
@@ -454,16 +424,13 @@ int runtime_survey_command(const char *line) {
             if (!strcmp(arg,"hot")) request=WL_COUNT;
             if (!strcmp(arg,"cancel")) request=-1;
         }
-        pthread_mutex_lock(&survey_lock);
         if (request) wl.request=request;
         else lonk_say("[survey] worldlife: unknown request\n");
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     int toggle = (used=0, sscanf(line,"survey lonk nemesis %n",&used)) == 0 && used && !line[used];
     if (!kind && (toggle || ((used=0, sscanf(line,"survey lonk nemesis %15s %n",word,&used)) == 1 &&
                             used && !line[used] && (!strcmp(word,"on") || !strcmp(word,"off") || !strcmp(word,"status"))))) {
-        pthread_mutex_lock(&survey_lock);
         if (toggle ? rv.nemesis : !strcmp(word,"off")) {
             if (rv.nemesis) rival_end();
         } else if ((toggle || strcmp(word,"status")) && !rv.phase && !rv.cooldown &&
@@ -474,34 +441,28 @@ int runtime_survey_command(const char *line) {
         lonk_say("[survey] lonk: nemesis: %s phase=%s hp=%d/%d apples=%d cooldown=%.1f ff=%d\n",
                  rv.nemesis ? "on" : "off",rv_names[rv.phase],rv.health.hp,rv.health.max,
                  rv.health.apples,rv.cooldown,melee_friendly());
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     if (!kind && (used = 0, sscanf(line, "survey lonk vfx %n", &used)) == 0 && used && !line[used]) {
-        pthread_mutex_lock(&survey_lock);
         lonk_say("[survey] lonk: vfx active=%u gait=%d clock=%.1f fired=%d\n",
                  vfx.active, vfx.gait, vfx.clock, vfx.fired);
         lonk_say("[survey] lonk: elemental=%s key=%s status=%s native=%d owned=%d\n",
                  element.enabled?"on":"off",element_key[element.kind],element_status,element.native,element.owned);
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
     int bare_ff = (used = 0, sscanf(line, "survey lonk ff %n", &used)) == 0 && used && !line[used];
     if (!kind && (bare_ff ||
         ((used = 0, sscanf(line, "survey lonk ff %15s %n", word, &used)) == 1 && used && !line[used]))) {
-        pthread_mutex_lock(&survey_lock);
         if (bare_ff || !strcmp(word, "status")) { /* report below */ }
         else if (!strcmp(word, "auto")) melee_ff = 0;
         else if (!strcmp(word, "on")) melee_ff = 1;
         else if (!strcmp(word, "off")) melee_ff = -1;
         else {
-            pthread_mutex_unlock(&survey_lock);
             fprintf(stderr, "[survey] rejected: lonk ff on|off|auto|status\n");
             return 1;
         }
         lonk_say("[survey] lonk: friendly fire %s (%s)\n", melee_friendly() ? "on" : "off",
                  melee_ff ? "manual" : "auto in duel");
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
 #endif
@@ -518,7 +479,6 @@ int runtime_survey_command(const char *line) {
         if (start_mood < 0) { fprintf(stderr, "[survey] rejected: lonk start [brain|stalk|block|behind|wander|gift|flee|party|buddy|fight|duel]\n"); return 1; }
     } else if (!((used = 0, sscanf(line, "survey lonk start %n", &used)) == 0 && used && !line[used])) start_mood = -1;
     if (!kind && start_mood >= 0) {
-        pthread_mutex_lock(&survey_lock);
         int busy = !survey_enabled || request.kind || hold_left || spawn_left, there = 0;
         for (unsigned i = 0; i < stalker_count; i++) if (is_lonk_name(stalkers[i].name)) there = 1;
 #if defined(TOTK_GAME_V143)
@@ -540,18 +500,16 @@ int runtime_survey_command(const char *line) {
             else { stalk_speed = 2.5f; lonk_enter(start_mood, stalk_left); lonk_home = start_mood; }
             atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
         }
-        pthread_mutex_unlock(&survey_lock);
         lonk_say("[survey] lonk: %s%s\n", busy ? "start rejected (busy or survey off)" : there ? "already here, now: " : "starting: body + ",
                 busy ? "" : start_mood == LONK_KINDS ? "brain" : lonk_names[start_mood]);
         return 1;
     }
     if (!kind && (used = 0, sscanf(line, "survey lonk stop %n", &used)) == 0 && used && !line[used]) {
-        pthread_mutex_lock(&survey_lock);
 #if defined(TOTK_GAME_V143)
         rival_end();
         rv.cooldown = 0;
 #endif
-        stalk_left = 0; lonk_brain = 0; pthread_mutex_unlock(&survey_lock);
+        stalk_left = 0; lonk_brain = 0;
         lonk_say("[survey] lonk: stopped\n");
         return 1;
     }
@@ -561,12 +519,10 @@ int runtime_survey_command(const char *line) {
         int which = strcmp(word, "brain") ? -1 : LONK_KINDS;
         for (int k = 0; k < LONK_KINDS; k++) if (!strcmp(word, lonk_names[k])) which = k;
         if (which < 0 || frames > 216000000) { fprintf(stderr, "[survey] rejected: lonk <brain|stalk|block|behind|wander|gift|flee|party|buddy|fight|duel> <1..216000000 frames>\n"); return 1; }
-        pthread_mutex_lock(&survey_lock);
 #if defined(TOTK_GAME_V143)
         if (which==LONK_DUEL) {
             if (rv.phase || rv.cooldown || !frames || !survey_enabled) {
                 lonk_say("[survey] lonk: rival: unavailable %s cooldown=%.1f\n",rv_names[rv.phase],rv.cooldown);
-                pthread_mutex_unlock(&survey_lock);
                 return 1;
             }
             rival_begin(RV_ACTIVE);
@@ -578,7 +534,6 @@ int runtime_survey_command(const char *line) {
         lonk_home = lonk_brain ? -1 : which;
         lonk_say("[survey] lonk: %s for %u frames, %u body pieces, ground=%s\n", word, stalk_left, stalker_count, ground_names[ground_mode]);
         if (stalk_left) atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
-        pthread_mutex_unlock(&survey_lock);
         return 1;
     }
 #endif
@@ -590,9 +545,8 @@ int runtime_survey_command(const char *line) {
     for (const char *p = tag; *p; ++p) if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-') {
         fprintf(stderr, "[survey] rejected: invalid tag\n"); return 1;
     }
-    pthread_mutex_lock(&survey_lock);
     if (!survey_enabled) report(tag, "disabled", 0, 0);
-#ifdef SURVEY_SPAWN
+#ifdef SURVEY_ACTOR_SPAWN
     else if (request.kind || hold_left || spawn_left) report(tag, "busy", 0, 0);
 #else
     else if (request.kind || hold_left) report(tag, "busy", 0, 0);
@@ -601,8 +555,15 @@ int runtime_survey_command(const char *line) {
         request.kind = kind; strcpy(request.tag, tag); memcpy(request.xyz, xyz, sizeof xyz); memcpy(request.off, off, sizeof off); request.hold = hold; strcpy(request.name, name);
         atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release);
     }
-    pthread_mutex_unlock(&survey_lock);
     return 1;
+}
+
+int runtime_survey_command(const char *line) {
+    if (strncmp(line, "survey ", 7)) return 0;
+    pthread_mutex_lock(&survey_lock);
+    int handled = survey_command_locked(line);
+    pthread_mutex_unlock(&survey_lock);
+    return handled;
 }
 
 #if defined(SURVEY_SPAWN) && defined(TOTK_GAME_V143)
@@ -645,6 +606,9 @@ static void duel_framing(uintptr_t pre, int enable) {
 static KEEP uintptr_t duel_node, duel_param, duel_zoom;
 /* Append retained match storage after the existing camera symbols. */
 static KEEP struct rival_session rival_v1;
+KEEP_REG(duel_link); KEEP_REG(duel_watch); KEEP_REG(duel_requested);
+KEEP_REG(duel_info); KEEP_REG(duel_original); KEEP_REG(duel_node);
+KEEP_REG(duel_param); KEEP_REG(duel_zoom); KEEP_REG(rival_v1);
 static struct rival_session *rival_state(void) { return &rival_v1; }
 static uintptr_t duel_proxy(void) { return duel_link.actor; }
 static int duel_locked(void) {
@@ -756,12 +720,13 @@ void runtime_survey_cancel_user(void) {
     if (!atomic_load_explicit(&runtime_survey_pending, memory_order_relaxed)) return;
     pthread_mutex_lock(&survey_lock);
     request.kind = 0; hold_left = 0; atomic_store(&runtime_survey_pending, 0);
-#ifdef SURVEY_SPAWN
-    /* a spawn in flight keeps being watched (gifts, body pieces): you're playing, not cancelling it */
-#if defined(TOTK_GAME_V143)
-    if (duel_watch || duel_link.actor) atomic_store(&runtime_survey_pending, 1);
+#ifdef SURVEY_ACTOR_SPAWN
+    /* A spawn in flight keeps being watched during user input. */
+    if (spawn_left) atomic_store(&runtime_survey_pending, 1);
 #endif
-    if (stalk_left || spawn_left || pouch_idle_left || drop_request[0] || dress_left || dress_watch || lonk_respawn_left || stalker_count) atomic_store(&runtime_survey_pending, 1);
+#ifdef SURVEY_SPAWN
+    if (duel_watch || duel_link.actor) atomic_store(&runtime_survey_pending, 1);
+    if (stalk_left || pouch_idle_left || drop_request[0] || dress_left || dress_watch || lonk_respawn_left || stalker_count) atomic_store(&runtime_survey_pending, 1);
 #endif
     fprintf(stderr, "[survey] cancelled: user input\n");
     pthread_mutex_unlock(&survey_lock);
@@ -836,9 +801,9 @@ void runtime_survey_tick(uint64_t frame) {
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&survey_lock);
     uintptr_t actor = player_actor();
+    int pending;
 #ifdef SURVEY_SPAWN
     if (stalker_count) PART(1, stalkers_check());
-#if defined(TOTK_GAME_V143)
     int running=companion_permission(actor), resumed=resume_world;
     /* A pending creation can acquire its model on a stopped world clock.
        Only discover and mask it here. No equip or gameplay until resume. */
@@ -854,19 +819,22 @@ void runtime_survey_tick(uint64_t frame) {
         goto done;
     }
 #endif
+#ifdef SURVEY_ACTOR_SPAWN
     if (spawn_left) {
+#ifdef SURVEY_SPAWN
         unsigned before = stalker_count;
-        spawn_watch(frame);
-        if (before != stalker_count) {
-#if defined(TOTK_GAME_V143)
-            dress_gate(actor,frame,0);
 #endif
+        spawn_watch(frame);
+#ifdef SURVEY_SPAWN
+        if (before != stalker_count) {
+            dress_gate(actor,frame,0);
             goto done;
         }
+#endif
     }
     if (request.kind == 3 && actor && !spawn_left) {   /* tag "prop": a thing on its own, not a piece of him */
+#ifdef SURVEY_SPAWN
         spawn_body = strcmp(request.tag, "prop") != 0;
-#if defined(TOTK_GAME_V143)
         float at[3];
         if (!spawn_body && survey_main && survey_spawn_create && read_ptr(survey_main + SPAWN_MGR) &&
             spawn_prop_at(actor, request.off, at))
@@ -876,6 +844,8 @@ void runtime_survey_tick(uint64_t frame) {
         spawn_where = NULL;
         request.kind = 0;
     }
+#endif
+#ifdef SURVEY_SPAWN
 #if defined(TOTK_GAME_V143)
     if (!rv.phase && stalk_left && !lonk_brain && lonk_kind==LONK_DUEL) rival_begin(RV_ACTIVE);
     rival_validate(actor);
@@ -933,35 +903,39 @@ void runtime_survey_tick(uint64_t frame) {
     if (sheathe_request && actor) { sheathe_request = 0; lonk_sheathe(); }
     if (surf.pose && (!stalk_left || !stalker_count || !actor || !lonk_twin)) surf=(struct surf_state){.restore=1};
     if (!stalk_left && rv.phase) rival_end();
-    melee_update(actor, frame);
-    vfx_update(actor, frame);
-    duel_target(actor, frame);
-    duel_camera(actor, !rival_quiet() && lonk_kind==LONK_DUEL ? duel_link.actor : 0, frame);
-    if (actor && stalk_left && stalker_count && !lonk_paused) {
-        arrow_update(actor,frame);
-        if (nock.frame!=frame && (nock.arrow || arrow_fuse.watcher)) arrow_cancel(frame,1);
-    } else {
-        mirror_armed=false;
-        arrow_cancel(frame,0);
-        if (rival_quiet() || !melee_friendly()) rival_arrow(actor,frame,0);
-    }
-    sound_update(actor,frame);
+    PART(4, {
+        melee_update(actor, frame);
+        vfx_update(actor, frame);
+        duel_target(actor, frame);
+        duel_camera(actor, !rival_quiet() && lonk_kind==LONK_DUEL ? duel_link.actor : 0, frame);
+        if (actor && stalk_left && stalker_count && !lonk_paused) {
+            arrow_update(actor,frame);
+            if (nock.frame!=frame && (nock.arrow || arrow_fuse.watcher)) arrow_cancel(frame,1);
+        } else {
+            mirror_armed=false;
+            arrow_cancel(frame,0);
+            if (rival_quiet() || !melee_friendly()) rival_arrow(actor,frame,0);
+        }
+        sound_update(actor,frame);
+    });
     if (!lonk_paused && actor) rv.cleanup=0;
     int recording = !rec_off && stalker_count;
     if (actor && (body_once || body_every || edge.fading || surf.pose || surf.restore || surf.recover>0 || lonk_climb || sneak_release > 0 || duel_bow || lonk_bow || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
         static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
         uintptr_t gm = (uintptr_t)game_fn(0xba8854, w_model, 5);
-        if (gm) body_track(actor, gm, frame);
-        if (gm && stalker_count) {
-            uintptr_t him_ = 0;
-            for (unsigned i = 0; i < stalker_count; i++)
-                if (is_lonk_name(stalkers[i].name)) him_ = stalkers[i].actor;
-            foot_ik(him_, frame, lonk_pose >= 0);
-            board_place(actor,him_,frame);
-            if (shake_on) shake_step(actor, him_, frame, gait_names[lonk_gait < 0 ? 0 : lonk_gait]);
-        }
-        if (gm && (body_once ? !--body_once : body_every && frame % body_every == 0)) body_report(actor, frame);
-        if (gm && recording) rec_take(actor, frame);
+        if (gm) PART(5, {
+            body_track(actor, gm, frame);
+            if (stalker_count) {
+                uintptr_t him_ = 0;
+                for (unsigned i = 0; i < stalker_count; i++)
+                    if (is_lonk_name(stalkers[i].name)) him_ = stalkers[i].actor;
+                foot_ik(him_, frame, lonk_pose >= 0);
+                board_place(actor,him_,frame);
+                if (shake_on) shake_step(actor, him_, frame, gait_names[lonk_gait < 0 ? 0 : lonk_gait]);
+            }
+            if (body_once ? !--body_once : body_every && frame % body_every == 0) body_report(actor, frame);
+        });
+        if (gm && recording) PART(6, rec_take(actor, frame));
     }
     if (mark_wanted) { mark_wanted = 0; mark_start("you asked", mark_note); }
     if (mark_due_ns && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= mark_due_ns) { mark_due_ns = 0; mark_alarm_ns = t0; mark_alarm_files++; mark_start(mark_why, ""); }
@@ -990,7 +964,7 @@ void runtime_survey_tick(uint64_t frame) {
 #endif
 #endif
     if (!actor) {
-#ifdef SURVEY_SPAWN
+#ifdef SURVEY_ACTOR_SPAWN
         if (!request.kind && !hold_left) goto done;   /* stalking or watching a spawn: wait for the player to come back */
 #endif
         report(request.kind ? request.tag : hold_tag, "no_player", frame, 0);
@@ -1017,18 +991,19 @@ void runtime_survey_tick(uint64_t frame) {
             } else { report(hold_tag, "invalid_rotation", frame, actor); hold_left = 0; }
         }
     }
-#ifdef SURVEY_SPAWN
+#ifdef SURVEY_ACTOR_SPAWN
 done:
-    atomic_store_explicit(&runtime_survey_pending, request.kind || hold_left || spawn_left || stalk_left || pouch_request || height_request || peek_request[0] ||
-                          pouch_anim_name[0] || pouch_place_request || anim_info_request || drop_request[0] || pouch_idle_left ||
-#if defined(TOTK_GAME_V143)
-                          duel_watch || duel_link.actor ||
 #endif
-                          dress_left || dress_watch || lonk_respawn_left || stalker_count,
-                          memory_order_release);
-#else
-    atomic_store_explicit(&runtime_survey_pending, request.kind || hold_left, memory_order_release);
+    pending = request.kind || hold_left;
+#ifdef SURVEY_ACTOR_SPAWN
+    pending = pending || spawn_left;
 #endif
+#ifdef SURVEY_SPAWN
+    pending = pending || stalk_left || pouch_request || height_request || peek_request[0] ||
+              pouch_anim_name[0] || pouch_place_request || anim_info_request || drop_request[0] || pouch_idle_left ||
+              duel_watch || duel_link.actor || dress_left || dress_watch || lonk_respawn_left || stalker_count;
+#endif
+    atomic_store_explicit(&runtime_survey_pending, pending, memory_order_release);
     pthread_mutex_unlock(&survey_lock);
     uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;   /* his cost per frame, for the stats line */
     tick_ns_sum += took; tick_n++;
@@ -1039,9 +1014,8 @@ done:
 /* Hot reload: TOTK_LONK_PLUGIN names a dylib built from world_survey.c with -DLONK_PLUGIN (lonk's tools/plugin.sh). It's loaded
    at start, and again when the file changes (checked every 30 game frames while the survey runs, and before each command)
    or on "survey reload". Each load is a fresh copy of the file (dyld hands back the image it already has for a path); the
-   new copy's init runs, its KEEP variables get the running copy's (by name, from both symbol tables), and the survey
-   switches over on the game's frame-end thread, between two ticks. An old copy is never unloaded: a command may
-   still be running in it. */
+   new copy's init runs, then the frame-end thread transfers state and publishes the new dispatch table.
+   Old images stay mapped while their background writers drain. */
 #include <copyfile.h>
 #include <dlfcn.h>
 #include <mach-o/getsect.h>
@@ -1055,23 +1029,50 @@ done:
 struct survey_impl { void (*init)(Module *); int (*command)(const char *); void (*tick)(uint64_t); void (*cancel_user)(void); };
 static const struct survey_impl survey_local = {survey_local_init, survey_local_command, survey_local_tick, survey_local_cancel_user};
 static const struct survey_impl *_Atomic survey_live = &survey_local;
+/* Dispatch takes the host lock before the image's survey_lock, then leaf
+   locks (said_lock, obs_near_lock). plugin_lock is released before dispatch. */
+static pthread_rwlock_t survey_swap_lock = PTHREAD_RWLOCK_INITIALIZER;
 static Module *survey_module;
 static char *plugin_path;
 static struct timespec plugin_seen;
 static unsigned plugin_loads;
 static _Atomic int plugin_reload;
 static pthread_mutex_t plugin_lock = PTHREAD_MUTEX_INITIALIZER;
-/* The KEEP variables of the image holding <code>: name, address and size (up to the next one, or the section's end), read
-   from the image's own symbol table (statics keep their symbols: nothing here is stripped). */
+#if __has_feature(address_sanitizer)
+#include <sanitizer/asan_interface.h>
+#endif
+/* The legacy symbol table only gives start addresses. Its inferred sizes
+   include any padding up to the next symbol or the end of the section. */
 struct keep_var { const char *name; uint8_t *at; size_t size; };
 static int keep_cmp(const void *x, const void *y) {
     const struct keep_var *a = x, *b = y;
-    return a->at < b->at ? -1 : a->at > b->at;
+    return (uintptr_t)a->at < (uintptr_t)b->at ? -1 : (uintptr_t)a->at > (uintptr_t)b->at;
 }
-static unsigned keep_vars(const void *code, struct keep_var *out, unsigned max) {
+struct keep_image {
+    const struct keep_desc *desc;
+    size_t count;
+    struct keep_var *legacy;
+    unsigned nlegacy;
+};
+static int keep_vars(const void *code, struct keep_image *image) {
     Dl_info info;
     if (!dladdr(code, &info)) return 0;
     const struct mach_header_64 *mh = info.dli_fbase;
+    unsigned long bytes = 0;
+    image->desc = (const void *)getsectiondata(mh, "__DATA", "__lonk_keep_desc", &bytes);
+    if (bytes % sizeof(struct keep_desc)) {
+        fprintf(stderr, "[lonk-reload] corrupt KEEP descriptor section: %lu bytes in %s\n", bytes, info.dli_fname);
+        return 0;
+    }
+    image->count = bytes / sizeof(struct keep_desc);
+    for (size_t i = 0; i < image->count; ++i) {
+        const struct keep_desc *d = &image->desc[i];
+        if (d->magic != KEEP_DESC_MAGIC || !d->name || !d->ptr || !d->size) {
+            fprintf(stderr, "[lonk-reload] corrupt KEEP descriptor %zu (magic %#x) in %s\n", i, d->magic, info.dli_fname);
+            return 0;
+        }
+    }
+
     unsigned long size = 0;
     uint8_t *section = getsectiondata(mh, "__DATA", "__lonk_keep", &size);
     const struct load_command *lc = (const void *)(mh + 1);
@@ -1087,36 +1088,95 @@ static unsigned keep_vars(const void *code, struct keep_var *out, unsigned max) 
         const struct section_64 *sec = (const void *)(seg + 1);
         for (uint32_t k = 0; k < seg->nsects; k++) { index++; if (!strcmp(sec[k].sectname, "__lonk_keep")) keep_index = index; }
     }
-    if (!section || !st || !linkedit || !text || !keep_index) return 0;
+    if (!section || !st || !linkedit || !text || !keep_index) return image->count != 0;
     intptr_t slide = (intptr_t)mh - (intptr_t)text->vmaddr;
     const uint8_t *base = (const uint8_t *)(linkedit->vmaddr + slide - linkedit->fileoff);
     const struct nlist_64 *sym = (const void *)(base + st->symoff);
     const char *names = (const char *)(base + st->stroff);
+    /* Count first: truncating would make the last symbol span the rest of the section. */
     unsigned n = 0;
-    for (uint32_t i = 0; i < st->nsyms && n < max; i++)
-        if ((sym[i].n_type & N_TYPE) == N_SECT && !(sym[i].n_type & N_STAB) && sym[i].n_sect == keep_index)
-            out[n++] = (struct keep_var){names + sym[i].n_un.n_strx, (uint8_t *)(sym[i].n_value + slide), 0};
+    for (uint32_t i = 0; i < st->nsyms; ++i)
+        if ((sym[i].n_type & (N_TYPE | N_STAB)) == N_SECT && sym[i].n_sect == keep_index) ++n;
+    if (!n) return image->count != 0;
+    struct keep_var *out = calloc(n, sizeof *out);
+    if (!out) return 0;
+    image->legacy = out;
+    for (uint32_t i = 0; i < st->nsyms; ++i)
+        if ((sym[i].n_type & (N_TYPE | N_STAB)) == N_SECT && sym[i].n_sect == keep_index)
+            out[image->nlegacy++] = (struct keep_var){names + sym[i].n_un.n_strx, (uint8_t *)(sym[i].n_value + slide), 0};
     qsort(out, n, sizeof *out, keep_cmp);
-    for (unsigned i = 0; i < n; i++) out[i].size = (size_t)((i + 1 < n ? out[i + 1].at : section + size) - out[i].at);
-    return n;
+    for (unsigned i = 0; i < n; i++) {
+        out[i].size = (uintptr_t)(i + 1 < n ? out[i + 1].at : section + size) - (uintptr_t)out[i].at;
+#if __has_feature(address_sanitizer)
+        /* Legacy objects still carry ASan redzones. Never copy those as padding. */
+        void *poison = __asan_region_is_poisoned(out[i].at, out[i].size);
+        if (poison) out[i].size = (uintptr_t)poison - (uintptr_t)out[i].at;
+#endif
+    }
+    return 1;
 }
-/* Copies every KEEP variable both copies have, by name (a variable added, removed or moved doesn't shift the others);
-   returns how many, or -1 without symbols */
-static int keep_copy(const void *from_code, const void *to_code) {
-    static struct keep_var from[256], to[256];
-    unsigned nf = keep_vars(from_code, from, 256), nt = keep_vars(to_code, to, 256);
-    if (!nf || !nt) return -1;
-    int copied = 0;
-    for (unsigned i = 0; i < nt; i++)
-        for (unsigned k = 0; k < nf; k++)
-            if (!strcmp(to[i].name, from[k].name) && to[i].size == from[k].size) { memcpy(to[i].at, from[k].at, to[i].size); copied++; break; }
-    return copied;
+static const struct keep_desc *keep_at(const struct keep_image *image, const void *ptr) {
+    for (size_t i = 0; i < image->count; ++i)
+        if (image->desc[i].ptr == ptr) return &image->desc[i];
+    return NULL;
+}
+struct keep_move { void *dst; const void *src; size_t size; };
+struct keep_plan { size_t count; struct keep_move moves[]; };
+/* Only metadata is immutable during dispatch. Resolve dyld, symbols and all
+   matches before taking the swap lock. Read the actual values only in keep_copy. */
+static struct keep_plan *keep_prepare(const void *from_code, const void *to_code) {
+    struct keep_image from = {0}, to = {0};
+    struct keep_plan *plan = NULL;
+    if (!keep_vars(from_code, &from) || !keep_vars(to_code, &to)) goto done;
+    plan = calloc(1, sizeof *plan + (to.count + to.nlegacy) * sizeof *plan->moves);
+    if (!plan) goto done;
+    for (size_t i = 0; i < to.count; ++i) {
+        const struct keep_desc *dst = &to.desc[i];
+        for (size_t k = 0; k < from.count; ++k) {
+            const struct keep_desc *src = &from.desc[k];
+            if (strcmp(dst->name, src->name)) continue;
+            if (dst->size == src->size)
+                plan->moves[plan->count++] = (struct keep_move){dst->ptr, src->ptr, dst->size};
+            break;
+        }
+    }
+    for (unsigned i = 0; i < to.nlegacy; ++i) {
+        const struct keep_var *dst = &to.legacy[i];
+        const struct keep_desc *d = keep_at(&to, dst->at);
+        /* A registered pair is authoritative even if its sizes differ.
+           Never overwrite a match by label with a padded symbol copy. */
+        if (d) {
+            size_t k = 0;
+            while (k < from.count && strcmp(d->name, from.desc[k].name)) ++k;
+            if (k < from.count) continue;
+        }
+        for (unsigned k = 0; k < from.nlegacy; ++k) {
+            const struct keep_var *src = &from.legacy[k];
+            if (strcmp(dst->name, src->name)) continue;
+            const struct keep_desc *s = keep_at(&from, src->at);
+            if (d && s) break;
+            size_t size = d ? d->size : s ? s->size : dst->size;
+            if ((d || s || dst->size == src->size) && size <= dst->size && size <= src->size)
+                plan->moves[plan->count++] = (struct keep_move){dst->at, src->at, size};
+            break;
+        }
+    }
+done:
+    free(from.legacy);
+    free(to.legacy);
+    return plan;
+}
+static void keep_copy(const struct keep_plan *plan) {
+    for (size_t i = 0; i < plan->count; ++i) {
+        const struct keep_move *move = &plan->moves[i];
+        memcpy(move->dst, move->src, move->size);
+    }
 }
 static int plugin_changed(void) {
     struct stat st;
+    if (stat(plugin_path, &st) || st.st_size <= 0) return 0;
     pthread_mutex_lock(&plugin_lock);
-    int changed = !stat(plugin_path, &st) && st.st_size > 0 &&
-                  (st.st_mtimespec.tv_sec != plugin_seen.tv_sec || st.st_mtimespec.tv_nsec != plugin_seen.tv_nsec);
+    int changed = st.st_mtimespec.tv_sec != plugin_seen.tv_sec || st.st_mtimespec.tv_nsec != plugin_seen.tv_nsec;
     if (changed) plugin_seen = st.st_mtimespec;
     pthread_mutex_unlock(&plugin_lock);
     return changed;
@@ -1141,9 +1201,19 @@ static void plugin_load(const char *why) {
     }
     impl->init(survey_module);
     const struct survey_impl *old = atomic_load(&survey_live);
-    int kept = keep_copy((const void *)old->tick, (const void *)impl->tick);
+    /* Only the frame-end thread loads after startup. */
+    struct keep_plan *plan = keep_prepare((const void *)old->tick, (const void *)impl->tick);
+    if (!plan) {
+        fprintf(stderr, "[lonk-reload] %s: load %u failed: cannot migrate state\n", why, plugin_loads);
+        free(impl);
+        return;
+    }
+    pthread_rwlock_wrlock(&survey_swap_lock);
+    keep_copy(plan);
     atomic_store(&survey_live, impl);
-    fprintf(stderr, "[lonk-reload] %s: load %u, %d variables of his state kept\n", why, plugin_loads, kept);
+    pthread_rwlock_unlock(&survey_swap_lock);
+    fprintf(stderr, "[lonk-reload] %s: load %u, %zu variables of his state kept\n", why, plugin_loads, plan->count);
+    free(plan);
 }
 void runtime_survey_init(Module *m) {
     survey_module = m;
@@ -1160,11 +1230,20 @@ int runtime_survey_command(const char *line) {
         if (asked || plugin_changed()) { atomic_store(&plugin_reload, 1); atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); }
         if (asked) return 1;
     }
-    return atomic_load(&survey_live)->command(line);
+    pthread_rwlock_rdlock(&survey_swap_lock);
+    int handled = atomic_load(&survey_live)->command(line);
+    pthread_rwlock_unlock(&survey_swap_lock);
+    return handled;
 }
 void runtime_survey_tick(uint64_t frame) {
     if (plugin_path && (atomic_exchange(&plugin_reload, 0) || (frame % 30 == 0 && plugin_changed()))) plugin_load("changed");
+    pthread_rwlock_rdlock(&survey_swap_lock);
     atomic_load(&survey_live)->tick(frame);
+    pthread_rwlock_unlock(&survey_swap_lock);
 }
-void runtime_survey_cancel_user(void) { atomic_load(&survey_live)->cancel_user(); }
+void runtime_survey_cancel_user(void) {
+    pthread_rwlock_rdlock(&survey_swap_lock);
+    atomic_load(&survey_live)->cancel_user();
+    pthread_rwlock_unlock(&survey_swap_lock);
+}
 #endif

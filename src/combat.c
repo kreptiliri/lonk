@@ -1145,6 +1145,7 @@ static void coop_arc(const float *a, const float *p, const float *c, float limit
 static uintptr_t melee_enemy;
 static uintptr_t camp_hits[16];
 static int camp_hit_count;
+static float camp_hit_age;
 static uint32_t enemy_id;
 static int melee_life(uintptr_t actor);
 static uintptr_t duel_proxy(void);
@@ -1315,6 +1316,10 @@ static int lonk_look_enemy(const float a[3], const float p[3], float fx, float f
             if (coop_lane(start,pos,t,hit)) coop_observe(t->actor,a,p,0);
         }
     }
+    /* World-life scans run on their own clock. Replace the borrowed rays
+       only when a fresh sweep starts, including sweeps that find nothing. */
+    camp_hit_count=0;
+    camp_hit_age=0;
     ray_layers=0xfffcffff00000003ull;
     float radius=team.hunt ? 32 : 18, near=team.hunt ? 14 : 8;
     int rays=team.hunt ? 24 : 16;
@@ -1583,6 +1588,7 @@ static void lonk_body_lost(void) {
     lonk_gait = -1;
     whistle_left = whistle_debounce = 0;
 #if defined(TOTK_GAME_V143)
+    camp_hit_count=0;
     twin_reset();
 #endif
 }
@@ -1842,7 +1848,13 @@ static KEEP struct {
     uint64_t start;
     float clock;
 } melee;
+static KEEP uint32_t melee_weapon_id;
 static unsigned melee_contacts;
+
+static void melee_forget_weapon(void) {
+    melee_weapon = 0;
+    melee_weapon_id = 0;
+}
 
 static int melee_life(uintptr_t actor) {
     uintptr_t table = actor ? read_ptr(actor + 0x228) : 0;
@@ -1933,17 +1945,26 @@ static void melee_update(uintptr_t player, uint64_t frame) {
     uintptr_t eu = owner ? pouch_eu(owner) : 0, pe = player ? pouch_eu(player) : 0;
     uintptr_t current = eu && pe && eu != pe ? eu_link_actor(eu,0) : 0;
     uintptr_t w = melee_weapon ? melee_weapon : current;
-    uintptr_t c = w ? read_ptr(w + 0x228) : 0;
+    /* A broken weapon's address can be reused before the strike ends.
+       Never restore filters through a recycled or retiring actor. */
+    uint32_t wid, state;
+    if (!w || !read_mem(w + 0x10, &wid, sizeof wid) || !wid ||
+        (melee_weapon && wid != melee_weapon_id) ||
+        !read_mem(w + 0x24, &state, sizeof state) || state != 4) {
+        melee_forget_weapon();
+        return;
+    }
+    uintptr_t c = read_ptr(w + 0x228);
     uintptr_t sh = c ? read_ptr(c + 0x428) : 0, wc = c ? read_ptr(c + 0x508) : 0;
     if (!sh || !wc || (pe && w == eu_link_actor(pe,0)) ||
         read_ptr(sh + 0x18) != w || read_ptr(wc + 0x18) != w ||
         read_ptr(wc) != survey_main + 0x367f250 || read_ptr(sh) != survey_main + 0x367c398 ||
         !read_ptr(sh + 0x68) || (melee_weapon && sh != melee.sensor)) {
-        melee_weapon = 0;
+        melee_forget_weapon();
         return;
     }
     uintptr_t rb = body(sh,0);
-    if (!rb || (melee_weapon && rb != melee.body)) { melee_weapon = 0; return; }
+    if (!rb || (melee_weapon && rb != melee.body)) { melee_forget_weapon(); return; }
     float r[9], p[3];
     int valid = window && w == current && move && enable && prep && on &&
                 read_mem(w + ACTOR_ROT,r,sizeof r) && weapon_rotation_valid(r) &&
@@ -1960,7 +1981,7 @@ static void melee_update(uintptr_t player, uint64_t frame) {
             stop(sh,0);
             if (melee.friendly) layer(sh,0,melee.layer);
             disable(rb,melee.disabled);
-            melee_weapon = 0;
+            melee_forget_weapon();
             return;
         }
     }
@@ -1994,11 +2015,17 @@ static void melee_update(uintptr_t player, uint64_t frame) {
     if (ff) layer(sh,0,14);   /* includes PlayerTgt */
     disable(rb,0);
     melee_weapon = w;
+    melee_weapon_id = wid;
     melee_gait = g;
 }
 #endif
 
 #if defined(TOTK_GAME_V143)
+#ifdef KEEP_REG
+KEEP_REG(melee_ff); KEEP_REG(melee_weapon); KEEP_REG(melee_gait);
+KEEP_REG(melee); KEEP_REG(melee_weapon_id);
+#endif
+
 /* ELink uses the first of two handles. Mode zero never emits sound.
    Only the native stop routine resolves retained handles on cancellation. */
 typedef struct { int8_t pool; uint8_t pad; int16_t slot; uint32_t generation; } VfxHandle;

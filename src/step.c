@@ -1179,14 +1179,14 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
     unsigned edges=wl_edges(cues.bits);
     if (!*all) wl.primed=0;
-    camp_hit_count=0;
     int camera=cues.camera;
     float lens[2] = {0};
     int lens_ok = 0;
     int roll = slot_is(all,"FrontRoll") || test_step;
     uintptr_t buddy=0;
+    uint32_t buddy_id=0;
     for (unsigned i=0;i<stalker_count;i++)
-        if (is_lonk_name(stalkers[i].name)) buddy=stalkers[i].actor;
+        if (is_lonk_name(stalkers[i].name)) { buddy=stalkers[i].actor; buddy_id=stalker_id[i]; }
     static struct rival_health ally_health;
     static float pressure_delay, clear_time;
     static int last_life, last_mode;
@@ -1211,6 +1211,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     if (silent) aid_left=medic=0;
     int reset_team=player!=team.player || id!=team.player_id || buddy!=team.twin ||
                    moved_p>15 || fabsf(bow_dy)>15 || hp==0 || (last_mode==LONK_DUEL)!=(lonk_kind==LONK_DUEL);
+    static uint32_t camp_buddy_id;
+    if (camp_hit_count) camp_hit_age+=lonk_dt_wall;
+    if (changed || reset_team || !buddy || buddy_id!=camp_buddy_id || camp_hit_age>1)
+        camp_hit_count=0;
+    camp_buddy_id=buddy_id;
     if (reset_team) {
         aid_left=medic=0;
         memset(&team,0,sizeof team);
@@ -2910,9 +2915,10 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     }
     if (++st_frames >= 600) {
         double n_ = tick_n ? tick_n * 1e6 : 1;
-        fprintf(stderr, "[survey] lonk stats: wanted %u moved %u (%.0f%%) detours %u boxed %u stuck %u lost %u, %.3f ms a frame (max %.2f; step %.2f check %.2f draw %.2f dress %.2f)\n",
+        fprintf(stderr, "[survey] lonk stats: wanted %u moved %u (%.0f%%) detours %u boxed %u stuck %u lost %u, %.3f ms a frame (max %.2f; step %.2f check %.2f draw %.2f dress %.2f combat %.2f body %.2f rec %.2f)\n",
                 st_want, st_moved, st_want ? 100.0f * st_moved / st_want : 100.0f, lonk_stat_detour, lonk_stat_boxed, lonk_stat_stuck, lonk_stat_lost,
-                tick_n ? tick_ns_sum / 1e6 / tick_n : 0.0, tick_ns_max / 1e6, part_ns[0] / n_, part_ns[1] / n_, part_ns[2] / n_, part_ns[3] / n_);
+                tick_n ? tick_ns_sum / 1e6 / tick_n : 0.0, tick_ns_max / 1e6,
+                part_ns[0] / n_, part_ns[1] / n_, part_ns[2] / n_, part_ns[3] / n_, part_ns[4] / n_, part_ns[5] / n_, part_ns[6] / n_);
         tick_ns_sum = tick_ns_max = 0; tick_n = 0; memset(part_ns, 0, sizeof part_ns);
         st_want = st_moved = st_frames = lonk_stat_detour = lonk_stat_boxed = lonk_stat_stuck = lonk_stat_lost = 0;
     }
@@ -3938,9 +3944,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         if (lonk_gait >= GAIT_BOW_CARRY && lonk_gait <= GAIT_BOW_SHOOT &&
             (bow_legs == GAIT_WALK || bow_legs == GAIT_RUN ||
              (bow_legs >= GAIT_ADVANCE && bow_legs <= GAIT_RIGHT)) && !lonk_air) {
-            float l[3], r[3], cell[3] = {0};
+            /* Both ankles share a cell. Subtract in cell-local space to
+               preserve the small split even at high world elevations. */
+            const float local_origin[3] = {0};
+            float l[3], r[3];
             int src;
-            if (body_bone(1, 8, cell, frame, l, &src) && body_bone(1, 9, cell, frame, r, &src)) {
+            if (body_bone(1, 8, local_origin, frame, l, &src) && body_bone(1, 9, local_origin, frame, r, &src)) {
                 float split = l[1] - r[1];
                 float lead = frame == split_frame + 1 ? fminf(.10f, fmaxf(-.10f, split-previous_split)) : 0;
                 previous_split = split;
@@ -3963,9 +3972,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
            still (tested: "mine bounces"); with 1 it moves with him. A real jump (over a metre in a frame: popping back
            behind you, a respawn) still goes as a teleport, or his hair would whip across with him. (The menu's own
            set-transform, 0x2ba758, didn't put him where asked: he stood on a boulder metres away.) */
-        static float placed[2];
-        int jumped = hypotf(a[0] - placed[0], a[2] - placed[1]) > 1.0f;
-        placed[0] = a[0]; placed[1] = a[2];
+        /* First placement after load or slot replacement sets the baseline. */
+        static struct { uint32_t id; float x, z; } placed[STALK_MAX];
+        int jumped = placed[i].id && placed[i].id == stalker_id[i] &&
+                     hypotf(a[0] - placed[i].x, a[2] - placed[i].z) > 1.0f;
+        placed[i].id = stalker_id[i];
+        placed[i].x = a[0]; placed[i].z = a[2];
         if (jumped) lonk_teleports++;
         survey_force((void *)stalkers[i].actor, matrix, jumped ? 0 : 1);
     }
@@ -3975,9 +3987,9 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #if defined(TOTK_GAME_V143)
         ray_height(a[0], a[2], p[1] + 10, p[1] - 50, &rh); terrain_height(a[0], a[2], p[1] + 2, &th);
 #endif
-        lonk_say("[survey] lonk: frame=%llu %s ground=%s (%s) dist=%.2f y=%.2f player_y=%.2f ray=%.2f terrain=%.2f at %.2f,%.2f\n",
+        lonk_say("[survey] lonk: frame=%llu %s ground=%s (%s) dist=%.2f y=%.2f player_y=%.2f ray=%.2f terrain=%.2f at %.2f,%.2f brain=%d\n",
                 (unsigned long long)frame, lonk_names[lonk_kind], ground_names[ground_mode], ground_src, hypotf(p[0] - a[0], p[2] - a[2]), ground,
-                p[1], rh, th, a[0], a[2]);
+                p[1], rh, th, a[0], a[2], !!lonk_brain);
     }
 }
 

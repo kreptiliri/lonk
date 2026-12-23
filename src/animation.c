@@ -160,7 +160,7 @@ static int obs_peek(int n, char **tok, uintptr_t player, uintptr_t pouch) {
                 if (len < (int)sizeof line - 80) len += snprintf(line + len, sizeof line - len, " %s %.1f", nm, d);
                 shown++;
             }
-            if (n == 3 && !strncmp(nm, "Camera", 6 * 0) && strstr(nm, "Camera")) fprintf(stderr, "[obs] near: %s at %#llx\n", nm, (unsigned long long)a);
+            if (n == 3 && strstr(nm, "Camera")) fprintf(stderr, "[obs] near: %s at %#llx\n", nm, (unsigned long long)a);
         }
         if (nf) fclose(nf);
         fprintf(stderr, "%s\n[obs] near: %u nodes, %u named actors, %u within %.0f m, %.2f ms\n", line, seen, named, shown, r, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);

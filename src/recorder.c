@@ -715,8 +715,6 @@ static void obs_side_events(uintptr_t player, uintptr_t him, uint64_t frame, con
    under the slab's overhang). How deep: the gap to that nearest face x |its normal's y| (~ straight across the face).
    Casts: down from 8 m over it to it (tops), up from it (undersides), and down from it for the nearest below, both kinds. */
 static void obs_rock_parts(struct rec_frame *r) {
-    memset(r->rock_in, 0xff, sizeof r->rock_in); memset(r->rock_count, 0xff, sizeof r->rock_count);
-    for (int w = 0; w < 2; w++) for (int p = 0; p < BODY_PARTS; p++) r->rock_top[w][p] = INT16_MIN;
     int w = (int)(r->frame & 1) ? 0 : 1;
     unsigned skipped0 = obs_skipped;
     for (int p = 0; p < BODY_PARTS; p++) {
@@ -752,10 +750,20 @@ static int obs_scan_want[4][2], obs_scan_wants;   /* (asked for: who, why) */
 static unsigned obs_scans_done, obs_scans_lost;
 static uint64_t obs_scan_last_ns;
 static int obs_scan_turn;
+static KEEP char obs_path[256];
+static KEEP unsigned obs_layout_seq;
+static KEEP _Atomic int obs_off = -1;   /* (-1 = not decided yet: TOTK_LONK_OBS=1 turns it on) */
+static KEEP int obs_lite;
+KEEP_REG(obs_lite);
+static void __attribute__((unused)) obs_set_lite(int on) { obs_lite = !!on; }
 static void obs_scan_ask(int who, int why) { if (obs_scan_wants < 4) { obs_scan_want[obs_scan_wants][0] = who; obs_scan_want[obs_scan_wants][1] = why; obs_scan_wants++; } }
 static void obs_scan_step(const struct rec_frame *r) {
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     struct obs_scan *sc = &obs_scan_now;
+    if (obs_lite) {
+        if (obs_scan_busy && !sc->why) obs_scan_busy = 0;   /* discard a partial automatic scan */
+        if (!obs_scan_busy && !obs_scan_wants) return;
+    }
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!obs_scan_busy) {
         int who = -1, why = 0;
         if (obs_scan_wants) { who = obs_scan_want[0][0]; why = obs_scan_want[0][1]; obs_scan_wants--; memmove(obs_scan_want[0], obs_scan_want[1], sizeof obs_scan_want[0] * (size_t)obs_scan_wants); }
@@ -829,15 +837,13 @@ struct obs_event { uint64_t frame, ns; uint16_t type; char text[238]; };
 #define OBS_EVENTS 512
 static struct obs_event obs_ev[OBS_EVENTS];
 static _Atomic unsigned obs_ev_w, obs_ev_r;
-static KEEP char obs_path[256];
-static KEEP unsigned obs_layout_seq;
-static KEEP int obs_off = -1;   /* (-1 = not decided yet: TOTK_LONK_OBS=1 turns it on) */
 static int obs_is_off(void) {
     if (obs_off < 0) { const char *e = getenv("TOTK_LONK_OBS"); obs_off = !(e && !strcmp(e, "1")); }
     return obs_off;
 }
 static unsigned obs_layout;   /* (this build's layout number) */
 static _Atomic int obs_thread_on;
+static int obs_tries;
 static _Atomic unsigned long long obs_bytes, obs_frames_out, obs_dropped;
 static uint64_t obs_frame_now;
 static void obs_event_push(uint16_t type, uint64_t frame, const char *text) {
@@ -943,9 +949,10 @@ static void *obs_writer(void *unused) {
     obs_write_rec(fd, OBS_REC_LAYOUT, lt, (uint32_t)ln, 0);
     static struct rec_frame block[OBS_BLOCK];
     static uint8_t packed[OBS_BLOCK * sizeof(struct rec_frame) + 4096];
-    unsigned skel_sent = 0;
+    unsigned skel_sent = 0, grace = 0;
+    uint64_t near_ns = 0, last_flush = 0;
     for (;;) {
-        int live = obs_live();
+        int live = obs_live(), stopping = !live || atomic_load(&obs_off);
         if (obs_skel_seq != skel_sent && obs_skel_n) {
             static char names[OBS_BONES * 33]; int nl = 0;
             for (unsigned c = 0; c < obs_skel_n; c++) nl += snprintf(names + nl, sizeof names - nl, "%s%s", c ? "|" : "", obs_skel_names[c]);
@@ -968,8 +975,7 @@ static void *obs_writer(void *unused) {
             else obs_write_rec(fd, OBS_REC_SCAN, o->data, (uint32_t)o->len, 1);
             atomic_store(&obs_scan_r, sr + 1);
         }
-        static uint64_t near_ns;
-        if (live && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - near_ns > 1000000000ull) {
+        if (!stopping && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - near_ns > 1000000000ull) {
             near_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             static uint8_t nb[32768], nz[32768 + 1024];
             size_t nl = obs_near_take(nb, sizeof nb);
@@ -978,24 +984,35 @@ static void *obs_writer(void *unused) {
         }
         unsigned r = atomic_load(&obs_r), w = atomic_load(&obs_w);
         /* (a full block, or what's there every ~2 s, or all of it when stopping) */
-        static uint64_t last_flush; uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        while (w - r >= OBS_BLOCK || (w != r && (now - last_flush > 2000000000ull || !live))) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        while (w - r >= OBS_BLOCK || (w != r && (now - last_flush > 2000000000ull || stopping))) {
             unsigned cnt = w - r < OBS_BLOCK ? w - r : OBS_BLOCK;
             for (unsigned k = 0; k < cnt; k++) block[k] = obs_ring[(r + k) % OBS_RING];
             size_t got = encode(packed, sizeof packed, (const uint8_t *)block, cnt * sizeof(struct rec_frame), NULL, 0x205 /* COMPRESSION_ZLIB: raw deflate */);
             if (got) { obs_write_rec(fd, OBS_REC_FRAMES, packed, (uint32_t)got, cnt); atomic_fetch_add(&obs_frames_out, cnt); }
             r += cnt; atomic_store(&obs_r, r); last_flush = now;
         }
-        if (!live && atomic_load(&obs_w) == r && atomic_load(&obs_ev_w) == ev_r) {
-            static int grace;   /* (a second more: a frame pushed while the switch happened still gets written) */
-            if (++grace > 5) break;
+        if (stopping && (live || ++grace > 5)) {
+            /* Serialize the final empty check with pushes and off/on commands.
+               A quick re-enable can keep this writer, even during the drain. */
+            pthread_mutex_lock(&survey_lock);
+            if ((!live || atomic_load(&obs_off)) && atomic_load(&obs_w) == r &&
+                atomic_load(&obs_ev_w) == ev_r && atomic_load(&obs_scan_r) == atomic_load(&obs_scan_w)) {
+                struct rec_frame *ring = obs_ring;
+                obs_ring = NULL;
+                close(fd);
+                obs_tries = 0;
+                atomic_store(&obs_thread_on, 0);
+                pthread_mutex_unlock(&survey_lock);
+                if (ring) munmap(ring, OBS_RING * sizeof *ring);
+                if (!live) fprintf(stderr, "[obs] session: an old build's writer stopped\n");
+                return NULL;
+            }
+            pthread_mutex_unlock(&survey_lock);
+            continue;
         }
         usleep(200000);
     }
-    close(fd);
-    if (!obs_live()) { struct rec_frame *ring = obs_ring; obs_ring = NULL; if (ring) munmap(ring, OBS_RING * sizeof *ring); fprintf(stderr, "[obs] session: an old build's writer stopped\n"); return NULL; }
-    atomic_store(&obs_thread_on, 0);
-    return NULL;
 }
 static void obs_push(const struct rec_frame *r, uintptr_t player) {   /* (the game thread: one frame into the ring) */
     obs_frame_now = r->frame;
@@ -1013,9 +1030,8 @@ static void obs_push(const struct rec_frame *r, uintptr_t player) {   /* (the ga
         fprintf(stderr, "[obs] session: %s\n", obs_path);
     }
     if (!atomic_load(&obs_thread_on)) {
-        static int tries;
-        if (tries > 3) return;
-        tries++;
+        if (obs_tries > 3) return;
+        obs_tries++;
         if (!obs_layout) obs_layout = ++obs_layout_seq;
         if (!obs_ring) {
             void *m = mmap(NULL, OBS_RING * sizeof *obs_ring, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1067,7 +1083,10 @@ static void rec_take(uintptr_t player, uint64_t frame) {
         obs_skel_take(r, frame);
         obs_side_take(r, player, him);
         obs_side_events(player, him, frame, cmds);
-        obs_rock_parts(r);
+        /* Unmeasured parts retain the recording format's missing-value sentinels. */
+        memset(r->rock_in, 0xff, sizeof r->rock_in); memset(r->rock_count, 0xff, sizeof r->rock_count);
+        for (int w = 0; w < 2; w++) for (int p = 0; p < BODY_PARTS; p++) r->rock_top[w][p] = INT16_MIN;
+        if (!obs_lite) obs_rock_parts(r);
         obs_scan_step(r);
         r->player_life = melee_life(player);
         float enemy_pos[3];
@@ -1076,7 +1095,7 @@ static void rec_take(uintptr_t player, uint64_t frame) {
         r->melee_active = melee_weapon != 0;
         r->friendly_fire = melee_friendly();
     }
-    memcpy(r->said, lonk_said, sizeof r->said); lonk_said[0] = 0;
+    lonk_said_take(r->said, sizeof r->said);
     r->you_climb = (int8_t)lonk_you_climb;
     r->gait = (int8_t)lonk_gait; r->kind = (int8_t)lonk_kind; r->climb = (int8_t)lonk_climb; r->clip = (int8_t)lonk_climb_clip;
     r->dive = (int8_t)(lonk_dive != 0);
@@ -1113,7 +1132,7 @@ static void rec_take(uintptr_t player, uint64_t frame) {
         r->buried = (int8_t)(used == 6 ? n6 : n6 + (n6 >= 5));
         lonk_buried = (unsigned)r->buried;
     } else lonk_buried = 0;
-    if (frame % 2 == 0 && isfinite(r->him[0])) {
+    if (!obs_lite && frame % 2 == 0 && isfinite(r->him[0])) {
         static const float hts[3] = {0.6f, 1.3f, 1.75f};
         r->has_scene = 1;
         for (int k = 0; k < 3; k++) for (int d = 0; d < 16; d++) {

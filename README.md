@@ -238,7 +238,8 @@ xcrun swiftc -O tools/lonk_panel.swift -o "$scratch/lonk_panel" &&
 
 The translucent panel floats over the game, even in full screen. The game keeps the keyboard. Release
 the camera with the backtick key (`` ` ``) to click or drag the panel. **⌥L** hides and shows it. **Mini** folds it down
-to **Expand**. If it says **⌥L busy**, use Mini and Expand. The top right button changes from Hide to Quit.
+to **Expand**. If the shortcut is unavailable, the panel shows **⌨  Keys**. Use Mini and Expand.
+The top right button changes from Hide to Quit.
 
 - **Buddy** keeps him beside you. **Fight** sends him after monsters. **Brain** lets him choose and
   **Guard** tells him to stay. **Call Buddy** calls him back, spawning him if he's missing.
@@ -252,6 +253,8 @@ to **Expand**. If it says **⌥L busy**, use Mini and Expand. The top right butt
 - **Style & more** has **Twins**, **Yiga**, **Wild** and **Random**, the outfits, emotes, other moods and
   poses. **Poses & options** has **Nemesis off**, **Nemesis status**, **Friendly fire status**,
   **SFX on**, **SFX off**, **SFX status**, **VFX status**, the switches for picking Buddy and Stalk, and **Quit HUD**.
+  **Surf** starts or stops a short shield ride. **Elemental VFX** switches dragon-part effects on or off.
+  **Obs** starts full or **Lite** session recording or turns it off.
 
 The strip shows his mode, friendly fire (**FF**), **SFX** and how fresh the log is. The highlights
 follow the log too. **Live** means it changed in the last 8 s. **Stale** or **Offline** means you
@@ -267,7 +270,7 @@ the panel uses `TOTK_LOG_FILE` or the port's usual `totk.log`. **Sent** means it
 | `survey lonk mark [note]` | save the last 15 s of both Links to `lonk_mark_<time>.txt` alongside the game log. Same as **Save 15s** |
 | `survey lonk rec on\|off` / `survey lonk alarms on\|off` | switch the short recorder or its glitch alarms on or off |
 | `survey lonk shake on\|off` | measure how hard each part of both Links jerks each frame |
-| `survey lonk obs [on\|off]` | report status or switch whole-session recording on or off. `TOTK_LONK_OBS=1` starts it at launch |
+| `survey lonk obs [on\|lite\|off]` | report status or choose full, lighter or no session recording. `TOTK_LONK_OBS=1` starts it at launch |
 | `survey lonk scan you\|him` | ask the session recorder for a scan around you or him |
 | `survey lonk trace` | toggle the position log and binary trace |
 

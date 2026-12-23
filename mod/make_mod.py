@@ -3,7 +3,7 @@
 
 The companion has a private copy of the inventory actor, shooter and animation tree.
 The stock menu keeps its original resources. Both actors use PauseMenuPlayer's
-extended ELink and SLink tables. Use an empty output directory.
+extended ELink and SLink tables and sound bank list. Use an empty output directory.
 
 usage: make_mod.py <MacNativeGames checkout> <extracted/v143/romfs folder> <dt-12345/asb checkout> <output mod folder>
 needs: pip install zstandard mmh3
@@ -15,6 +15,7 @@ import sys
 import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import UUID, uuid5
 
 import zstandard
 
@@ -26,6 +27,7 @@ ACTOR = 'Actor/PouchPlayer.engine__actor__ActorParam.bgyml'
 SHOOTER = 'Component/ShooterParam/PouchPlayer.game__component__ShooterParam.bgyml'
 ELINK = 'ELink2/elink2.Product.140.belnk.zs'
 SLINK = 'SLink2/slink2.Product.140.bslnk.zs'
+BARSLIST = 'Sound/ResourceListPack/BarslistPack.Product.140.byml.zs'
 SIZES = 'System/Resource/ResourceSizeTable.Product.143.Nin_NX_NVN.rsizetable.zs'
 ACTOR_INFO = 'RSDB/ActorInfo.Product.143.rstbl.byml.zs'
 GAME_INFO = 'RSDB/GameActorInfo.Product.143.rstbl.byml.zs'
@@ -100,7 +102,7 @@ CLIMB_PICK, CLIMB_TEMPS = 335, (1001.0, 1002.0, 1003.0)
 CLIMB_EDGE = 1004.0
 # (and 1005: a climb jump, Link's own, with you: he climbed on at 1.2 m/s and was 4 m behind, measured)
 CLIMB_JUMP = 1005.0
-# (six cases is all the selector takes: a seventh crashed the game as he spawned, as did a node of our own)
+# A seventh case crashed on spawn with the original ASB resource budget.
 # (climbing right, with all three bools, skips the root's bone blender like swimming: a free blender of the menu's arm
 # poses, set up as that one, holds it in place too; without, he snapped each time it came on or off, seen)
 RIGHT_STILL = 221
@@ -116,8 +118,7 @@ CLIMB_STILL, CLIMB_GROUP = 225, 'ArmR'
 # "Carrying" (the menu's "holding a pile of items" pose, which he never needs); it reads IsAttachedWeapon now (his
 # weapons out, which the patch writes every frame; the game writes Carrying too, and on it the armed idle only showed
 # after a fresh start of his body command, measured), and its true side goes to a float selector of
-# that pose, now on Temperature, which the patch writes while he stands armed: the weapon's kind, +10 fused. Six cases,
-# as the climbs' selector (a seventh crashed the game).
+# that pose, now on Temperature, which the patch writes while he stands armed: the weapon's kind, +10 fused.
 ARMED_WAIT, WAIT_PICK = 207, 336
 DIVE_BOOL = 'Burning'   # (his high dive, under his fall: see main)
 # Link has no whole-body armed idle: he plays Nml_Wait with both arms from these arm poses (his own tree, by WeaponType).
@@ -127,6 +128,40 @@ WAITS = ((2001.0, 'A_Pose_Sword_Wait'), (2002.0, 'A_Pose_Lsword_Wait'), (2003.0,
          (2011.0, 'A_Pose_Sword_Build_Wait'), (2012.0, 'A_Pose_Lsword_Build_Wait'))
 SLOPES = {170: (223, (171, 173), 'Nml_Move_Walk', 'Nml_Move_Walk_Slope_U45', None),
           174: (226, (175, 177), 'Nml_Move_Run', 'Nml_Move_Run_Slope_U45', None)}
+
+# Temperature on the shared movement selector (holds 14 and 20). Append
+# rows only. BAEV and existing branches depend on stable node indices.
+EXTRA_CLIPS = (
+    (3070, 'A_Pose_Spear_Wait'),
+    (3071, 'Spear_Lockon_Wait'),
+    (3072, 'Squat_Spear_Wait_Upper'),
+    (3073, 'Spear_Guard_Wait'),
+    (3074, 'Spear_Guard_Hit'),
+    (3075, 'Spear_Guard_Just'),
+    (3076, 'Spear_Guard_Break'),
+    (3077, 'Equip_Spear_On_Natural'),
+    (3078, 'Equip_Spear_Off_Natural'),
+    (3079, 'Spear_Attack_S1'),
+    (3080, 'Spear_Attack_S2'),
+    (3081, 'Spear_Attack_SF'),
+    (3082, 'Spear_Attack_Dash'),
+    (3083, 'Spear_Attack_Jump_D30'),
+    (3084, 'Spear_Charge'),
+    (3085, 'Spear_Charge_Wait'),
+    (3086, 'Spear_Attack_Charge_Rush'),
+    (3090, 'A_Pose_Horse_No_Rein_Wait'),
+    (3091, 'A_Pose_Horse_No_Rein_Gear_1'),
+    (3092, 'A_Pose_Horse_No_Rein_Gear_2'),
+    (3093, 'Horse_Move_Gear_3'),
+    (3094, 'Horse_Move_Gear_Top'),
+    (3095, 'Horse_Move_Gear_2_Curve_L'),
+    (3096, 'Horse_Move_Gear_2_Curve_R'),
+    (3097, 'Horse_Move_Gear_3_Curve_L'),
+    (3098, 'Horse_Move_Gear_3_Curve_R'),
+    (3099, 'Horse_Dismount_L90'),
+    (3100, 'Horse_Dismount_R90'),
+    (3101, 'Horse_Dismount_B'),
+)
 
 
 def children(node):
@@ -449,6 +484,96 @@ def combat_sounds(blob):
     struct.pack_into('<II', edited, target + shift + 8, 660, 498)
     struct.pack_into('<Q', edited, target + shift + 0x30, u64(target + 0x30) + delta)
     return bytes(edited)
+
+
+class BarsList:
+    """Big-endian BYML v4 dictionaries, string arrays and integer values.
+
+    Keep both string tables, shared containers and their physical order.
+    Growing a string array only changes that array and later offsets.
+    """
+    def __init__(self, blob):
+        if blob[:4] != b'BY\0\x04':
+            raise ValueError('expected big-endian BYML v4')
+        kt, st, root = struct.unpack_from('>3I', blob, 4)
+        self.prefix = blob[:root]
+
+        def strings(at):
+            kind, count = divmod(struct.unpack_from('>I', blob, at)[0], 1 << 24)
+            if kind != 0xc2:
+                raise ValueError('expected BYML string table')
+            offsets = struct.unpack_from(f'>{count+1}I', blob, at+4)
+            return [blob[at+i:at+j-1].decode() for i, j in zip(offsets, offsets[1:])]
+
+        keys, values = strings(kt), strings(st)
+        self.keys = {key: i for i, key in enumerate(keys)}
+        self.values = {value: i for i, value in enumerate(values)}
+        nodes = {}
+
+        def read(kind, at):
+            if kind == 0xa0:
+                return values[at]
+            if kind == 0xd1:
+                return at
+            if kind not in (0xc0, 0xc1) or blob[at] != kind:
+                raise ValueError('unexpected BarslistPack value')
+            if at not in nodes:
+                n = int.from_bytes(blob[at+1:at+4], 'big')
+                if kind == 0xc1:
+                    rows = struct.iter_unpack('>II', blob[at+4:at+4+8*n])
+                    nodes[at] = {keys[k >> 8]: read(k & 255, v) for k, v in rows}
+                else:
+                    if blob[at+4:at+4+n] != b'\xa0' * n:
+                        raise ValueError('expected BarslistPack string array')
+                    indices = struct.unpack_from(f'>{n}I', blob, at+4+((n+3) & ~3))
+                    nodes[at] = [values[i] for i in indices]
+            return nodes[at]
+
+        self.root = read(0xc1, root)
+        self.nodes = [nodes[at] for at in sorted(nodes)]
+
+    def serialize(self):
+        out = bytearray(self.prefix)
+        offsets = {}
+        for node in self.nodes:
+            offsets[id(node)] = len(out)
+            n = len(node)
+            if isinstance(node, list):
+                out.extend(struct.pack('>I', 0xc0000000 | n) + b'\xa0' * n + bytes(-n % 4))
+                out.extend(struct.pack(f'>{n}I', *(self.values[s] for s in node)))
+            else:
+                out.extend(struct.pack('>I', 0xc1000000 | n) + bytes(8*n))
+        for node in self.nodes:
+            if isinstance(node, dict):
+                at = offsets[id(node)] + 4
+                for key, value in node.items():
+                    if isinstance(value, str):
+                        kind, word = 0xa0, self.values[value]
+                    elif isinstance(value, int):
+                        kind, word = 0xd1, value
+                    else:
+                        kind, word = (0xc0 if isinstance(value, list) else 0xc1), offsets[id(value)]
+                    struct.pack_into('>II', out, at, self.keys[key] << 8 | kind, word)
+                    at += 8
+        return bytes(out)
+
+
+def combat_bars(blob):
+    """Let PauseMenuPlayer resolve GuardJust from the existing ReactionHit bank."""
+    if zlib.crc32(blob) != 0x2aa09956:
+        raise ValueError('unexpected v143 BarslistPack')
+    pack = BarsList(blob)
+    if pack.serialize() != blob:
+        raise ValueError('BarslistPack stock round trip failed')
+    bars = pack.root['BarslistTable']['PauseMenuPlayer']['Bars']
+    if bars != ['PauseMenuPlayer.bars', 'Player_Root.bars', 'Player_Voice.bars']:
+        raise ValueError('unexpected PauseMenuPlayer banks')
+    bars.append('ReactionHit.bars')
+    edited = pack.serialize()
+    check = BarsList(edited)
+    if check.root != pack.root or check.serialize() != edited:
+        raise ValueError('BarslistPack edited round trip failed')
+    return edited
 
 
 def clone_row(blob, path):
@@ -995,6 +1120,18 @@ def companion_graph(doc):
         nodes[i]['Body'] = dict(nodes[266]['Body'], Animation='Shield_Board_' + suffix)
         squat['Body']['Child Nodes'].insert(-1, {'Condition Min': t - .5, 'Condition Max': t + .5, 'Node Index': i})
 
+    if [n['Node Index'] for n in doc['Nodes']] != list(range(404)):
+        raise ValueError('unexpected companion node layout')
+    # Like the surf poses, use plain leaves with no frame controls. Each
+    # animation supplies its own loop flag (waits and gaits loop, hits end).
+    template = nodes[266]
+    namespace = UUID(squat['GUID'])
+    for t, name in EXTRA_CLIPS:
+        idx = len(doc['Nodes'])
+        doc['Nodes'].append({**template, 'Node Index': idx, 'GUID': str(uuid5(namespace, str(t))),
+                             'Body': dict(template['Body'], Animation=name)})
+        squat['Body']['Child Nodes'].insert(-1, {'Condition Min': t - .5, 'Condition Max': t + .5, 'Node Index': idx})
+
     return doc
 
 
@@ -1022,11 +1159,18 @@ def main():
     # String defaults at offset zero used to resolve to the donor filename.
     for i in (0, 202, 220, 230, 259, 290, 319):
         doc['Nodes'][i]['Body']['Parameter']['Default Value'] = 'PouchPlayer.root'
-    anims = b''.join(raw(f'Model/{f}.anim.bfres.zs') for f in ('Player_Animation', 'Player_Demo_Animation'))
-    missing = sorted({n['Body']['Animation'] for n in doc['Nodes'] if n.get('Node Type') == 'SkeletalAnimation' and
-                      n['Body'].get('Animation') and b'\0' + n['Body']['Animation'].encode() + b'\0' not in anims})
+    player = raw('Model/Player_Animation.anim.bfres.zs')
+    demo = raw('Model/Player_Demo_Animation.anim.bfres.zs')
+    missing = set()
+    for node in doc['Nodes']:
+        if node['Node Type'] != 'SkeletalAnimation' or not node['Body'].get('Animation'):
+            continue
+        name = node['Body']['Animation']
+        key = b'\0' + name.encode() + b'\0'
+        if key not in player and (node['Node Index'] >= 404 or key not in demo):
+            missing.add(name)
     if missing:
-        sys.exit(f'clips that aren\'t Link\'s: {missing}')
+        sys.exit(f'clips that aren\'t Link\'s: {sorted(missing)}')
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as work:
         AsbFile.from_dict(doc).to_binary(work)
@@ -1036,20 +1180,24 @@ def main():
     payloads = {alias(ASB): edited, alias(PACK): pack,
                 ACTOR_INFO: clone_row(raw(ACTOR_INFO), ACTOR_INFO),
                 GAME_INFO: clone_row(raw(GAME_INFO), GAME_INFO),
-                ELINK: combat_effects(raw(ELINK)), SLINK: combat_sounds(raw(SLINK))}
+                ELINK: combat_effects(raw(ELINK)), SLINK: combat_sounds(raw(SLINK)),
+                BARSLIST: combat_bars(raw(BARSLIST))}
     # Keep the donor BAEV and shooter budgets. The ASB needs per-node workspace.
-    additions = {alias(ASB)[:-3]: align32(len(edited)) + 40 * len(doc['Nodes']) + 552,
+    additions = {alias(ASB)[:-3]: align32(len(edited)) + 40 * len(doc['Nodes']) + 8192,
                  alias(PACK)[:-3]: align32(len(pack)) + 384, alias(BAEV)[:-3]: 8576,
                  alias(ACTOR): 8520 + align32(growth), alias(SHOOTER): 5688}
     budgets = {ACTOR_INFO: 4048544, GAME_INFO: 1013056, ELINK: 3056320, SLINK: 8463488}
     replacements = {path[:-3]: (old, align32(len(payloads[path])) + 256) for path, old in budgets.items()}
     table = zstandard.ZstdDecompressor().decompress(read(SIZES), max_output_size=1 << 25)
+    # The fourth bank fits in the original aligned allocation.
+    if align32(len(payloads[BARSLIST])) + 256 > 150432:
+        raise ValueError('BarslistPack exceeds its v143 resource allocation')
     payloads[SIZES] = resource_sizes(table, additions, replacements)
     frames = {alias(BAEV): read(BAEV)}
     for path, data in payloads.items():
         dictionary = None if path == SIZES else pack_dict if path == alias(PACK) else zs
         frames[path] = zstandard.ZstdCompressor(level=16, dict_data=dictionary).compress(data)
-    if len({zlib.crc32(p.encode()) for p in frames}) != 8:
+    if len({zlib.crc32(p.encode()) for p in frames}) != 9:
         raise ValueError('duplicate manifest path or CRC')
     for name, frame in frames.items():
         target = out / name

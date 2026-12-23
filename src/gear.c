@@ -188,6 +188,7 @@ static int twin_changed(const TwinItem *a, const TwinItem *b) {
     return strcmp(a->name,b->name) || (a->detail && b->detail &&
         (a->dye!=b->dye || strcmp(a->part,b->part)));
 }
+static void dress_invalidate(void);
 static int twin_confirm(TwinWatch *w, TwinItem now, int busy) {
     if (!w->seeded || !twin_changed(&w->copied,&now)) {
         if (!w->seeded || now.detail) w->copied=now;
@@ -201,6 +202,7 @@ static int twin_confirm(TwinWatch *w, TwinItem now, int busy) {
         return 0;
     }
     if (busy) return 0;
+    dress_invalidate();
     w->copied=now;
     w->manual=0;
     w->waiting=0;
@@ -216,6 +218,17 @@ static struct twin_check {
     uint64_t frame;
     TwinItem item;
 } checked_gear[3];
+
+/* Cache link indices only. Resolve every active link afresh, including its
+   reference and the guard against displaying the player's own equipment. */
+static struct {
+    uintptr_t owner, eu, pe, world;
+    uint32_t id, active;
+    unsigned age;
+    int twin, outfit;
+} dress_slots;
+static void dress_invalidate(void) { dress_slots.eu = 0; }
+
 static int twin_bare(unsigned k,const TwinItem *item) {
     if (k!=0 && k!=2) return 0;
     if (!item->detail) return 1;
@@ -227,6 +240,7 @@ static int twin_bare(unsigned k,const TwinItem *item) {
 }
 typedef void (*TwinEquip)(uintptr_t,uint32_t,const char **,int32_t,bool,bool);
 static void twin_equip(TwinEquip equip,uintptr_t eu,uintptr_t pe,unsigned slot) {
+    dress_invalidate();
     static const char *empty="";
     static char bases[3][64];
     static const char *names[3];
@@ -398,6 +412,14 @@ static void fuse_retire(uintptr_t owner, uintptr_t eu, uintptr_t pe, uintptr_t w
         }
     }
 }
+static int dress_probe_once;
+static void __attribute__((unused)) dress_probe_request(void) { dress_probe_once = 1; }
+static void dress_probe_offsets(const char *label, uintptr_t base, uintptr_t menu) {
+    if (!menu) return;
+    for (unsigned off = 0; off <= 0x200; off += 8)
+        if (read_ptr(base + off) == menu)
+            lonk_say("[survey] dress probe: %s+0x%x\n", label, off);
+}
 static void dress_keep(uintptr_t player) {
     static const uint32_t w_done[] = {0x52887508, 0x8b080008, 0xb9400109, 0x7100053f, 0x54000500, 0xb9400909};
     static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
@@ -412,8 +434,20 @@ static void dress_keep(uintptr_t player) {
         uintptr_t pe=pouch_eu(player);
         if (!eu || !world || !pe || eu==pe) continue;
         fuse_retire(stalkers[i].actor,eu,pe,world);
+        int ready = all_created(eu) != 0;
+        if (dress_slots.owner != stalkers[i].actor || dress_slots.id != stalker_id[i] || !ready) {
+            dress_invalidate();
+            dress_slots.owner = stalkers[i].actor;
+            dress_slots.id = stalker_id[i];
+        }
         moved+=dress_show(eu,world,pe);
-        if (lonk_twin && all_created(eu)) moved += fuse_show(eu,world,stalkers[i].actor,pe);   /* (each new part logged once) */
+        if (!ready) dress_invalidate();   /* rescan through the first complete tick */
+        if (dress_probe_once) {
+            dress_probe_once = 0;
+            dress_probe_offsets(LONK_ACTOR, stalkers[i].actor, fuse_menu_scene);
+            dress_probe_offsets("EquipmentUser", eu, fuse_menu_scene);
+        }
+        if (lonk_twin && ready) moved += fuse_show(eu,world,stalkers[i].actor,pe);   /* (each new part logged once) */
     }
     if (++frames == 600) { fprintf(stderr, "[survey] dress keep: %u pieces moved back to the world in 600 frames\n", moved); frames = moved = 0; }
 }
@@ -513,14 +547,34 @@ static unsigned dress_show(uintptr_t eu, uintptr_t world, uintptr_t pe) {
     void (*bind)(uintptr_t, uintptr_t) = (void (*)(uintptr_t, uintptr_t))game_fn(0x585d58, w_bind, 5);
     void (*set_mask)(uintptr_t, uint32_t) = (void (*)(uintptr_t, uint32_t))game_fn(0x50138c, w_mask, 5);
     if (!valid || !get || !get_model || !bind || !set_mask) { fprintf(stderr, "[survey] dress show: function mismatch\n"); return 0; }
+    int full = dress_probe_once || dress_slots.eu != eu || dress_slots.pe != pe ||
+               dress_slots.world != world || dress_slots.twin != lonk_twin ||
+               dress_slots.outfit != lonk_outfit || dress_slots.age >= 60;
+    if (full) {
+        dress_slots.eu = eu;
+        dress_slots.pe = pe;
+        dress_slots.world = world;
+        dress_slots.twin = lonk_twin;
+        dress_slots.outfit = lonk_outfit;
+        dress_slots.age = 0;
+    }
+    dress_slots.age++;
     unsigned moved = 0;
-    for (int slot = 0; slot < 20; slot++) {   /* every link: weapons, armor, sheath, quiver, the arm (eu+0x20, 0x18 apart, their own order) */
+    uint32_t active = 0;
+    for (int slot = 0; slot < 20; slot++) {
+        uint32_t bit = 1u << slot;
+        if (!full && !(dress_slots.active & bit)) continue;
         uintptr_t link = eu + 0x20 + (uintptr_t)slot * 0x18;
         if (!valid(link)) continue;
         link_ref ref = get(link);
         if (!ref.actor) continue;
+        active |= bit;
         if (ref.actor!=eu_link_actor(pe,slot)) {
             uintptr_t model=get_model(ref.actor), scene=model ? read_ptr(model+0x60) : 0;
+            if (dress_probe_once && model && scene != world) {
+                char name[ACTOR_NAME_CAP];
+                lonk_say("[survey] dress probe: slot %d %s\n", slot, actor_name_at(ref.actor, name) ? name : "?");
+            }
             int weapon=slot<8 || (slot>=11 && slot<18);
             if (model && (twin_absent(slot) || (!lonk_twin && weapon))) set_mask(model,0);
             else if (scene && world && scene!=world) {
@@ -534,9 +588,12 @@ static unsigned dress_show(uintptr_t eu, uintptr_t world, uintptr_t pe) {
         }
         if (ref.held) __atomic_fetch_sub((int32_t *)(ref.actor + 0x1b0), 1, __ATOMIC_SEQ_CST);
     }
+    if (dress_slots.active & ~active) dress_invalidate();   /* replacement may still be spawning */
+    dress_slots.active = active;
     return moved;
 }
 static void dress_run(uintptr_t player) {
+    dress_invalidate();
     static const uint32_t w_equip[] = {0xd10383ff, 0xa9087bfd, 0xa9096ffc, 0xa90a67fa, 0xa90b5ff8, 0xa90c57f6};
     void (*equip)(uintptr_t, uint32_t, const char **, int32_t, bool, bool) =
         (void (*)(uintptr_t, uint32_t, const char **, int32_t, bool, bool))game_fn(0x1b6cd78, w_equip, 6);
@@ -593,6 +650,7 @@ static KEEP struct {
     struct { uintptr_t instance; uint32_t mask; } masks[32];
 } dressing;
 static void dress_begin(uintptr_t owner, uint32_t id, uint64_t frame) {
+    dress_invalidate();
     memset(&dressing,0,sizeof dressing);
     dressing.owner=owner;
     dressing.id=id;
