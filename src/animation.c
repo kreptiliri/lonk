@@ -747,7 +747,7 @@ static int lonk_shield;   /* his shield is drawn, with or without a sword */
 static int lonk_armed;   /* his weapons are out (twin_draw), and what kind: the mod's walk and run carry them (arms) */
 static char lonk_arm_kind[8] = "Sword";
 static int lonk_arm_blunt;
-static int lonk_arm_fused;   /* your weapon in hand is fused (your Link's own IsAttachedWeapon, read while it's out): his armed idle's _Build clip */
+static int lonk_arm_fused;   /* copied spear attachment, otherwise IsAttachedWeapon for the armed idle's _Build clip */
 /* You hit him (LONK_MAD): what he does about it once he's stepped back. "survey lonk hit [gift|eat|silly]" picks one. */
 enum { MAD_GIFT, MAD_EAT, MAD_SILLY, MAD_KINDS };   /* one in three each (tested) */
 static const char *const mad_names[MAD_KINDS] = {"gift", "eat", "silly"};
@@ -854,6 +854,29 @@ static void pose_edge(uintptr_t actor,uintptr_t slot,uint64_t frame,int shown,in
     edge.fading=write_mem(slot+0x180,&fade,17);
     edge.duration=duration;
 }
+/* lonkmod63, selector 178. Zero keeps the normal branch. Idle already
+   selects the same wait at 2003 and UseItem owns draw/put-away (23/25).
+   3072 has zero frames and curves. Keep the animated squat, steps and hops. */
+static float spear_pose_temp(int gait) {
+    if (!lonk_armed || strcmp(lonk_arm_kind, "Spear")) return 0;
+    switch (gait) {
+    case GAIT_LOCK: return 3071;
+    case GAIT_BLOCK: return 3073;
+    case GAIT_SHIELD_HIT: return 3074;
+    case GAIT_PARRY: return 3075;
+    case GAIT_BREAK: return 3076;
+    case GAIT_SWING: case GAIT_CUT1: case GAIT_HEAVY_CUT: return 3079;
+    case GAIT_CUT2: return 3080;
+    case GAIT_CUT3: case GAIT_FINISH: case GAIT_HEAVY_FINISH: return 3081;
+    case GAIT_DASH_CUT: case GAIT_HEAVY_DASH: return 3082;
+    case GAIT_JUMP_CUT: case GAIT_HEAVY_JUMP: case GAIT_HEAVY_DROP: return 3083;
+    case GAIT_WINDUP: case GAIT_WINDUP_L: case GAIT_WINDUP_3: case GAIT_HEAVY_WIND: return 3084;
+    /* ChargeWait starts in WINDUP. Finish the 30-frame draw before looping. */
+    case GAIT_CHARGE: case GAIT_CHARGE_L: return lonk_winding >= 1.f ? 3085 : 3084;
+    case GAIT_SPIN: case GAIT_SPIN_L: case GAIT_HEAVY_SPIN: case GAIT_HEAVY_SLAM: return 3086;
+    default: return 0;
+    }
+}
 static void pouch_gait(int gait, float speed, uint64_t frame) {
     /* PauseMenuWait starts with a selector on the int HoldAnimationType; the mod points its cases 2 to 5 at the run, sprint,
        the cooking "great meal" celebration (his party) and his fall; 0 is the plain idle, which shivers, sweats or pants by
@@ -869,10 +892,15 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
        by four bools, below; with an older mod they're his fall) */
     /* Guard with the left arm alone, or both arms for sword and shield.
        A flip uses its own arm motion through take-off and recovery. */
+    int spear = lonk_armed && !strcmp(lonk_arm_kind, "Spear");
+    hold[GAIT_SWING] = spear ? 20 : 15;
     if (gait >= GAIT_LOCK) {
-        int guard = gait < GAIT_CUT1 && lonk_twin && lonk_shield && gait != GAIT_FLIP && gait != GAIT_FLIP_LAND;
+        int guard = !spear && gait < GAIT_CUT1 && lonk_twin && lonk_shield && gait != GAIT_FLIP && gait != GAIT_FLIP_LAND;
         hold[gait] = gait >= GAIT_BLOCK ? 20 : gait >= GAIT_BOW_AIR_LOAD ? 29 + gait - GAIT_BOW_AIR_LOAD : gait >= GAIT_BOW_CARRY ? 27 + gait - GAIT_BOW_CARRY :
                      gait >= GAIT_HEAVY_WIND ? 20 : gait >= GAIT_CHARGE_L_FWD ? 19 : gait >= GAIT_CHARGE_FWD ? 18 : guard ? (lonk_armed ? 17 : 16) : 14;
+        /* Anchor thrusts and keep directional charge steps free of the
+           sword-only upper layers on 18/19. */
+        if (spear && gait >= GAIT_CUT1 && gait < GAIT_BOW_CARRY) hold[gait] = 20;
     }
     /* The running bow layer moves his root even if the legs are idle. */
     if (gait == GAIT_BOW_CARRY && bow_legs == GAIT_IDLE) hold[gait] = 33;
@@ -977,7 +1005,8 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
         }
         /* Case 14 also holds sneaking and lock-on poses. Reset the selector for a
            celebration even when he was crouching on the previous frame. */
-        if (on >= GAIT_LOW || on == GAIT_PARTY) {
+        float spear_pose = spear_pose_temp(on);
+        if (on >= GAIT_LOW || on == GAIT_PARTY || spear_pose) {
             struct { const char *name; uint64_t zero; } key = {"Temperature", 0};
             float pose = on == GAIT_PARTY ? 0.f : 3000.f + on - GAIT_LOW;
             if (on == GAIT_SURF) pose = surf.pose;
@@ -988,11 +1017,17 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
             else if (on >= GAIT_CHARGE) pose = 3028.f + on - GAIT_CHARGE - (on >= GAIT_CHARGE_L_FWD ? 4 : 0);
             if (lonk_arm_blunt && on >= GAIT_CUT1 && on <= GAIT_FINISH)
                 pose = 3024.f + on - GAIT_CUT1;
+            if (spear_pose) pose = spear_pose;
             ((void (*)(uintptr_t, const void *, float))set_float)(bb, &key, pose);
             static int last_board;
             int fresh_board=on==GAIT_SURF && surf.pose!=last_board;
             last_board=on==GAIT_SURF?surf.pose:0;
-            if ((on == GAIT_STEP || on >= GAIT_HOP_L) && (lonk_gait != on || fresh_board) && !emote_cmd &&
+            /* Wind-up/charge and jump/drop share a clip. A separate
+               strike still restarts, even if it reuses the finisher. */
+            int continuing = spear && ((on == GAIT_HEAVY_DROP && lonk_gait == GAIT_HEAVY_JUMP) ||
+                ((on == GAIT_CHARGE || on == GAIT_CHARGE_L) && lonk_gait >= GAIT_WINDUP && lonk_gait <= GAIT_WINDUP_3));
+            if ((on == GAIT_STEP || on >= GAIT_HOP_L || (spear && on == GAIT_SWING)) &&
+                (lonk_gait != on || fresh_board) && !continuing && !emote_cmd &&
                 !(aiming && (lonk_gait == GAIT_BOW_AIR_AIM || lonk_gait == GAIT_BOW_AIM))) {
                 /* Keep the fade into the backswing. It lasts longer than
                    the strike, so restart the hit via Lift without it. */
@@ -1067,7 +1102,7 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
             static int was_dive;
             /* Guard poses already anchor the root. Nesting them under the
                standing blender brings back a metre of travel per stride. */
-            int guarded = hold[on] >= 16 && hold[on] <= 19;
+            int guarded = (hold[on] >= 16 && hold[on] <= 19) || (spear && hold[on] == 20);
             ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &d_key, dives || fire_now || on == GAIT_FLIP || on == GAIT_FINISH || on == GAIT_CUT_LAND || on >= GAIT_CHARGE ||
                 (on >= GAIT_WINDUP && on < GAIT_CHARGE && lonk_winding >= .18f) || guarded);
             if (dives && !was_dive && !emote_cmd) { anim_command(actor, "UseItem", body_slot); anim_command(actor, "PauseMenuWait", body_slot); }

@@ -969,6 +969,14 @@ static int player_bow_out(uintptr_t player) {
 }
 static int draw_was, draw_reaching, draw_fresh;
 static unsigned draw_settle;
+/* Classify the base link, never the fuse child or Weapon_SpearSheath. */
+static const char *twin_weapon_kind(uintptr_t eu) {
+    char name[64];
+    eu_link_name(eu, 0, name);
+    if (!strncmp(name, "Weapon_Spear_", 13)) return "Spear";
+    if (!strncmp(name, "Weapon_Lsword_", 14)) return "Lsword";
+    return !strncmp(name, "Weapon_Sword_", 13) ? "Sword" : "";
+}
 static void twin_reset(void) {
     draw_was = draw_reaching = draw_fresh = draw_settle = 0;
     lonk_armed = lonk_shield = lonk_bow = lonk_arm_blunt = lonk_arm_fused = 0;
@@ -1014,27 +1022,40 @@ static void twin_draw(uintptr_t player) {
         if (eu && eu!=pe) {
             block_shield=!twin_usable(eu,pe,2);
             block_weapon=!twin_usable(eu,pe,0);
+            /* Decide which hands to use from this frame's copy, including
+               the first frame after a bow or a weapon swap. */
+            const char *kind=twin_weapon_kind(eu);
+            if (*kind) strcpy(lonk_arm_kind,kind);
+            else block_weapon=1;
+            if (!strcmp(kind,"Spear")) {
+                const TwinWatch *watch=&twin_items[0];
+                lonk_arm_fused=!watch->manual && !twin_bare(0,&watch->copied) && watch->copied.part[0];
+            }
         }
         break;
     }
     /* Guarding with an empty sword hand still draws the shield. Keep the
        sword's reach animation and armed poses independent of that hand. */
     int yours = drawn(pe, 0), shield = drawn(pe, 4);
+    int spear = !strcmp(lonk_arm_kind, "Spear");
     player_drawn=yours || drawn(pe,3);
     if (test_lock && !yours && !drawn(pe, 3)) {
         shield = 1;
-        if (test_guard_sword && (!strcmp(lonk_arm_kind, "Sword") || (test_combo && !strcmp(lonk_arm_kind, "Lsword")))) yours = 1;
+        if (test_guard_sword && (spear || !strcmp(lonk_arm_kind, "Sword") || (test_combo && !strcmp(lonk_arm_kind, "Lsword")))) yours = 1;
     }
     lonk_bow = drawn(pe, 3) && !yours && !shield;
     if (lonk_kind == LONK_DUEL || coop_active) {
-        int heavy = !strcmp(lonk_arm_kind, "Lsword");
+        int two_handed = spear || !strcmp(lonk_arm_kind, "Lsword");
         lonk_bow = 0;
         if (duel_bow && (coop_active || melee_friendly()))
             for (unsigned i=0;i<stalker_count;i++)
                 if (is_lonk_name(stalkers[i].name))
                     lonk_bow=twin_bow_ready(pe,stalkers[i].actor);
-        shield = !heavy && !lonk_bow;
-        yours = !lonk_bow && (heavy || !strcmp(lonk_arm_kind, "Sword")) && eu_link_actor(pe, 0);
+        shield = !two_handed && !lonk_bow;
+        yours = !lonk_bow && eu_link_actor(pe, 0);
+        /* While the pouch copy settles, don't start a thrust with a
+           spear left over from a different source weapon. */
+        if (yours && spear && strcmp(twin_weapon_kind(pe), "Spear")) yours = 0;
     }
     if (yours && (coop_active || lonk_kind == LONK_DUEL || lonk_kind == LONK_SPAR)) {
         int available = 0;
@@ -1046,12 +1067,12 @@ static void twin_draw(uintptr_t player) {
         }
         if (!available) yours = 0;
     }
-    if (block_shield) shield=lonk_shield=0;
     if (block_weapon) yours=0;
+    if (block_shield || (spear && yours)) shield=lonk_shield=0;
     if (ride_stowed || rival_quiet()) yours = shield = lonk_bow = 0;
     lonk_armed = yours;
-    lonk_arm_blunt = yours && ((test_combo && test_blunt) || bb_bool(player, "WeaponBlunt") == 1);
-    if (yours) { int v = bb_bool(player, "IsAttachedWeapon"); if (v == 0 || v == 1) lonk_arm_fused = v == 1; }
+    lonk_arm_blunt = yours && !spear && ((test_combo && test_blunt) || bb_bool(player, "WeaponBlunt") == 1);
+    if (yours && !spear) { int v = bb_bool(player, "IsAttachedWeapon"); if (v == 0 || v == 1) lonk_arm_fused = v == 1; }
     if (yours != draw_was) fprintf(stderr, "[survey] twins: you %s your weapons, so does he\n", yours ? "draw" : "put away");
     draw_was = yours;
     int clip_on = lonk_emote == GAIT_EQUIP && lonk_emote_left, playing = clip_on && lonk_gait == GAIT_EQUIP;
@@ -1087,9 +1108,6 @@ static void twin_draw(uintptr_t player) {
                 }
             }
         }
-        char weapon[64];
-        eu_link_name(eu, 0, weapon);
-        snprintf(lonk_arm_kind, sizeof lonk_arm_kind, "%s", !strncmp(weapon, "Weapon_Lsword", 13) ? "Lsword" : !strncmp(weapon, "Weapon_Spear", 12) ? "Spear" : "Sword");
         int his = drawn(eu, 0);
         /* (or still in his draw clip: it takes a second, and you'd put yours away before it was over, and his just went) */
         int busy = lonk_emote_left && lonk_emote != GAIT_EQUIP;

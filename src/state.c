@@ -1,3 +1,12 @@
+#if defined(TOTK_GAME_V143) || defined(LONK_TEST_HOST)
+#ifndef LONK_V143_ABI_H
+#include "v143_abi.h"
+#endif
+#ifndef LONK_SIM_H
+#include "lonk_sim.h"
+#endif
+#endif
+
 /* Hot reload (TOTK_LONK_PLUGIN=<lonk.dylib>): world_survey.c built with -DLONK_PLUGIN as a dylib takes over the survey
    while the game runs. The app's own copy loads it at start and again whenever the file changes or on "survey reload"
    (see the end of survey.c). Lonk's state is marked KEEP and copied over from the running copy, so he carries on. */
@@ -291,12 +300,14 @@ static void __attribute__((unused)) lonk_said_take(char *dst, size_t cap) {
 }
 #endif
 
+#ifndef LONK_TEST_HOST
 static int read_mem(uintptr_t address, void *out, size_t size) {
     if (!address || address > UINTPTR_MAX - size) return 0;
     mach_vm_size_t got = 0;
     return mach_vm_read_overwrite(mach_task_self(), address, size, (uintptr_t)out, &got) == KERN_SUCCESS && got == size;
 }
 static uintptr_t read_ptr(uintptr_t address) { uintptr_t p = 0; return read_mem(address, &p, sizeof p) ? p : 0; }
+#endif
 static int valid_xyz(const float xyz[3]) {
     return isfinite(xyz[0]) && isfinite(xyz[1]) && isfinite(xyz[2]) &&
            fabsf(xyz[0]) <= 5500 && xyz[1] >= -1500 && xyz[1] <= 3500 && fabsf(xyz[2]) <= 5000;

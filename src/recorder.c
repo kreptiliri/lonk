@@ -667,8 +667,7 @@ static void obs_side_take(struct rec_frame *r, uintptr_t player, uintptr_t him) 
         }
     }
     /* your gear (his is in gear[] / gear_out[] already) */
-    static const uint32_t w_drawn[] = {0xd101c3ff, 0xa9017bfd, 0xf90013fb, 0xa90367fa, 0xa9045ff8, 0xa90557f6};
-    bool (*drawn)(uintptr_t, uint32_t) = (bool (*)(uintptr_t, uint32_t))game_fn(0x3e322c, w_drawn, 6);
+    bool (*drawn)(uintptr_t, uint32_t) = (bool (*)(uintptr_t, uint32_t))game_fn(V143_SIG_DRAWN);
     uintptr_t eu = player ? pouch_eu(player) : 0;
     for (int k = 0; k < 3; k++) {
         static const unsigned links[3] = {0, 3, 4};
@@ -755,6 +754,8 @@ static KEEP unsigned obs_layout_seq;
 static KEEP _Atomic int obs_off = -1;   /* (-1 = not decided yet: TOTK_LONK_OBS=1 turns it on) */
 static KEEP int obs_lite;
 KEEP_REG(obs_lite);
+static KEEP int obs_sim_on;
+KEEP_REG(obs_sim_on);
 static void __attribute__((unused)) obs_set_lite(int on) { obs_lite = !!on; }
 static void obs_scan_ask(int who, int why) { if (obs_scan_wants < 4) { obs_scan_want[obs_scan_wants][0] = who; obs_scan_want[obs_scan_wants][1] = why; obs_scan_wants++; } }
 static void obs_scan_step(const struct rec_frame *r) {
@@ -831,15 +832,27 @@ static void obs_scan_step(const struct rec_frame *r) {
 enum { OBS_REC_LAYOUT = 1, OBS_REC_FRAMES = 2, OBS_REC_MARK = 3, OBS_REC_SAID = 4, OBS_REC_SKEL = 5, OBS_REC_GEAR = 6, OBS_REC_CMDS = 7, OBS_REC_SCAN = 8, OBS_REC_SCAN_Z = 9, OBS_REC_NEAR = 10 };   /* (9: a scan, raw deflate) */   /* (5: the bone names, "|"-separated, for skel[]; 6: both Links' gear names on a change; 7: your animation commands on a change) */
 #define OBS_RING 2048
 #define OBS_BLOCK 256
-static struct rec_frame *obs_ring;   /* (mapped on first use; an old build's writer unmaps it once it has stopped: old builds stay loaded) */
+/* Publish both snapshots with the same obs_w store. Only the producer
+   reads live state, including the toggle. Blocks can span toggle edges. */
+struct obs_slot { struct rec_frame rec; struct sim_frame sim; int has_sim; };
+static struct obs_slot *obs_ring;   /* (mapped on first use; an old build's writer unmaps it once it has stopped: old builds stay loaded) */
 static _Atomic unsigned obs_w, obs_r;
 struct obs_event { uint64_t frame, ns; uint16_t type; char text[238]; };
 #define OBS_EVENTS 512
 static struct obs_event obs_ev[OBS_EVENTS];
 static _Atomic unsigned obs_ev_w, obs_ev_r;
 static int obs_is_off(void) {
-    if (obs_off < 0) { const char *e = getenv("TOTK_LONK_OBS"); obs_off = !(e && !strcmp(e, "1")); }
+    if (obs_off < 0) {
+        const char *e = getenv("TOTK_LONK_OBS");
+        obs_off = !(e && !strcmp(e, "1"));
+        obs_sim_on = !obs_off;
+    }
     return obs_off;
+}
+static void obs_set_sim(int on) {
+    (void)obs_is_off();   /* resolve the environment before an explicit override */
+    obs_sim_on = !!on;
+    if (on) obs_off = 0;
 }
 static unsigned obs_layout;   /* (this build's layout number) */
 static _Atomic int obs_thread_on;
@@ -948,6 +961,8 @@ static void *obs_writer(void *unused) {
     int ln = obs_layout_text(lt, sizeof lt);
     obs_write_rec(fd, OBS_REC_LAYOUT, lt, (uint32_t)ln, 0);
     static struct rec_frame block[OBS_BLOCK];
+    static struct sim_frame sims[OBS_BLOCK];
+    _Static_assert(sizeof sims <= sizeof block, "sim compression buffer");
     static uint8_t packed[OBS_BLOCK * sizeof(struct rec_frame) + 4096];
     unsigned skel_sent = 0, grace = 0;
     uint64_t near_ns = 0, last_flush = 0;
@@ -987,9 +1002,21 @@ static void *obs_writer(void *unused) {
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         while (w - r >= OBS_BLOCK || (w != r && (now - last_flush > 2000000000ull || stopping))) {
             unsigned cnt = w - r < OBS_BLOCK ? w - r : OBS_BLOCK;
-            for (unsigned k = 0; k < cnt; k++) block[k] = obs_ring[(r + k) % OBS_RING];
+            unsigned nsim = 0;
+            for (unsigned k = 0; k < cnt; k++) {
+                const struct obs_slot *slot = &obs_ring[(r + k) % OBS_RING];
+                block[k] = slot->rec;
+                if (slot->has_sim) sims[nsim++] = slot->sim;
+            }
             size_t got = encode(packed, sizeof packed, (const uint8_t *)block, cnt * sizeof(struct rec_frame), NULL, 0x205 /* COMPRESSION_ZLIB: raw deflate */);
-            if (got) { obs_write_rec(fd, OBS_REC_FRAMES, packed, (uint32_t)got, cnt); atomic_fetch_add(&obs_frames_out, cnt); }
+            if (got && obs_write_rec(fd, OBS_REC_FRAMES, packed, (uint32_t)got, cnt)) {
+                atomic_fetch_add(&obs_frames_out, cnt);
+                if (nsim) {
+                    got = encode(packed, sizeof packed, (const uint8_t *)sims, nsim * sizeof *sims, NULL, 0x205);
+                    if (!got || !obs_write_rec(fd, OBS_REC_SIM, packed, (uint32_t)got, nsim))
+                        atomic_fetch_add(&obs_dropped, nsim);
+                }
+            } else atomic_fetch_add(&obs_dropped, cnt);
             r += cnt; atomic_store(&obs_r, r); last_flush = now;
         }
         if (stopping && (live || ++grace > 5)) {
@@ -998,7 +1025,7 @@ static void *obs_writer(void *unused) {
             pthread_mutex_lock(&survey_lock);
             if ((!live || atomic_load(&obs_off)) && atomic_load(&obs_w) == r &&
                 atomic_load(&obs_ev_w) == ev_r && atomic_load(&obs_scan_r) == atomic_load(&obs_scan_w)) {
-                struct rec_frame *ring = obs_ring;
+                struct obs_slot *ring = obs_ring;
                 obs_ring = NULL;
                 close(fd);
                 obs_tries = 0;
@@ -1013,6 +1040,117 @@ static void *obs_writer(void *unused) {
         }
         usleep(200000);
     }
+}
+static void obs_sim_attack(struct sim_enemy *e, uintptr_t owner, uintptr_t table) {
+    uintptr_t sh = table ? read_ptr(table + V143_COMP_SENSOR_HIT) : 0;
+    if (!sh || !survey_main || read_ptr(sh) != survey_main + V143_VT_SENSOR_HIT ||
+        read_ptr(sh + V143_COMP_OWNER) != owner) return;
+    uintptr_t atk = read_ptr(sh + V143_SH_ATK_PTR);
+    uint32_t id, check;
+    int32_t power;
+    if (!atk || !read_mem(atk + V143_ATK_ID, &id, 4) || !id ||
+        !read_mem(atk + V143_ATK_POWER, &power, 4) ||
+        !read_mem(atk + V143_ATK_ID, &check, 4) || check != id) return;
+    e->flags |= SIM_SENSOR;
+    e->atk_id = id;
+    e->atk_power = (float)power;
+}
+
+static void obs_sim_arrows(struct sim_frame *s, const struct sim_frame *prev, uintptr_t owner, uint8_t kind) {
+    if (!owner || s->arrow_count == LONK_SIM_MAX_ARROWS) return;
+    unsigned count = 0;
+    uintptr_t shooter, pool = arrow_pool(owner, &shooter, &count);
+    for (unsigned i = 0; pool && i < count && s->arrow_count < LONK_SIM_MAX_ARROWS; i++) {
+        uintptr_t slot = pool + i * 0xf8;
+        if (arrow_state(slot) != 2) continue;
+        uintptr_t actor = eu_link_actor(slot, 0);
+        struct sim_arrow a = {.owner_kind = kind, .state = 2};
+        if (!actor || !read_mem(actor + V143_ACTOR_ID, &a.id, 4) || !a.id ||
+            !read_mem(actor + ACTOR_POS, a.pos, sizeof a.pos) || !valid_xyz(a.pos) ||
+            eu_link_actor(slot, 0) != actor || !coop_id(actor, a.id)) continue;
+        a.fused = arrow_material(arrow_component(actor)) != 0;
+        memcpy(a.prev, a.pos, sizeof a.pos);
+        for (unsigned j = 0; prev && j < prev->arrow_count; j++)
+            if (prev->arrows[j].id == a.id && prev->arrows[j].owner_kind == kind)
+                memcpy(a.prev, prev->arrows[j].pos, sizeof a.prev);
+        s->arrows[s->arrow_count++] = a;
+    }
+}
+
+static void obs_sim_floor(const struct rec_frame *r, int who, float *height, float *up) {
+    const float *p = who ? r->him : r->you;
+    if (!valid_xyz(p)) return;
+    if (r->has_scene) {
+        if (isfinite(r->under[who]) && isfinite(r->under_deg[who])) {
+            *height = p[1] + r->under[who];
+            *up = cosf(r->under_deg[who] / 57.3f);
+        }
+    } else {
+        float h, ny;
+        if (ray_floor(p[0], p[2], p[1] + .7f, p[1] - 20, &h, &ny) && isfinite(h) && isfinite(ny)) {
+            *height = h;
+            *up = ny;
+        }
+    }
+}
+
+static void obs_sim_take(struct sim_frame *s, const struct rec_frame *r, uintptr_t player,
+                         const struct sim_frame *prev) {
+    memset(s, 0, sizeof *s);
+    s->frame = r->frame;
+    s->dt = lonk_dt;
+    s->ground_mode = ground_mode;
+    s->p_bow_out = r->ygear_out[1] > 0;
+    s->p_shield_out = r->ygear_out[2] > 0;
+    s->p_riding = travel_read(r->you_cmds).ride;
+    uintptr_t pe = player ? read_ptr(player + V143_ACTOR_COMP_TBL) : 0;
+    pe = pe ? read_ptr(pe + V143_COMP_EU) : 0;
+    uintptr_t held = pe && read_ptr(pe + V143_COMP_OWNER) == player ? eu_link_actor(pe, 0) : 0;
+    char name[64];
+    if (held && actor_name_at(held, name))
+        s->p_weapon_kind = !strncmp(name, "Weapon_Spear", 12) ? SIM_SPEAR :
+                           !strncmp(name, "Weapon_Lsword", 13) ? SIM_HEAVY : SIM_SWORD;
+    obs_sim_floor(r, 0, &s->you_floor, &s->you_up);
+    obs_sim_floor(r, 1, &s->him_floor, &s->him_up);
+    for (unsigned i = 0; i < sizeof team.tracks / sizeof *team.tracks && s->enemy_count < LONK_SIM_MAX_ENEMIES; i++) {
+        const struct coop_track *t = &team.tracks[i];
+        struct sim_enemy e = {.id = t->id, .kind = t->kind, .max_hp = -1};
+        if (!t->actor || (e.hp = coop_read(t, e.pos)) <= 0) continue;
+        e.flags = (t->kind != C_NORMAL && t->kind != C_FLY ? SIM_BOSS : 0) | (t->intent > 0 ? SIM_INTENT : 0);
+        float rot[9];
+        if (read_mem(t->actor + ACTOR_ROT, rot, sizeof rot)) {
+            float len = hypotf(rot[2], rot[8]);
+            if (isfinite(len) && len > .1f) { e.face[0] = rot[2] / len; e.face[1] = rot[8] / len; }
+        }
+        for (unsigned j = 0; prev && j < prev->enemy_count; j++)
+            if (prev->enemies[j].id == e.id && s->dt > 0)
+                for (int k = 0; k < 3; k++) e.vel[k] = (e.pos[k] - prev->enemies[j].pos[k]) / s->dt;
+        anim_cmds(t->actor, e.anim, sizeof e.anim);
+        uintptr_t table = read_ptr(t->actor + V143_ACTOR_COMP_TBL);
+        obs_sim_attack(&e, t->actor, table);
+        uintptr_t eu = table ? read_ptr(table + V143_COMP_EU) : 0;
+        if (eu && read_ptr(eu + V143_COMP_OWNER) == t->actor) for (unsigned k = 0; k < 4; k++) {
+            uintptr_t w = eu_link_actor(eu, k);
+            uintptr_t wt = w ? read_ptr(w + V143_ACTOR_COMP_TBL) : 0;
+            uintptr_t wc = wt ? read_ptr(wt + V143_COMP_WEAPON) : 0;
+            uint32_t state;
+            float pos[3];
+            if (!wc || read_ptr(wc) != survey_main + V143_VT_WEAPON || read_ptr(wc + V143_COMP_OWNER) != w ||
+                !read_mem(w + V143_ACTOR_STATE, &state, 4) || state != 4 ||
+                !read_mem(w + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos) ||
+                !read_mem(w + ACTOR_ROT, rot, sizeof rot) || !weapon_rotation_valid(rot)) continue;
+            obs_sim_attack(&e, w, wt);
+            e.flags |= SIM_ARMED;
+            memcpy(e.weapon_pos, pos, sizeof pos);
+            memcpy(e.weapon_rot, rot, sizeof rot);
+            if (e.atk_id) break;
+        }
+        if (!coop_id(t->actor, e.id)) continue;
+        s->enemies[s->enemy_count++] = e;
+        obs_sim_arrows(s, prev, t->actor, SIM_ENEMY);
+    }
+    obs_sim_arrows(s, prev, player, SIM_PLAYER);
+    obs_sim_arrows(s, prev, r->him_actor, SIM_TWIN);
 }
 static void obs_push(const struct rec_frame *r, uintptr_t player) {   /* (the game thread: one frame into the ring) */
     obs_frame_now = r->frame;
@@ -1046,7 +1184,13 @@ static void obs_push(const struct rec_frame *r, uintptr_t player) {   /* (the ga
     if (!obs_ring) return;
     unsigned w = atomic_load(&obs_w);
     if (w - atomic_load(&obs_r) >= OBS_RING) { atomic_fetch_add(&obs_dropped, 1); return; }
-    struct rec_frame *d = &obs_ring[w % OBS_RING];
+    struct obs_slot *slot = &obs_ring[w % OBS_RING];
+    slot->has_sim = obs_sim_on;
+    if (slot->has_sim) {
+        const struct obs_slot *last = &obs_ring[(w - 1) % OBS_RING];
+        obs_sim_take(&slot->sim, r, player, last->has_sim && last->sim.frame + 1 == r->frame ? &last->sim : NULL);
+    }
+    struct rec_frame *d = &slot->rec;
     *d = *r;
     if (r->said[0]) obs_event_push(OBS_REC_SAID, r->frame, r->said);
     memset(d->said, 0, sizeof d->said);
@@ -1105,8 +1249,7 @@ static void rec_take(uintptr_t player, uint64_t frame) {
     r->rate = lonk_rate; r->v = lonk_v; r->climb_vy = climb_vy; r->side_v = climb_side_v * (float)climb_side_dir; r->gap = lonk_climb_gap - climb_fit_d; r->tilt = climb_tilt; r->yaw = climb_yaw;
     memcpy(r->anchor, lonk_anchor, sizeof r->anchor);
     r->wall_n[0] = climb_n[0]; r->wall_n[1] = climb_n[1]; r->lost = lonk_stat_lost; r->teleports = lonk_teleports; r->him_actor = him;
-    static const uint32_t w_drawn[] = {0xd101c3ff, 0xa9017bfd, 0xf90013fb, 0xa90367fa, 0xa9045ff8, 0xa90557f6};
-    bool (*drawn)(uintptr_t, uint32_t) = (bool (*)(uintptr_t, uint32_t))game_fn(0x3e322c, w_drawn, 6);
+    bool (*drawn)(uintptr_t, uint32_t) = (bool (*)(uintptr_t, uint32_t))game_fn(V143_SIG_DRAWN);
     uintptr_t eu = him ? pouch_eu(him) : 0;
     for (int k = 0; k < 3; k++) {
         static const unsigned links[3] = {0, 3, 4};

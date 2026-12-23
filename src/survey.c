@@ -233,6 +233,17 @@ static int survey_command_locked(const char *line) {
     if ((used = 0, sscanf(line, "survey lonk alarms %7[a-z] %n", onoff, &used)) == 1 && used && !line[used] && (!strcmp(onoff, "on") || !strcmp(onoff, "off"))) {
         alarms_off = !strcmp(onoff, "off"); lonk_say("[survey] lonk: alarms %s\n", alarms_off ? "off" : "on"); return 1;
     }
+    if ((used = 0, sscanf(line, "survey lonk simrec %n", &used)) == 0 && used && !line[used]) {
+        int off = obs_is_off();
+        fprintf(stderr, "[obs] simrec %s (session %s)\n", obs_sim_on ? "on" : "off", off ? "off" : "on");
+        return 1;
+    }
+    if ((used = 0, sscanf(line, "survey lonk simrec %7[a-z] %n", onoff, &used)) == 1 && used && !line[used] &&
+        (!strcmp(onoff, "on") || !strcmp(onoff, "off"))) {
+        obs_set_sim(!strcmp(onoff, "on"));
+        fprintf(stderr, "[obs] simrec %s\n", onoff);
+        return 1;
+    }
     if ((used = 0, sscanf(line, "survey lonk obs %n", &used)) == 0 && used && !line[used]) {   /* the session recording's status */
         fprintf(stderr, "[obs] session %s: %s, %llu frames written, %.1f MB, %llu dropped, ring %u, %u scans (%u lost), writer %s\n", obs_is_off() ? "OFF" : obs_lite ? "lite" : "on", obs_path[0] ? obs_path : "(not yet)",
                 (unsigned long long)atomic_load(&obs_frames_out), atomic_load(&obs_bytes) / 1048576.0, (unsigned long long)atomic_load(&obs_dropped),
@@ -921,8 +932,7 @@ void runtime_survey_tick(uint64_t frame) {
     if (!lonk_paused && actor) rv.cleanup=0;
     int recording = !rec_off && stalker_count;
     if (actor && (body_once || body_every || edge.fading || surf.pose || surf.restore || surf.recover>0 || lonk_climb || sneak_release > 0 || duel_bow || lonk_bow || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
-        static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
-        uintptr_t gm = (uintptr_t)game_fn(0xba8854, w_model, 5);
+        uintptr_t gm = (uintptr_t)game_fn(V143_SIG_MODEL);
         if (gm) PART(5, {
             body_track(actor, gm, frame);
             if (stalker_count) {

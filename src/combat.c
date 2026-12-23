@@ -747,22 +747,24 @@ static int duel_contact(const float from[3], const float to[3], const float a[3]
     return block <= 1 && block <= body ? 1 : body <= 1 ? 2 : 0;
 }
 
-static int duel_blade(uintptr_t owner, const float target[3], const float *shield, float reach,
-                      uint64_t frame, int returning, const float *before, int *crossed) {
-    static struct { uintptr_t weapon; uint64_t frame; float hand[3], tip[3]; } last[2];
-    uintptr_t eu = pouch_eu(owner), weapon = eu ? eu_link_actor(eu,0) : 0;
+struct blade_sample { float hand[3], tip[3]; int valid; };
+static int duel_blade_sweep(uintptr_t weapon, const float target[3], const float *shield, float reach,
+                            struct blade_sample *last, int consecutive, const float *before, int *crossed) {
     float h[3], rot[9], tip[3];
+    consecutive=consecutive && last->valid;
+    last->valid=0;
     if (!weapon || !read_mem(weapon+ACTOR_POS,h,sizeof h) || !valid_xyz(h) ||
         !read_mem(weapon+ACTOR_ROT,rot,sizeof rot)) return 0;
+    float axis=rot[2]*rot[2]+rot[5]*rot[5]+rot[8]*rot[8];
+    if (!(axis>.5f && axis<1.5f)) return 0;
     for (int k = 0; k < 3; k++) tip[k] = h[k]+reach*rot[3*k+2];
     if (!valid_xyz(tip)) return 0;
     /* Sweep fast arcs between consecutive samples of the same blade.
        Reject a gear change or a jump in the hand position. */
     int hit = 0;
     if (before) *crossed=duel_contact(h,tip,before,NULL,.09f)!=0;
-    if (last[returning].weapon == weapon && last[returning].frame+1 == frame &&
-        arrow_distance(last[returning].hand,h) < 1.2f) {
-        float *prev = last[returning].tip, *hand = last[returning].hand;
+    if (consecutive && arrow_distance(last->hand,h) < 1.2f) {
+        float *prev = last->tip, *hand = last->hand;
         int steps = (int)fminf(12, ceilf(arrow_distance(prev,tip)/.16f));
         for (int i = 1; !hit && i < steps; i++) {
             float x[3], y[3], t = (float)i/steps;
@@ -774,11 +776,20 @@ static int duel_blade(uintptr_t owner, const float target[3], const float *shiel
             if (before && duel_contact(x,y,before,NULL,.09f)) *crossed=1;
         }
     }
+    memcpy(last->hand,h,sizeof h);
+    memcpy(last->tip,tip,sizeof tip);
+    last->valid=1;
+    return hit ? hit : duel_contact(h,tip,target,shield,.09f);
+}
+
+static int duel_blade(uintptr_t owner, const float target[3], const float *shield, float reach,
+                      uint64_t frame, int returning, const float *before, int *crossed) {
+    static struct { uintptr_t weapon; uint64_t frame; struct blade_sample sample; } last[2];
+    uintptr_t eu = pouch_eu(owner), weapon = eu ? eu_link_actor(eu,0) : 0;
+    int same = last[returning].weapon == weapon && last[returning].frame+1 == frame;
     last[returning].weapon = weapon;
     last[returning].frame = frame;
-    memcpy(last[returning].hand,h,sizeof h);
-    memcpy(last[returning].tip,tip,sizeof tip);
-    return hit ? hit : duel_contact(h,tip,target,shield,.09f);
+    return duel_blade_sweep(weapon,target,shield,reach,&last[returning].sample,same,before,crossed);
 }
 
 static int duel_incoming(uintptr_t player, uint64_t frame, const char *cmd, const float a[3],
@@ -1478,6 +1489,178 @@ static void coop_steer(const float *a, const float *p, const float *c, float *ta
     }
 }
 #endif
+#if defined(TOTK_GAME_V143)
+/* Enemy observations are local to this encounter. No equipment getters,
+   sensor manipulation or projectile retirement on enemy-owned objects. */
+struct pve_threat {
+    int hit, arrow, damage, heavy;
+    uint32_t warning;
+    float direction[2];
+};
+struct pve_flight {
+    uintptr_t slot, actor;
+    uint64_t frame;
+    uint32_t enemy, shot;
+    float pos[3];
+    int spent;
+};
+struct pve_blade {
+    struct blade_sample sample;
+    uint64_t frame;
+    uint32_t enemy, weapon, attack;
+};
+static struct {
+    struct { uint32_t enemy, attack; } ring[8];
+    unsigned next;
+    struct pve_blade blades[8][4];
+    struct pve_flight flights[8][64];  /* arrow_pool caps each pool at 64 */
+} pve;
+
+static int pve_power(enum coop_kind kind) {
+    if (kind==C_NORMAL || kind==C_FLY) return 4;
+    return kind==C_KING || kind==C_DRAKE || kind==C_PHANTOM ? 12 : 8;
+}
+
+static void pve_melee(struct pve_threat *out, const struct coop_track *t, const float pos[3],
+                      uintptr_t owner, uintptr_t table, struct pve_blade *blade,
+                      uint64_t frame, const float a[3], const float *shield) {
+    uintptr_t sh=table ? read_ptr(table+0x428) : 0;
+    if (!sh || !survey_main || read_ptr(sh)!=survey_main+0x367c398 || read_ptr(sh+0x18)!=owner) return;
+    uintptr_t atk=read_ptr(sh+0x68);
+    uint32_t id;
+    if (!atk || !read_mem(atk+0x178,&id,4) || !id) return;
+    for (unsigned i=0;i<8;i++)
+        if (pve.ring[i].enemy==t->id && pve.ring[i].attack==id) return;
+    int hit;
+    if (blade) {
+        uint32_t weapon, state;
+        char name[64];
+        if (!read_mem(owner+0x10,&weapon,4) || !weapon || weapon==UINT32_MAX ||
+            !read_mem(owner+0x24,&state,4) || state!=4 || !actor_name_at(owner,name) ||
+            strncmp(name,"Weapon_",7)) return;
+        float reach=strstr(name,"Spear") ? 2 : strstr(name,"Lsword") ? 1.55f : 1.05f;
+        int same=blade->frame+1==frame && blade->enemy==t->id && blade->weapon==weapon && blade->attack==id;
+        hit=duel_blade_sweep(owner,a,shield,reach,&blade->sample,same,NULL,NULL);
+        blade->frame=frame; blade->enemy=t->id; blade->weapon=weapon; blade->attack=id;
+        if (!coop_id(owner,weapon)) return;
+    } else {
+        float center[]={pos[0],pos[1]+(t->kind==C_FLY ? 0 : .95f),pos[2]};
+        hit=duel_contact(center,center,a,shield,spacing[t->kind].body+1.25f);
+    }
+    int32_t power;
+    uint32_t check;
+    if (!hit || !read_mem(atk+0x130,&power,4) || !read_mem(atk+0x178,&check,4) || check!=id ||
+        read_ptr(sh+0x68)!=atk || read_ptr(sh+0x18)!=owner || read_ptr(table+0x428)!=sh ||
+        read_ptr(owner+0x228)!=table || !coop_id(t->actor,t->id)) return;
+    unsigned index=pve.next++%8;
+    pve.ring[index].enemy=t->id; pve.ring[index].attack=id;
+    int base=pve_power(t->kind);
+    int damage=power<=0 ? base : power>40 ? 40 : power;
+    /* Simultaneous contacts share a reaction. A flank beats a block. */
+    if (hit>out->hit || (hit==out->hit && damage>out->damage))
+        *out=(struct pve_threat){.hit=hit,.damage=damage,.heavy=base>=8 || damage>=8};
+}
+
+static void pve_arrows(struct pve_threat *out, const struct coop_track *t, struct pve_flight *flight,
+                       uint64_t frame, const float a[3], const float face[2], const float *shield) {
+    uintptr_t shooter;
+    unsigned count;
+    uintptr_t pool=arrow_pool(t->actor,&shooter,&count);
+    if (!pool || count>64) return;
+    /* Most slots are idle. One bounded read covers a twelve-slot pool.
+       Recheck candidate states individually, including pending transitions. */
+    enum { batch=16 };
+    unsigned char states[(batch-1)*0xf8+3];
+    for (unsigned i=0;i<count;i++) {
+        uintptr_t slot=pool+i*0xf8;
+        struct pve_flight *f=&flight[i];
+        if (i%batch==0) {
+            unsigned n=count-i<batch ? count-i : batch;
+            if (!read_mem(slot+0xde,states,(n-1)*0xf8+3)) return;
+        }
+        const unsigned char *sample=states+(i%batch)*0xf8;
+        int state=(sample[0]==2 || sample[1]==2) ? arrow_state(slot) : 0;
+        if (state!=2) {
+            if (state>=0) f->shot=0;
+            continue;
+        }
+        uint32_t shot;
+        float pos[3];
+        uintptr_t actor=eu_link_actor(slot,0);
+        if (!actor || !read_mem(slot+0xd4,&shot,4) || !shot || shot==UINT32_MAX ||
+            !read_mem(actor+ACTOR_POS,pos,sizeof pos) || !valid_xyz(pos)) continue;
+        if (f->enemy!=t->id || f->slot!=slot || f->actor!=actor || f->shot!=shot) {
+            *f=(struct pve_flight){.slot=slot,.actor=actor,.enemy=t->id,.shot=shot};
+        } else if (!f->spent && f->frame+1==frame) {
+            float travel=arrow_distance(f->pos,pos);
+            float toward=(f->pos[0]-pos[0])*face[0]+(f->pos[2]-pos[2])*face[1];
+            int hit=travel>.01f && travel<12 ?
+                duel_contact(f->pos,pos,a,toward>.3f*travel ? shield : NULL,.05f) : 0;
+            char name[64];
+            uint32_t check;
+            if (hit && actor_name_at(actor,name) && !strcmp(name,"NormalArrow") &&
+                read_ptr(shooter+0x18)==t->actor &&
+                arrow_state(slot)==2 && eu_link_actor(slot,0)==actor &&
+                read_mem(slot+0xd4,&check,4) && check==shot && coop_id(t->actor,t->id)) {
+                f->spent=1;
+                if (hit>out->hit) *out=(struct pve_threat){.hit=hit,.arrow=1,.damage=4};
+            }
+        }
+        f->frame=frame;
+        memcpy(f->pos,pos,sizeof pos);
+    }
+}
+
+static struct pve_threat pve_incoming(const float a[3], const float face[2], int guarding, uint64_t frame) {
+    struct pve_threat out={0};
+    float center[]={a[0]+.48f*face[0],a[1]+1,a[2]+.48f*face[1]};
+    const float *shield=guarding ? center : NULL;
+    struct { const struct coop_track *t; float dist, x, z; } near[2]={{.dist=6.5f},{.dist=6.5f}};
+    for (unsigned i=0;i<8;i++) {
+        const struct coop_track *t=&team.tracks[i];
+        float pos[3];
+        uint32_t state;
+        if (!t->actor || t->life<=0 || t->age>.35f || t->kind<=C_NONE || t->kind>C_FLY ||
+            arrow_distance(t->pos,a)>19 || !read_mem(t->actor+0x24,&state,4) || state!=4 ||
+            coop_read(t,pos)<=0) continue;
+        float dist=arrow_distance(pos,a);
+        if (dist>18) continue;
+        uintptr_t table=read_ptr(t->actor+0x228);
+        if (!table) continue;
+        pve_arrows(&out,t,pve.flights[i],frame,a,face,shield);
+        if (dist>9) continue;
+        float x=pos[0]-a[0], z=pos[2]-a[2], len=hypotf(x,z);
+        const float *cover=x*face[0]+z*face[1]>.3f*len ? shield : NULL;
+        pve_melee(&out,t,pos,t->actor,table,NULL,frame,a,cover);
+        uintptr_t eu=read_ptr(table+0x230);
+        if (eu && read_ptr(eu+0x18)==t->actor) for (unsigned k=0;k<4;k++) {
+            uintptr_t weapon=eu_link_actor(eu,k);
+            if (weapon && weapon!=t->actor)
+                pve_melee(&out,t,pos,weapon,read_ptr(weapon+0x228),&pve.blades[i][k],frame,a,cover);
+        }
+        if (dist<near[1].dist && len>.01f) {
+            int n=dist<near[0].dist ? 0 : 1;
+            if (!n) near[1]=near[0];
+            near[n].t=t; near[n].dist=dist; near[n].x=x/len; near[n].z=z/len;
+        }
+    }
+    static const char *const tells[]={"Attack","Swing","Charge","Blow","Thrust","Slash","Bow","Shoot","Slam"};
+    for (int i=0;i<2 && !out.hit && near[i].t;i++) {
+        const struct coop_track *t=near[i].t;
+        char cmds[192];
+        anim_cmds(t->actor,cmds,sizeof cmds);
+        for (unsigned j=0;j<sizeof tells/sizeof *tells;j++) {
+            if (!strstr(cmds,tells[j]) || !coop_id(t->actor,t->id)) continue;
+            out.warning=t->id;
+            out.heavy=pve_power(t->kind)>=8 || strstr(cmds,"JumpAttack") || strstr(cmds,"Slam");
+            out.direction[0]=near[i].x; out.direction[1]=near[i].z;
+            return out;
+        }
+    }
+    return out;
+}
+#endif
+
 /* how long each emote lasts (frames); a jump lasts till he lands (this is just in case he never does) */
 static unsigned emote_serial;
 static int lonk_emote_start(int gait) {   /* (1: it started) */
@@ -2263,7 +2446,7 @@ static void vfx_update(uintptr_t player, uint64_t frame) {
     if (!attack) vfx.gait = 0;
     if (!player || !stalk_left || !lonk_twin || lonk_paused || !lonk_armed || lonk_bow ||
         !lonk_body || lonk_pose >= 0 || !attack ||
-        (strcmp(lonk_arm_kind,"Sword") && strcmp(lonk_arm_kind,"Lsword")) ||
+        (strcmp(lonk_arm_kind,"Sword") && strcmp(lonk_arm_kind,"Lsword") && strcmp(lonk_arm_kind,"Spear")) ||
         !read_mem(lonk_body+0x1ec,&t,sizeof t) || !isfinite(t) || t < 0) goto cancel;
     if (g == GAIT_SWING) {
         if (!read_mem(lonk_body+0x1e0,&t,sizeof t) || !(t >= 0 && t <= 1)) goto cancel;
