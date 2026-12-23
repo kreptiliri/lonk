@@ -784,6 +784,23 @@ static int world_ready(struct world_gate *g, uintptr_t player, uintptr_t scene, 
     g->clock = clock;
     return g->advances == 2;
 }
+static float spawn_resolve_y(float player_y, float floor_y, int have_floor, float up_offset) {
+    float fallback = player_y + up_offset;
+    if (!have_floor || !isfinite(player_y) || !isfinite(floor_y) || !isfinite(up_offset) ||
+        fabsf(floor_y - player_y) > 18.0f) return fallback;
+    if (up_offset > 2.0f) return fmaxf(player_y, floor_y) + up_offset;
+    return floor_y + fmaxf(up_offset, 0.25f);
+}
+static int spawn_prop_at(uintptr_t player, const float off[3], float out[3]) {
+    float pos[3], rot[9], floor_y = 0.0f;
+    if (!player || !read_mem(player + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos) ||
+        !read_mem(player + ACTOR_ROT, rot, sizeof rot)) return 0;
+    spawn_offset_xz(pos, rot, off, &out[0], &out[2]);
+    int have_floor = ray_height(out[0], out[2], pos[1] + 10.0f, pos[1] - 20.0f, &floor_y);
+    if (!have_floor) have_floor = terrain_height(out[0], out[2], pos[1] + 2.0f, &floor_y);
+    out[1] = spawn_resolve_y(pos[1], floor_y, have_floor, off[2]);
+    return valid_xyz(out);
+}
 static int companion_permission(uintptr_t player) {
     static struct world_gate gate;
     static const uint32_t signature[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
@@ -848,7 +865,16 @@ void runtime_survey_tick(uint64_t frame) {
         }
     }
     if (request.kind == 3 && actor && !spawn_left) {   /* tag "prop": a thing on its own, not a piece of him */
-        spawn_body = strcmp(request.tag, "prop") != 0; spawn_request(request.tag, request.name, request.off, frame, actor); request.kind = 0;
+        spawn_body = strcmp(request.tag, "prop") != 0;
+#if defined(TOTK_GAME_V143)
+        float at[3];
+        if (!spawn_body && survey_main && survey_spawn_create && read_ptr(survey_main + SPAWN_MGR) &&
+            spawn_prop_at(actor, request.off, at))
+            spawn_where = at;
+#endif
+        spawn_request(request.tag, request.name, request.off, frame, actor);
+        spawn_where = NULL;
+        request.kind = 0;
     }
 #if defined(TOTK_GAME_V143)
     if (!rv.phase && stalk_left && !lonk_brain && lonk_kind==LONK_DUEL) rival_begin(RV_ACTIVE);

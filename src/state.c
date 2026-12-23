@@ -399,6 +399,13 @@ static uintptr_t spawn_find_actor(unsigned *at) {
     }
     return 0;
 }
+static void spawn_offset_xz(const float pos[3], const float rot[9], const float off[3], float *x, float *z) {
+    /* the player's facing: the rotation's local Z axis (third column), flattened */
+    float fx = rot[2], fz = rot[8], len = sqrtf(fx * fx + fz * fz);
+    if (!isfinite(len) || len < 0.1f) { fx = 0; fz = 1; len = 1; }
+    *x = pos[0] + (off[0] * fx - off[1] * fz) / len;
+    *z = pos[2] + (off[0] * fz + off[1] * fx) / len;
+}
 static const float *spawn_where;   /* set: the next spawn goes exactly there instead of relative to the player */
 static void spawn_request(const char *tag, const char *name, const float *off, uint64_t frame, uintptr_t player) {
     if (spawn_left) return;
@@ -413,13 +420,11 @@ static void spawn_request(const char *tag, const char *name, const float *off, u
     void *mgr = (void *)read_ptr(survey_main + SPAWN_MGR);
     if (!survey_spawn_create || !mgr) { fprintf(stderr, "[survey] tag=%s status=spawn_unavailable fn=%d mgr=%p\n", tag, survey_spawn_create != 0, mgr); return; }
     if (!read_mem(player + ACTOR_POS, pos, sizeof pos) || !read_mem(player + ACTOR_ROT, rot, sizeof rot)) { report(tag, "no_player", frame, 0); return; }
-    /* the player's facing: the rotation's local Z axis (third column), flattened */
-    float fx = rot[2], fz = rot[8], len = sqrtf(fx * fx + fz * fz);
-    if (!isfinite(len) || len < 0.1f) { fx = 0; fz = 1; len = 1; }
     struct spawn_create_arg arg;
     memset(&arg, 0, sizeof arg);
     /* off = {forward m, sideways m, up m}; default 2, 0, 1.5 */
-    arg.position[0] = pos[0] + (off[0] * fx - off[1] * fz) / len; arg.position[1] = pos[1] + off[2]; arg.position[2] = pos[2] + (off[0] * fz + off[1] * fx) / len;
+    spawn_offset_xz(pos, rot, off, &arg.position[0], &arg.position[2]);
+    arg.position[1] = pos[1] + off[2];
     if (spawn_where) memcpy(arg.position, spawn_where, sizeof arg.position);
     arg.rotation[0] = arg.rotation[4] = arg.rotation[8] = 1.0f;
     arg.scale[0] = arg.scale[1] = arg.scale[2] = 1.0f;

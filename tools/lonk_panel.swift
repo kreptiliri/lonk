@@ -60,10 +60,11 @@ struct Enemy {
         Enemy(title: "Silver Bokoblin", actor: "Enemy_Bokoblin_Dark"),
         Enemy(title: "Moblin", actor: "Enemy_Moriblin_Junior"),
         Enemy(title: "Lizalfos", actor: "Enemy_Lizalfos_Junior"),
-        Enemy(title: "Horriblin", actor: "Enemy_Horablin_Junior"),
         Enemy(title: "Soldier Construct I", actor: "Enemy_Zonau_Robot_Junior"),
         Enemy(title: "Yiga Footsoldier", actor: "Enemy_Assassin_Junior"),
-        Enemy(title: "Yiga Blademaster", actor: "Enemy_Assassin_Middle"),
+        Enemy(title: "Yiga Blademaster", actor: "Enemy_Assassin_Middle")
+    ]
+    static let flying = [
         Enemy(title: "Aerocuda", actor: "Enemy_Toby_Junior"),
         Enemy(title: "Keese", actor: "Enemy_Keese")
     ]
@@ -341,6 +342,7 @@ final class Panel: NSObject, NSApplicationDelegate {
     func showEnemies(at button: Pill) {
         let menu = NSMenu()
         for (heading, enemies, offset) in [("Skirmish", Enemy.skirmish, "10 0 0.5"),
+                                           ("Flying", Enemy.flying, "10 0 4.5"),
                                            ("Bosses & Heavy", Enemy.heavy, "14 0 0.5")] {
             if menu.numberOfItems > 0 { menu.addItem(.separator()) }
             if #available(macOS 14, *) {

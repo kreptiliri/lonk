@@ -245,9 +245,10 @@ to **Expand**. If it says **⌥L busy**, use Mini and Expand. The top right butt
   **Spawn twin** sends `twin` then `start`, with his brain on.
 - **Duel · 1v1** and **Nemesis** start fights with you. **Auto**, **On** and **Off** set friendly fire.
   **Stop** stops him. **Save 15s** writes the last 15 seconds of both Links.
-- Under **Enemies**, **Random Foe** puts a skirmish enemy 10 m ahead. **Wave ×3** asks for three
-  different ones in a staggered line. With a live log the panel waits for each spawn before asking
-  for the next. **Spawn ▾** lets you pick from 21 enemies under **Skirmish** and **Bosses & Heavy**.
+- Under **Enemies**, **Random Foe** puts a ground skirmish enemy 10 m ahead. **Wave ×3** asks for three
+  different ones in a staggered line. Ground spawns snap to the terrain so slopes don't bury them. With a
+  live log the panel waits for each spawn before asking for the next. **Spawn ▾** lets you pick from 20
+  enemies under **Skirmish**, **Flying** (spawned higher) and **Bosses & Heavy**.
 - **Style & more** has **Twins**, **Yiga**, **Wild** and **Random**, the outfits, emotes, other moods and
   poses. **Poses & options** has **Nemesis off**, **Nemesis status**, **Friendly fire status**,
   **SFX on**, **SFX off**, **SFX status**, **VFX status**, the switches for picking Buddy and Stalk, and **Quit HUD**.
