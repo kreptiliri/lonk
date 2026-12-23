@@ -21,23 +21,23 @@ def compressed(raw):
     return buf.raw[:n]
 
 
-def fixture(profile, flags, bss=262144, init=16):
+def fixture(profile, flags, bss=262144, init=16, *, undefined=0, plt=0, gnu=False, reloc=1):
     # Three PT_LOADs and an ELF function symbol independent of DT_INIT.
     elf = bytearray(0x4000)
     struct.pack_into("<6s12xH12xQQ4x6H", elf, 0, b"\x7fELF\2\1", 183, 64, 256,
-                     64, 56, 3, 64, 5, 0)
+                     64, 56, 3, 64, 6, 0)
     struct.pack_into("<II4QII2Q", elf, 320, 0, 1, 6, 0, 0x1000, 64, 0, 0, 4, 0)
-    struct.pack_into("<II4QII2Q", elf, 384, 0, 2, 0, 0, 576, 48, 3, 1, 8, 24)
+    struct.pack_into("<II4QII2Q", elf, 384, 0, 2, 0, 0, 704, 48, 3, 1, 8, 24)
     strings = b"\0exl_module_init\0"
-    struct.pack_into("<II4QII2Q", elf, 448, 0, 3, 0, 0, 624, len(strings), 0, 0, 1, 0)
+    struct.pack_into("<II4QII2Q", elf, 448, 0, 3, 0, 0, 752, len(strings), 0, 0, 1, 0)
     struct.pack_into("<II4QII2Q", elf, 512, 0, 7, 2, 0x1060, 0x2060, 36, 0, 0, 4, 0)
-    struct.pack_into("<IBBHQQ", elf, 600, 1, 0x12, 0, 1, 16, 4)
-    elf[624:624+len(strings)] = strings
+    struct.pack_into("<IBBHQQ", elf, 728, 1, 0x12, 0, 1, 16, 4)
+    elf[752:752+len(strings)] = strings
 
     nso = bytearray(256)
     struct.pack_into("<4s8xI", nso, 0, b"NSO0", flags | 0x38)
     nso[64:84] = bytes(range(20))
-    text, ro, data = bytearray(64), bytearray(256), bytearray(4096)
+    text, ro, data = bytearray(64), bytearray(512), bytearray(4096)
     mod = 0x1018
     struct.pack_into("<5I", text, 0, 0x14000003, mod, mod+52, 0xd65f03c0, 0xd65f03c0)
     struct.pack_into("<5I4s4s", ro, 0, 1, 24, 76, 0, 4, b"Lonk", b"MOD0")
@@ -47,7 +47,21 @@ def fixture(profile, flags, bss=262144, init=16):
     struct.pack_into("<III4s20s", ro, 96, 4, 20, 3, b"GNU\0", nso[64:84])
     marker = f"LONK_PROFILE={profile}".encode()
     ro[144:144+len(marker)] = marker
-    struct.pack_into("<4Q", data, 0, 12, init, 24, 0)
+    names = b"\0_ZN2nn2ro6detail35g_LookupGlobalManualFunctionPointerE\0"
+    ro[320:320+len(names)] = names
+    struct.pack_into("<II4QII2Q", elf, 576, 0, 11, 2, 0x1100, 0x2100, 48, 3, 1, 8, 24)
+    struct.pack_into("<IBBHQQ", ro, 280, 1, undefined or 0x11, 0, 0 if undefined else 1, 16, 4)
+    if gnu:
+        struct.pack_into("<4IQII", ro, 192, 1, 1, 1, 5, 0, 1, 1)
+    else:
+        struct.pack_into("<5I", ro, 192, 1, 2, 1, 0, 0)
+    struct.pack_into("<QQq", ro, 384, 0x2200, (reloc << 32) | 1025, 0)
+    tags = {12: init, 24: 0, 6: 0x1100, 11: 24, 5: 0x1140, 10: len(names),
+            (0x6ffffef5 if gnu else 4): 0x10c0, 7: 0x1180, 8: 24, 9: 24}
+    if plt:
+        tags[plt] = 24
+    for i, item in enumerate(tags.items()):
+        struct.pack_into("<QQ", data, i*16, *item)
     for i, segment in enumerate((text, ro, data)):
         offset, addr = (i+1)*4096, i*4096
         size, extra = len(segment), bss if i == 2 else 0
@@ -91,6 +105,25 @@ def test_payload():
     print("PASS raw/LZ4 NSO payloads, 24 corruptions, malformed LZ4, linked BSS and exact DT_INIT")
 
 
+def test_dynamic():
+    for gnu in (False, True):
+        elf, nso = fixture("canary", 7, gnu=gnu)
+        module.verify(elf, nso)
+        bad = bytearray(elf)
+        # Point just the section at an independent undefined symbol.
+        bad[800:848] = elf[0x2100:0x2130]
+        struct.pack_into("<H", bad, 800+24+6, 0)
+        struct.pack_into("<Q", bad, 576+24, 800)
+        refused("SHT_DYNSYM", module.verify, bad, nso)
+        for binding in (0x11, 0x21):
+            refused("LookupGlobalManualFunctionPointer", module.verify,
+                    *fixture("canary", 7, undefined=binding, gnu=gnu))
+        refused("RELA symbol index", module.verify, *fixture("canary", 7, reloc=2, gnu=gnu))
+        for tag in (23, 2):
+            refused("DT_JMPREL", module.verify, *fixture("canary", 7, plt=tag, gnu=gnu))
+    print("PASS SysV/GNU dynamic symbols, strong/weak import, RELA and PLT guards")
+
+
 def test_manifest(directory):
     script = Path(module.__file__)
     path = directory / module.MANIFEST
@@ -124,6 +157,13 @@ def test_manifest(directory):
             (directory / name).write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
             refused("manifest", module.check_manifest, directory, profile)
             (directory / name).write_bytes(data)
+        # A fresh manifest must not legitimize an imported symbol in a packed NSO.
+        _, imported = fixture(profile, 7, undefined=0x11)
+        (directory / "subsdk9").write_bytes(imported)
+        path.write_text(json.dumps(module.manifest(directory, profile)))
+        refused("undefined dynamic symbol", module.check_manifest, directory, profile)
+        (directory / "subsdk9").write_bytes(nso)
+        path.write_text(json.dumps(manifest))
         other = "observe" if profile != "observe" else "observe-2dabb8"
         refused("manifest", module.check_manifest, directory, other)
         manifest["profile"] = other
@@ -137,5 +177,6 @@ def test_manifest(directory):
 
 if __name__ == "__main__":
     test_payload()
+    test_dynamic()
     with tempfile.TemporaryDirectory() as tmp:
         test_manifest(Path(tmp))

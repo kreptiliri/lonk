@@ -1,15 +1,3 @@
---- a/source/lib/init/init.cpp
-+++ b/source/lib/init/init.cpp
-@@ -46,7 +46,8 @@
-         #ifdef EXL_USE_FAKEHEAP
-         __init_heap();
-         #endif
--        exl_init();
-+        /* Lonk discovers main independently after constructors. Do not run
-+           ordinal discovery, name logging, relocation or the eager patcher. */
-         __init_array();
-         exl_main(NULL, NULL);
-     }
 --- a/source/lib/init/crt0.s
 +++ b/source/lib/init/crt0.s
 @@ -20,0 +21 @@
@@ -38,35 +26,41 @@
 +    .word 20, 5, 22
 --- a/misc/link.ld
 +++ b/misc/link.ld
-@@ -34,2 +34,2 @@
--  /* App name */
--  .module_name : { KEEP (*(.nx-module-name)) } :rodata
-+  /* SDK 20 v1 header, name, extended MOD0 and SDK triple. */
-+  .module_name : { KEEP (*(.rodata.mod0)) } :rodata
-@@ -77 +77,5 @@
--  .note.gnu.build-id : { *(.note.gnu.build-id) } :rodata
-+  .note.gnu.build-id : {
-+    HIDDEN(__id_start = .);
-+    KEEP (*(.note.gnu.build-id))
-+    HIDDEN(__id_end = .);
-+  } :rodata
-@@ -82,4 +86 @@
--  /* App data */
--  .data : {
--    *(.data .data.*)
--  } :data
+@@ -33,0 +34,2 @@
++  /* Claim the extended SDK header before generic rodata. */
++  .lonk_header : { KEEP (*(.rodata.mod0)) } :rodata
+@@ -77,0 +80,2 @@
++  HIDDEN(__id_start = ADDR(.note.gnu.build-id));
++  HIDDEN(__id_end = __id_start + SIZEOF(.note.gnu.build-id));
+@@ -82,0 +87,2 @@
 +  HIDDEN(__relro_start = .);
-@@ -135,0 +137,4 @@
++  /* Move writable data after RELRO.
+@@ -85,0 +92 @@
++  */
+@@ -135,0 +143,3 @@
 +  . = ALIGN(0x1000);
 +  HIDDEN(__relro_end = .);
 +  .data : { *(.data .data.*) } :data
-+
-@@ -157,0 +163,3 @@
-+    /* Dedicated loader storage, independent of the legacy C++ ModuleObject. */
+@@ -157,0 +168,2 @@
 +    HIDDEN(__loader_storage = .);
 +    . += 0x200;
 --- a/misc/specs/module.specs
 +++ b/misc/specs/module.specs
 @@ -4 +4 @@
 -%(old_link) -T ../misc/link.ld --shared --export-dynamic -z nodynamic-undefined-weak --gc-sections --build-id=sha1 --nx-module-name -init=exl_module_init --exclude-libs=ALL
-+%(old_link) -T ../misc/link.ld --shared --export-dynamic -z nodynamic-undefined-weak --gc-sections --build-id=sha1 -z now -init=exl_module_init --exclude-libs=ALL
++%(old_link) -T ../misc/link.ld --shared --export-dynamic -z nodynamic-undefined-weak --gc-sections --build-id=sha1 -z defs -Bsymbolic -z now -init=exl_module_init --exclude-libs=ALL
+--- a/misc/mk/common.mk
++++ b/misc/mk/common.mk
+@@ -78,3 +78,9 @@
+-CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+-CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
+-SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
++# Module-only allowlist. Keep all header paths but omit rtld, reloc and hooks.
++CFILES		:=
++CPPFILES	:=	init.cpp hook_v143.cpp
++SFILES		:=	crt0.s header.s svc.s
++ifneq ($(wildcard source/program/probe.s),)
++CFILES		+=	virtmem.c guest.c mem_safe.c pad_v143.c
++CPPFILES	+=	assert.cpp svc_logger.cpp random.cpp cur_proc_handle.cpp rw_pages.cpp
++SFILES		+=	cache.s probe.s
++endif

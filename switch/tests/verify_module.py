@@ -59,11 +59,84 @@ def init_address(elf):
         check(strings + length <= len(elf), "ELF string table")
         for pos in range(start, start + size, step):
             name, info, _, section, value, _ = struct.unpack_from("<IBBHQQ", elf, pos)
+            if kind == 11 and pos != start:
+                check(section, "undefined dynamic symbol in SHT_DYNSYM")
             if (info & 15 == 2 and 0 < section < count and
                     elf.startswith(b"exl_module_init\0", strings + name, strings + length)):
                 addresses.add(value)
     check(len(addresses) == 1, "exl_module_init symbol")
     return addresses.pop()
+
+
+def dynamic_symbols(ro, base, tags):
+    """Yield (name, binding, visibility, section, value) from mapped ELF64 rodata."""
+    def offset(tag, size):
+        pos = tags.get(tag, -1) - base
+        check(0 <= pos <= len(ro) - size, f"dynamic table {tag:#x}")
+        return pos
+
+    check(tags.get(11) == 24 and tags.get(10), "DT_SYMENT/DT_STRSZ")
+    strings = offset(5, tags[10])
+    limit = strings + tags[10]
+    symbols = offset(6, 24)
+    counts = []
+    if 4 in tags:  # SysV nchain includes the null symbol and imports.
+        buckets, count = struct.unpack_from("<II", ro, offset(4, 8))
+        check(buckets and count, "DT_HASH")
+        offset(4, 8 + 4 * (buckets + count))
+        counts.append(count)
+    if 0x6ffffef5 in tags:
+        start = offset(0x6ffffef5, 16)
+        buckets, first, bloom, _ = struct.unpack_from("<4I", ro, start)
+        table = start + 16 + 8 * bloom
+        chains = table + 4 * buckets
+        check(buckets and bloom and chains <= len(ro), "DT_GNU_HASH")
+        # GNU chains are contiguous by bucket. Unhashed imports precede first.
+        last = max(x for x, in struct.iter_unpack("<I", memoryview(ro)[table:chains]))
+        count = first
+        if last:
+            check(last >= first, "GNU hash bucket")
+            count = last
+            while True:
+                pos = chains + 4 * (count - first)
+                check(pos + 4 <= len(ro), "GNU hash chain")
+                count += 1
+                if ro[pos] & 1:
+                    break
+        counts.append(count)
+    check(counts and counts[0] and len(set(counts)) == 1, "dynamic symbol count")
+    count = counts[0]
+    offset(6, count * 24)
+    for table, size, kind in ((7, 8, 9), (23, 2, 20)):
+        length = tags.get(size, 0)
+        if length:
+            check(tags.get(kind) == (24 if table == 7 else 7) and length % 24 == 0,
+                  "RELA format")
+            start = offset(table, length)
+            for pos in range(start, start + length, 24):
+                check(struct.unpack_from("<I", ro, pos + 12)[0] < count, "RELA symbol index")
+    for index in range(1, count):
+        name, info, other, section, value = struct.unpack_from("<IBBHQ", ro, symbols + index * 24)
+        end = ro.find(b"\0", strings + name, limit)
+        check(end >= 0, "dynamic symbol name")
+        yield bytes(ro[strings + name:end]), info >> 4, other & 3, section, value
+
+
+def check_dynamic(ro, base, data, pos):
+    entries = {}
+    check(0 <= pos <= len(data)-16, "dynamic offset")
+    for i in range(pos, len(data)-15, 16):
+        key, value = struct.unpack_from("<QQ", data, i)
+        if key == 0:
+            break
+        check(key not in entries, f"duplicate dynamic tag {key:#x}")
+        entries[key] = value
+    else:
+        raise ValueError("missing DT_NULL")
+    check(not entries.get(23) and not entries.get(2), "DT_JMPREL/DT_PLTRELSZ")
+    for name, _, _, section, _ in dynamic_symbols(ro, base, entries):
+        check(section, f"undefined dynamic symbol {name!r}")
+    return entries
 
 
 def check_profile(ro, profile):
@@ -107,15 +180,7 @@ def verify(elf, nso, profile=None):
     check(ro[name-base:name_end-base] == struct.pack("<II4s", 0, 4, b"Lonk"), "name")
     check(ro[note-base:note_end-base] == struct.pack("<III4s", 4, 20, 3, b"GNU\0") +
           nso[64:84] and any(nso[64:84]), "GNU build ID")
-    entries = {}
-    for i in range(dyn-data_base, len(data)-15, 16):
-        key, value = struct.unpack_from("<QQ", data, i)
-        if key == 0:
-            break
-        check(key != 12 or key not in entries, "duplicate DT_INIT")
-        entries[key] = value
-    else:
-        raise ValueError("missing DT_NULL")
+    entries = check_dynamic(ro, base, data, dyn-data_base)
     check(24 in entries or entries.get(30, 0) & 8 or entries.get(0x6ffffffb, 0) & 1, "BIND_NOW")
     init = init_address(elf)
     check(0 < init <= len(text)-4 and not init % 4 and entries.get(12) == init,
@@ -139,7 +204,14 @@ def check_manifest(directory, profile):
     check(actual == manifest(directory, profile), "ExeFS manifest")
     nso = (directory / "subsdk9").read_bytes()
     check(nso[:4] == b"NSO0" and len(nso) >= 256, "NSO")
-    check_profile(payload(nso, 1), profile)
+    ro = payload(nso, 1)
+    check_profile(ro, profile)
+    base, = struct.unpack_from("<I", nso, 0x24)
+    data_base, = struct.unpack_from("<I", nso, 0x34)
+    mod, = struct.unpack_from("<I", payload(nso, 0), 4)
+    check(mod == base + 24 and ro[24:28] == b"MOD0", "extended MOD0")
+    dyn, = struct.unpack_from("<i", ro, 28)
+    check_dynamic(ro, base, payload(nso, 2), mod + dyn - data_base)
 
 
 if __name__ == "__main__":

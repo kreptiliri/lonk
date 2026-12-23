@@ -29,10 +29,21 @@ stage:
 	rm -rf "$(WORK)"
 	mkdir -p "$(WORK)"
 	cp -R "$(EXLAUNCH_DIR)/source" "$(EXLAUNCH_DIR)/misc" "$(EXLAUNCH_DIR)/Makefile" "$(EXLAUNCH_DIR)/config.mk" "$(WORK)/"
-	for file in source/lib/init/init.cpp source/lib/init/crt0.s misc/link.ld misc/specs/module.specs; do \
+	# Keep the module initializer and exception vector only. Horizon's loader
+	# owns BSS and relocation. Normalize CRLF before patching across platforms.
+	for file in source/lib/init/init.cpp source/lib/init/crt0.s misc/link.ld misc/specs/module.specs misc/mk/common.mk; do \
 	    tr -d '\r' < "$(EXLAUNCH_DIR)/$$file" > "$(WORK)/$$file"; \
 	done
+	sed -e '/Optionally exported by program/d' -e '/exl_init(/d' \
+	    -e '/Called when loaded as the entrypoint/,$$d' \
+	    "$(WORK)/source/lib/init/init.cpp" > "$(WORK)/init.cpp"
+	echo '}' >> "$(WORK)/init.cpp"
+	mv "$(WORK)/init.cpp" "$(WORK)/source/lib/init/init.cpp"
 	patch -d "$(WORK)" -p1 -F0 < patches/sdk20.patch
+	awk '/^entrypoint:/ { print "entrypoint: b exl_exception_entry" } \
+	     /^entrypoint:/,/^    [.]word 0xdeadbeef/ { next } !/^[.]hidden exl_nx_module_runtime/' \
+	    "$(WORK)/source/lib/init/crt0.s" > "$(WORK)/crt0.s"
+	mv "$(WORK)/crt0.s" "$(WORK)/source/lib/init/"
 	python3 npdm/verify.py prepare $(LONK_PROFILE) "$(WORK)/config.json"
 	rm "$(WORK)/source/program/main.cpp"
 	cp src/hook_v143.cpp src/image_v143.hpp "$(WORK)/source/program/"

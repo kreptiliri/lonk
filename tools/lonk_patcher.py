@@ -7,6 +7,7 @@ For RomFS builds install zstandard with python -m pip install zstandard==0.25.0.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import stat
 import struct
@@ -62,6 +63,13 @@ def safe_path(path):
     for part in (*reversed(absolute.parents), absolute):
         if part.name:
             check_component(part.name)
+            # Only trust the exact OS aliases, and check the real ancestors too.
+            if (sys.platform == 'darwin' and part != absolute
+                    and str(part) in ('/var', '/tmp', '/etc') and part.is_symlink()
+                    and os.readlink(part) == 'private/' + part.name):
+                reject_link(Path('/private'))
+                reject_link(Path('/private') / part.name)
+                continue
             reject_link(part)
     return absolute
 
