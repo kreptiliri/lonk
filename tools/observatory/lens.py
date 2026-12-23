@@ -1016,7 +1016,7 @@ if what == 'near':
         sys.exit('no actor lists in this recording')
     f = frame_at(t)
     c = f['him'] if who else f['you']; fx, fz = f['hface'] if who else f['yface']
-    hide = ('Weapon_', 'Armor_', 'Accessory_', 'PlayerRaulHand', 'AsbObj_RockParts', 'MergedActor', 'PouchPlayer', 'Player')
+    hide = ('Weapon_', 'Armor_', 'Accessory_', 'PlayerRaulHand', 'AsbObj_RockParts', 'MergedActor', 'PouchPlayer', 'zzLonkActor', 'Player')
     rows = []
     for name, x, y, z in acts:
         if not show_all and (name.startswith(hide) or 'Camera' in name):

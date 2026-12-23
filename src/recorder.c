@@ -445,7 +445,7 @@ static void alarm_check(struct rec_frame *r, const struct rec_frame *q) {
             alarm_fire(r, 1, AL_CLOCK, what);
         }
     } else clock_run = 0;
-    if (r->bodies > 1) { snprintf(what, sizeof what, "%d PouchPlayers", r->bodies); alarm_fire(r, 1, AL_TWO, what); }
+    if (r->bodies > 1) { snprintf(what, sizeof what, "%d Lonk actors", r->bodies); alarm_fire(r, 1, AL_TWO, what); }
     /* in-place and spin: against the recorded frames 0.5 s and 0.25 s back (none if there's a gap, a new body or a teleport between) */
     static unsigned in_place_run;
     const struct rec_frame *half = rec_ago(0.5f), *quarter = rec_ago(0.25f);
@@ -1040,7 +1040,7 @@ static void rec_take(uintptr_t player, uint64_t frame) {
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uintptr_t him = 0;
     int bodies = 0;
-    for (unsigned i = 0; i < stalker_count; i++) if (!strcmp(stalkers[i].name, "PouchPlayer")) { him = stalkers[i].actor; bodies++; }
+    for (unsigned i = 0; i < stalker_count; i++) if (is_lonk_name(stalkers[i].name)) { him = stalkers[i].actor; bodies++; }
     struct rec_frame *r = &rec_ring[rec_head], *q = rec_count ? &rec_ring[(rec_head + REC_FRAMES - 1) % REC_FRAMES] : NULL;
     memset(r, 0, sizeof *r);
     r->frame = frame; r->ns = t0; r->bodies = (int8_t)bodies;

@@ -13,7 +13,7 @@ import obs
 OUT = os.path.join(obs.LOGS, 'lonk_live.txt')
 FIELDS = ['frame', 'ns', 'you', 'him', 'yface', 'hface', 'you_cmds', 'kind', 'gait', 'climb', 'clip', 'air', 'swim', 'paused', 'emote', 'you_climb',
           'alarms', 'rock_in', 'rock_top', 'teleports', 'ygear_out', 'gear_out']
-HIDE = ('Weapon_', 'Armor_', 'Accessory_', 'PlayerRaulHand', 'AsbObj_', 'MergedActor', 'PouchPlayer', 'Player', 'Area', 'Forbid')
+HIDE = ('Weapon_', 'Armor_', 'Accessory_', 'PlayerRaulHand', 'AsbObj_', 'MergedActor', 'PouchPlayer', 'zzLonkActor', 'Player', 'Area', 'Forbid')
 
 
 def you_doing(f, speed):

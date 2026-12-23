@@ -7,7 +7,7 @@ static void pouch_place(uintptr_t player) {
     float pp[3] = {0};
     read_mem(player + ACTOR_POS, pp, sizeof pp);
     for (unsigned i = 0; i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         float pos[3];
         if (!read_mem(stalkers[i].actor + ACTOR_POS, pos, sizeof pos)) continue;
         float hx = pp[0] - pos[0], hz = pp[2] - pos[2], hl = hypotf(hx, hz);
@@ -41,7 +41,7 @@ static void pouch_show(uintptr_t player) {
             (unsigned long long)(entries + 0x60), (unsigned long long)read_ptr(entries + 0x60));
     int found = 0;
     for (unsigned i = 0; i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         found = 1;
         uintptr_t model = get_model(stalkers[i].actor);
         if (!model) { fprintf(stderr, "[survey] pouch: actor %#llx has no model\n", (unsigned long long)stalkers[i].actor); continue; }
@@ -63,7 +63,7 @@ static void pouch_show(uintptr_t player) {
             set_mask(model, 0xffffffffu);
         }
     }
-    if (!found) fprintf(stderr, "[survey] pouch: no spawned PouchPlayer (survey spawn <tag> PouchPlayer first)\n");
+    if (!found) fprintf(stderr, "[survey] pouch: no companion (survey lonk start first)\n");
 }
 /* "survey drop <name prefix|all>": body pieces leave Lonk. There's no delete yet, so each one is hidden (view mask 0) and put
    50 m under where it stands, out of the player's reach and interaction search. */
@@ -88,7 +88,7 @@ static void drop_run(void) {
             survey_force((void *)actor, matrix, 0);
         }
         fprintf(stderr, "[survey] drop: %s (%#llx) live=%d hidden=%d\n", stalkers[i].name, (unsigned long long)actor, live, model != 0);
-        if (!strcmp(stalkers[i].name, "PouchPlayer")) lonk_body_lost();
+        if (is_lonk_name(stalkers[i].name)) lonk_body_lost();
         stalkers[i] = stalkers[--stalker_count];
         stalker_id[i] = stalker_id[stalker_count];
         dropped++;
@@ -110,7 +110,7 @@ static void dress_log(const char *when) {
     static const uint32_t w_done[] = {0x52887508, 0x8b080008, 0xb9400109, 0x7100053f, 0x54000500, 0xb9400909};
     uint32_t (*all_created)(uintptr_t) = (uint32_t (*)(uintptr_t))game_fn(0x1b7be9c, w_done, 6);
     for (unsigned i = 0; i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
         if (!eu) { fprintf(stderr, "[survey] dress %s: no equipment user\n", when); continue; }
         uint32_t state[20] = {0};
@@ -407,7 +407,7 @@ static void dress_keep(uintptr_t player) {
     if (!all_created || !get_model) return;
     uintptr_t world_model = get_model(player), world = world_model ? read_ptr(world_model + 0x60) : 0;
     for (unsigned i = 0; i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
         uintptr_t pe=pouch_eu(player);
         if (!eu || !world || !pe || eu==pe) continue;
@@ -547,9 +547,9 @@ static void dress_run(uintptr_t player) {
     static const char *one;
     one = held;
     for (unsigned i = 0; i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
-        if (!eu || eu==pouch_eu(player)) { fprintf(stderr, "[survey] dress: PouchPlayer %#llx has no equipment user\n", (unsigned long long)stalkers[i].actor); continue; }
+        if (!eu || eu==pouch_eu(player)) { fprintf(stderr, "[survey] dress: " LONK_ACTOR " %#llx has no equipment user\n", (unsigned long long)stalkers[i].actor); continue; }
         if (dress_slot >= 0) {
             for (unsigned k=0;k<3;k++) if (dress_slot==(int[]){0,7,8}[k]) twin_items[k].manual=held[0]!=0;
             if (!held[0] && (dress_slot==0 || dress_slot==8))
@@ -666,7 +666,7 @@ static int dress_gate(uintptr_t player, uint64_t frame, int running) {
     }
     if (running && ++dressing.age>=300) {
         fprintf(stderr,"[survey] gate: outfit unavailable, dropping hidden companion\n");
-        strcpy(drop_request,"PouchPlayer");
+        strcpy(drop_request,LONK_ACTOR);
         drop_run();
         drop_request[0]=0;
         dressing.owner=stalk_left=lonk_respawn_left=dress_left=pouch_idle_left=0;
@@ -881,7 +881,7 @@ static void lonk_sheathe(void) {
     void (*sheathe)(uintptr_t, uint32_t, uint32_t) = (void (*)(uintptr_t, uint32_t, uint32_t))game_fn(0x4f5194, w_sheathe, 6);
     if (!sheathe) { fprintf(stderr, "[survey] sheathe: function mismatch\n"); return; }
     for (unsigned i = 0; i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
         if (!eu) continue;
         uint8_t before[8] = {0}, after[8] = {0};
@@ -941,7 +941,7 @@ static void twin_draw(uintptr_t player) {
         lonk_armed=lonk_shield=lonk_bow=draw_reaching=0;
         uintptr_t eu=0;
         for (unsigned i=0;i<stalker_count;i++) if (stalkers[i].actor==surf.owner &&
-            !strcmp(stalkers[i].name,"PouchPlayer")) eu=pouch_eu(surf.owner);
+            is_lonk_name(stalkers[i].name)) eu=pouch_eu(surf.owner);
         if (eu && eu!=pe && eu_link_actor(eu,4)==surf.shield && fuse_key(surf.shield+0x390)==surf.shield_id)
             for (unsigned k=0;k<3;k++) {
                 unsigned link=(unsigned[]){0,3,4}[k];
@@ -951,7 +951,7 @@ static void twin_draw(uintptr_t player) {
     }
     block_shield=block_weapon=1;
     for (unsigned i=0;i<stalker_count;i++) {
-        if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t eu=pouch_eu(stalkers[i].actor);
         if (eu && eu!=pe) {
             block_shield=!twin_usable(eu,pe,2);
@@ -973,7 +973,7 @@ static void twin_draw(uintptr_t player) {
         lonk_bow = 0;
         if (duel_bow && (coop_active || melee_friendly()))
             for (unsigned i=0;i<stalker_count;i++)
-                if (!strcmp(stalkers[i].name,"PouchPlayer"))
+                if (is_lonk_name(stalkers[i].name))
                     lonk_bow=twin_bow_ready(pe,stalkers[i].actor);
         shield = !heavy && !lonk_bow;
         yours = !lonk_bow && (heavy || !strcmp(lonk_arm_kind, "Sword")) && eu_link_actor(pe, 0);
@@ -981,7 +981,7 @@ static void twin_draw(uintptr_t player) {
     if (yours && (coop_active || lonk_kind == LONK_DUEL || lonk_kind == LONK_SPAR)) {
         int available = 0;
         for (unsigned i = 0; i < stalker_count; i++) {
-            if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
+            if (!is_lonk_name(stalkers[i].name)) continue;
             uintptr_t eu = pouch_eu(stalkers[i].actor);
             available = eu && eu != pe && eu_link_actor(eu,0) && eu_link_actor(eu,0)!=eu_link_actor(pe,0);
             break;
@@ -1002,11 +1002,14 @@ static void twin_draw(uintptr_t player) {
     if (draw_reaching && (!clip_on || (draw_reaching == 1) != yours)) draw_reaching = 0;   /* cut short, or you changed your mind: they just switch */
     if (playing && loop < 0.15f) draw_fresh = 1;   /* (the slot shows the last clip's loop for a frame or two) */
     for (unsigned i = 0; i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
         if (!eu || eu==pe) { twin_reset(); continue; }
         /* his bow never stays out without yours: the game draws it on him by itself (he's the pause menu's Link: right after
            you picked up arrows it came out and sat in his left hand 80 s, till you picked up a mushroom; measured) */
+        static uintptr_t bow_owner;
+        int planned_sheath=bow_owner==eu;
+        bow_owner=lonk_bow ? eu : 0;
         if (lonk_bow) {
             draw_reaching = 0;
             if (drawn(eu, 0)) sheathe(eu, 0, 0);
@@ -1017,8 +1020,14 @@ static void twin_draw(uintptr_t player) {
         }
         if (drawn(eu, 3)) {
             static unsigned times; static uint64_t said_at;
-            sheathe(eu, 3, 0); times++;
-            if (body_frame_now - said_at > 120) { lonk_say("[survey] lonk: his bow was out on its own, put away (%u)\n", times); said_at = body_frame_now; }
+            sheathe(eu, 3, 0);
+            if (!planned_sheath) {
+                ++times;
+                if (body_frame_now-said_at>120) {
+                    lonk_say("[survey] lonk: his bow was out on its own, put away (%u)\n",times);
+                    said_at=body_frame_now;
+                }
+            }
         }
         char weapon[64];
         eu_link_name(eu, 0, weapon);

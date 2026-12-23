@@ -118,7 +118,7 @@ static void body_track(uintptr_t player, uintptr_t get_model_fn, uint64_t frame)
     }
     uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))get_model_fn;
     uintptr_t who[2] = {player, 0};
-    for (unsigned i = 0; i < stalker_count; i++) if (!strcmp(stalkers[i].name, "PouchPlayer")) who[1] = stalkers[i].actor;
+    for (unsigned i = 0; i < stalker_count; i++) if (is_lonk_name(stalkers[i].name)) who[1] = stalkers[i].actor;
     for (int w = 0; w < 2; w++) {
         uintptr_t eu = who[w] ? pouch_eu(who[w]) : 0, models[5] = {who[w] ? get_model(who[w]) : 0, 0, 0, 0, 0};
         static const unsigned links[4] = {8, 9, 10, 18};
@@ -780,7 +780,7 @@ static void body_line(int w, const char *who, uintptr_t actor, const float wall_
 }
 static void body_report(uintptr_t player, uint64_t frame) {
     uintptr_t him = 0;
-    for (unsigned i = 0; i < stalker_count; i++) if (!strcmp(stalkers[i].name, "PouchPlayer")) him = stalkers[i].actor;
+    for (unsigned i = 0; i < stalker_count; i++) if (is_lonk_name(stalkers[i].name)) him = stalkers[i].actor;
     char doing[96];
     float rot[9], yface[2] = {0, 1}, hface[2] = {0, 1};
     if (read_mem(player + ACTOR_ROT, rot, sizeof rot)) { float l = hypotf(rot[2], rot[8]); if (l > 0.1f) { yface[0] = rot[2] / l; yface[1] = rot[8] / l; } }

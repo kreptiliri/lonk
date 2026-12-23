@@ -13,6 +13,9 @@
 #define runtime_survey_cancel_user survey_local_cancel_user
 #endif
 #define KEEP __attribute__((section("__DATA,__lonk_keep")))
+#define LONK_ACTOR "zzLonkActor"
+static int is_lonk_name(const char *s) { return s && !strcmp(s,LONK_ACTOR); }
+
 enum { SCENE_SLOT = GAME_ADDR(0x4663f08), FORCE_MATRIX = GAME_ADDR(0x69a18c), ACTOR_POS = GAME_ACTOR_POS, ACTOR_ROT = GAME_ACTOR_ROT };
 static uintptr_t survey_main;
 static void (*survey_force)(void *, const float *, uint32_t);
@@ -372,7 +375,7 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
    requested one (1.2.1 keeps it at +0x20; found by name here so a moved field shows in the log instead of misreading). */
 static int companion_present(void) {
     for (unsigned i = 0; i < stalker_count; ++i)
-        if (!strcmp(stalkers[i].name, "PouchPlayer")) return 1;
+        if (is_lonk_name(stalkers[i].name)) return 1;
     return 0;
 }
 static int stalker_live(unsigned i) {
@@ -399,7 +402,7 @@ static uintptr_t spawn_find_actor(unsigned *at) {
 static const float *spawn_where;   /* set: the next spawn goes exactly there instead of relative to the player */
 static void spawn_request(const char *tag, const char *name, const float *off, uint64_t frame, uintptr_t player) {
     if (spawn_left) return;
-    if (spawn_body && !strcmp(name, "PouchPlayer")) {
+    if (spawn_body && is_lonk_name(name)) {
         if (companion_present()) { lonk_respawn_left = 0; return; }
         /* Keep retry armed across unavailable managers and rejected requests.
            The shared watch prevents submission while creation is in flight. */
@@ -440,7 +443,7 @@ static void spawn_watch(uint64_t frame) {
     unsigned at = 0;
     uintptr_t actor = spawn_find_actor(&at);
     float xyz[3];
-    int companion = spawn_body && !strcmp(spawn_name, "PouchPlayer");
+    int companion = spawn_body && is_lonk_name(spawn_name);
     uint32_t id;
     if (actor && read_mem(actor + ACTOR_POS, xyz, sizeof xyz) && valid_xyz(xyz) &&
         read_mem(actor + 0x10, &id, sizeof id) && id) {

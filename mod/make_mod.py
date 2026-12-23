@@ -1,19 +1,9 @@
 #!/usr/bin/env python3
-"""Builds Lonk's RomFS mod from your own game files: his animations, arrow pool and combat effects.
+"""Build Lonk's companion actor and animations from your own v143 RomFS.
 
-The inventory Link (PouchPlayer) has one full-body animation command, the pause menu's PauseMenuWait. Its tree starts
-with a selector on the ASB blackboard int "HoldAnimationType" (the weapon he holds in the menu): 1 to 5 go to the weapon
-poses, anything else to the plain idle. This mod points cases 1 to 5 at five of the menu's weapon-equip clips, renamed
-to Link's walk, run, sprint, the cooking "great meal" celebration (his party) and his fall; the patch sets the int every
-frame (the game writes it too). His emotes are PouchPlayer's second full-body command, UseItem: a selector on the
-blackboard string "UseItem" picks one of eight. And a bone blender over all of PauseMenuWait keeps the clips from
-carrying him around (below). Adding new commands or nodes to the ASB crashes the game, so it only reuses what's there.
-(Side effect: with the mod installed, the inventory Link walks, runs, sprints, celebrates or falls when you hold a
-weapon in the menu.)
-
-The builder reads the v143 RomFS prepared by MacNativeGames (romfs.bin + index.json). It edits the animation
-tree with dt-12345's ASB tool, adds the Player blur references to PouchPlayer, extends PauseMenuPlayer's ELink
-calls and updates the resource size table. It writes a TOTK_ROMFS_MODS folder and generates its manifest.
+The companion has a private copy of the inventory actor, shooter and animation tree.
+The stock menu keeps its original resources. Both actors use PauseMenuPlayer's
+extended ELink and SLink tables. Use an empty output directory.
 
 usage: make_mod.py <MacNativeGames checkout> <extracted/v143/romfs folder> <dt-12345/asb checkout> <output mod folder>
 needs: pip install zstandard mmh3
@@ -24,10 +14,31 @@ import subprocess
 import sys
 import zlib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import zstandard
 
 ASB = 'AS/PouchPlayer.root.asb.zs'
+ALIAS = 'zzLonkActor'
+PACK = 'Pack/Actor/PouchPlayer.pack.zs'
+BAEV = 'AnimationEvent/AsNode/PouchPlayer.root.baev.zs'
+ACTOR = 'Actor/PouchPlayer.engine__actor__ActorParam.bgyml'
+SHOOTER = 'Component/ShooterParam/PouchPlayer.game__component__ShooterParam.bgyml'
+ELINK = 'ELink2/elink2.Product.140.belnk.zs'
+SLINK = 'SLink2/slink2.Product.140.bslnk.zs'
+SIZES = 'System/Resource/ResourceSizeTable.Product.143.Nin_NX_NVN.rsizetable.zs'
+ACTOR_INFO = 'RSDB/ActorInfo.Product.143.rstbl.byml.zs'
+GAME_INFO = 'RSDB/GameActorInfo.Product.143.rstbl.byml.zs'
+
+
+def alias(path):
+    return path.replace('PouchPlayer', ALIAS)
+
+
+def align32(size):
+    return (size + 31) & ~31
+
+
 ROOT = 205   # PauseMenuWait's first node: the HoldAnimationType selector
 # HoldAnimationType -> (the weapon-equip clip whose node gets reused, what it plays now). Only reachable from the root's
 # cases 1 to 5, never from the plain idle.
@@ -148,6 +159,11 @@ def reached(doc):
 
 def romfs_reader(folder):
     index = {f['path']: (f['offset'], f['size']) for f in json.loads((folder / 'index.json').read_text())['files']}
+    added = {alias(p).casefold() for p in (ASB, PACK, BAEV)}
+    new_keys = {zlib.crc32(alias(p).removesuffix('.zs').encode()) for p in (ASB, PACK, BAEV, ACTOR, SHOOTER)}
+    for path in index:
+        if path.casefold() in added or zlib.crc32(path.removesuffix('.zs').encode()) in new_keys:
+            raise ValueError(f'companion resource conflicts with {path}')
     data = open(folder / 'romfs.bin', 'rb')
 
     def read(path):
@@ -221,6 +237,10 @@ def blur_refs(actor, param):
     keys, values = strings(kt), strings(st)
     components = struct.unpack_from('<I', actor, root + 16)[0]
     refs = {keys[k & 0xffffff]: values[v] for k, v in struct.iter_unpack('<II', actor[components+4:])}
+    for key, path in ((b'ASRef', ASB[:-3]), (b'ShooterRef', SHOOTER)):
+        if refs[key] != b'?' + path.encode():
+            raise ValueError(f'unexpected donor reference {key}')
+        refs[key] = b'?' + alias(path).encode()
     refs[b'SwordBlurRef'] = b'?' + param.encode()
     refs[b'EffectBlur'] = b'?Effect/Blur/Player.wbr'
     category = values[struct.unpack_from('<I', actor, root + 8)[0]]
@@ -236,16 +256,13 @@ def blur_refs(actor, param):
     return bytes(out)
 
 
-def actor_pack(read, dictionaries, out):
+def actor_pack(read, dictionary):
     """Allow several of his shots in flight. Keep the menu scene for idle arrows."""
-    path = 'Pack/Actor/PouchPlayer.pack.zs'
-    dictionary = zstandard.ZstdCompressionDict(dictionaries['pack.zsdic'])
-    pack = zstandard.ZstdDecompressor(dict_data=dictionary).decompress(read(path), max_output_size=1 << 26)
+    pack = zstandard.ZstdDecompressor(dict_data=dictionary).decompress(read(PACK), max_output_size=1 << 26)
     if zlib.crc32(pack) != 0x90293d11:
         raise ValueError('unexpected v143 PouchPlayer pack')
     files = sarc(pack)
-    shooter = 'Component/ShooterParam/PouchPlayer.game__component__ShooterParam.bgyml'
-    params = files[shooter]
+    params = files.pop(SHOOTER)
     # Preserve all other shooter settings.
     def word(offset):
         return struct.unpack_from('<I', params, offset)[0]
@@ -271,24 +288,17 @@ def actor_pack(read, dictionaries, out):
         if word(offset) != 1:
             raise ValueError('unexpected arrow pool size')
         struct.pack_into('<I', edited, offset, 6)
-    files[shooter] = edited
-    actor = 'Actor/PouchPlayer.engine__actor__ActorParam.bgyml'
+    files[alias(SHOOTER)] = edited
     param = 'Component/SwordBlurParam/Player.game__component__SwordBlurParam.bgyml'
     player = zstandard.ZstdDecompressor(dict_data=dictionary).decompress(
         read('Pack/Actor/Player.pack.zs'), max_output_size=1 << 26)
     files[param] = sarc(player)[param]
-    original_size = len(files[actor])
-    files[actor] = blur_refs(files[actor], param)
+    donor = files.pop(ACTOR)
+    files[alias(ACTOR)] = blur_refs(donor, param)
     rebuilt = pack_actor(files)
     if sarc(rebuilt) != files:
         raise ValueError('actor pack round trip failed')
-    target = out / path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(zstandard.ZstdCompressor(level=16, dict_data=dictionary).compress(rebuilt))
-    # Preserve the original pack overhead. Round the actor's growth up to 32 bytes.
-    growth = len(files[actor]) - original_size
-    return {path[:-3]: (123136, 384 + ((len(rebuilt) + 31) & ~31)),
-            actor: (8520, 8520 + ((growth + 31) & ~31))}
+    return rebuilt, len(files[alias(ACTOR)]) - len(donor)
 
 
 def combat_effects(blob):
@@ -353,49 +363,192 @@ def combat_effects(blob):
     return bytes(edited)
 
 
-def write_effects(read, zs, out, allocations):
-    path = 'ELink2/elink2.Product.140.belnk.zs'
-    original = zstandard.ZstdDecompressor(dict_data=zs).decompress(read(path), max_output_size=1 << 24)
-    edited = combat_effects(original)
-    # The loader allocates from the uncompressed size table before creating
-    # any ELink users. Keep its original overhead and 32-byte alignment.
-    sizes = 'System/Resource/ResourceSizeTable.Product.143.Nin_NX_NVN.rsizetable.zs'
-    table = bytearray(zstandard.ZstdDecompressor().decompress(read(sizes), max_output_size=1 << 25))
-    if table[:10] != b'RESTBL\x01\x00\x00\x00':
-        raise ValueError('unexpected resource table format')
-    count = struct.unpack_from('<I', table, 14)[0]
-    allocations[path[:-3]] = ((len(original) + 0x11f) & ~31, (len(edited) + 0x11f) & ~31)
-    pending = {zlib.crc32(name.encode()): sizes for name, sizes in allocations.items()}
-    for at in range(22, 22 + count * 8, 8):
-        key, size = struct.unpack_from('<II', table, at)
-        if key in pending:
-            old, new = pending.pop(key)
-            if size != old or new < old:
-                raise ValueError(f'unexpected resource allocation {key:#x}')
-            struct.pack_into('<I', table, at + 4, new)
-    if pending:
-        raise ValueError('missing resource allocation')
-    for name, data, dictionary in ((path, edited, zs), (sizes, table, None)):
-        (out / name).parent.mkdir(parents=True, exist_ok=True)
-        (out / name).write_bytes(zstandard.ZstdCompressor(level=16, dict_data=dictionary).compress(data))
+def combat_sounds(blob):
+    """Append direct sounds without changing selectors or the order of tied keys."""
+    if (struct.unpack_from('<4sII', blob) != (b'XLNK', 0x812364, 0x21)
+            or zlib.crc32(blob) != 0x0b01d574):
+        raise ValueError('unexpected v143 SLink table')
+
+    def u64(at):
+        return struct.unpack_from('<Q', blob, at)[0]
+
+    def string(offset):
+        start = pool + offset
+        return blob[start:blob.index(b'\0', start)]
+
+    def key(call):
+        return string(struct.unpack_from('<Q', call)[0])
+
+    count, pool = u64(0x48), u64(0x58)
+    hashes = struct.unpack_from(f'<{count}I', blob, 0x60)
+    pointers = 0x60 + count * 4
+    users = struct.unpack_from(f'<{count}Q', blob, pointers)
+    target = users[hashes.index(zlib.crc32(b'PauseMenuPlayer'))]
+    # No local properties, ten user parameters. Keep the original index
+    # permutation as the input to the stable sort (six duplicate names).
+    index = target + 56 + 40
+    order = list(struct.unpack_from('<650H', blob, index))
+    start = index + 2 * len(order)
+    end = start + 48 * len(order)
+    keys = [key(blob[i:i+48]) for i in range(start, end, 48)]
+    sources = (
+        (0xad564, 'GuardJust', 'Shield_JustGird'),
+        (0xadd44, 'ガード', 'DummyBlank'),
+        (0xae734, 'ガード(矢)_00', 'Guard_00'),
+        (0x4ccbd0, 'Swim_Start', 'Pl_Water_Swim_Start_00'),
+        (0x4cc840, 'ComeHere', 'Player_CallHorseFingerWhistleShort'),
+        (0x4d94d0, 'SurfBrake_01', 'Pl_SurfFast_Low00'),
+        (0x4d4a90, 'SurfJumpAttack', 'Pl_SurfJumpAttack00'),
+        (0x4d95c0, 'SurfLand_Shield_Metal', 'Fol_Obj_Land_Small_Metal_00'),
+        (0x4d95f0, 'SurfLand_Shield_Wood', 'Fol_Mt_Land_Middle_WoodThin_02'),
+        (0x4d9620, 'SurfLand_Shield_Stone', 'Fol_Mt_Land_Small_Soil_00'),
+    )
+    blocks, leaves = bytearray(), bytearray()
+    assets, insert = 0x5628, u64(0x18)
+    tail = b'Guard_Metal_Metal_00\0'.ljust(24, b'\0')
+    for j, (at, name, runtime) in enumerate(sources):
+        leaf = bytearray(blob[at:at+48])
+        block = assets + u64(at + 32)
+        mask = u64(block)
+        words = iter(struct.unpack_from(f'<{mask.bit_count()}I', blob, block + 8))
+        params = {bit: next(words) for bit in range(64) if mask & (1 << bit)}
+        if (key(leaf) != name.encode() or key(leaf) in keys or struct.unpack_from('<I', leaf, 8)[0] >= 0xffff
+                or struct.unpack_from('<I', leaf, 24)[0] != zlib.crc32(key(leaf))
+                or params[1] >> 24 != 1 or string(params[1] & 0xffffff) != runtime.encode()):
+            raise ValueError(f'unexpected sound leaf {name}')
+        # The menu user lacks the material and speed properties required by
+        # these two sources. Pin the clang and the scrape's volume/pitch.
+        if name in ('ガード', 'SurfBrake_01'):
+            if name == 'ガード':
+                del params[22]
+                mask &= ~(1 << 22)
+                params[1] = 0x01000000 | (len(blob) - pool)
+            else:
+                params[3], params[4] = 0x1b, 4
+            struct.pack_into('<Q', leaf, 32, insert + len(blocks) - assets)
+            blocks.extend(struct.pack(f'<Q{len(params)}I', mask, *params.values()))
+        struct.pack_into('<H', leaf, 8, 488 + j)
+        struct.pack_into('<i', leaf, 16, -1)
+        struct.pack_into('<Q', leaf, 40, 0xffffffff)
+        leaves.extend(leaf)
+        order.append(len(keys))
+        keys.append(key(leaf))
+
+    order.sort(key=keys.__getitem__)
+    lookup = struct.pack(f'<{len(order)}H', *order)
+    edited = bytearray(blob[:insert] + blocks + blob[insert:index] + lookup +
+                       blob[start:end] + leaves + blob[end:] + tail)
+    shift = len(blocks)
+    delta = len(lookup) + len(leaves) - (start - index)
+    for i, user in enumerate(users):
+        struct.pack_into('<Q', edited, pointers + 8*i, user + shift + (delta if user > target else 0))
+    for at in (0x18, 0x20, 0x40, 0x50, 0x58):
+        struct.pack_into('<Q', edited, at, u64(at) + shift + (delta if at >= 0x50 else 0))
+    struct.pack_into('<I', edited, 4, len(edited))
+    struct.pack_into('<II', edited, 0x0c, 0x1ad72, 0x403c)
+    struct.pack_into('<II', edited, target + shift + 8, 660, 498)
+    struct.pack_into('<Q', edited, target + shift + 0x30, u64(target + 0x30) + delta)
+    return bytes(edited)
 
 
-def main():
-    if len(sys.argv) != 5:
-        sys.exit(__doc__)
-    mng, romfs, asb_tool, out = (Path(a).resolve() for a in sys.argv[1:])
-    read = romfs_reader(romfs)
-    dictionaries = sarc(zstandard.ZstdDecompressor().decompress(read('Pack/ZsDic.pack.zs'), max_output_size=1 << 26))
-    zs = zstandard.ZstdCompressionDict(dictionaries['zs.zsdic'])
-    original = zstandard.ZstdDecompressor(dict_data=zs).decompress(read(ASB), max_output_size=1 << 24)
+def clone_row(blob, path):
+    """Append the last-sorting alias to a v143 BYML string table and root array.
 
-    sys.path.insert(0, str(asb_tool))
-    from asb import ASB as AsbFile   # dt-12345/asb
-    tree = AsbFile.from_binary(original)
-    work = out.parent / (out.name + '.work')
-    work.mkdir(parents=True, exist_ok=True)
-    tree.to_json(str(work) + '/')
-    doc = json.loads((work / 'PouchPlayer.root.json').read_text('utf-8'))
+    The extra string and its offset shift the pre-root u64 pool by 16 bytes.
+    The array gains a padded type and a pointer, shifting nested nodes by 24.
+    All original string indices and shared container identities stay valid.
+    """
+    def word(at):
+        return struct.unpack_from('<I', blob, at)[0]
+
+    crc, row_size = {ACTOR_INFO: (0xcbba1eef, 164), GAME_INFO: (0x11d02b24, 20)}[path]
+    if blob[:4] != b'YB\x07\0' or zlib.crc32(blob) != crc:
+        raise ValueError(f'unexpected v143 {path}')
+    strings, root = word(8), word(12)
+    count, rows = word(strings) >> 8, word(root) >> 8
+    offsets = struct.unpack_from(f'<{count+1}I', blob, strings+4)
+    end = strings + offsets[-1]
+    name = ALIAS.encode() + b'\0'
+    if (blob[strings] != 0xc2 or blob[root] != 0xc0 or rows != 15376 or len(name) != 12
+            or name <= blob[strings+offsets[-2]:end]):
+        raise ValueError('expected an append-only actor alias')
+    pointers = root + 4 + rows
+    tail = pointers + 4 * rows
+    edited = bytearray(blob[:strings])
+    edited.extend(struct.pack('<I', word(strings) + 256))
+    edited.extend(struct.pack(f'<{count+2}I', *(v + 4 for v in offsets), offsets[-1] + 16))
+    edited.extend(blob[strings+offsets[0]:end] + name + blob[end:root])
+    edited.extend(struct.pack('<I', word(root) + 256))
+    edited.extend(blob[root+4:pointers] + b'\xc1\0\0\0')
+    edited.extend(blob[pointers:tail] + struct.pack('<I', len(blob) + 24) + blob[tail:])
+    struct.pack_into('<I', edited, 12, root + 16)
+
+    # Walk the original graph. Only typed pointers move; a scalar can have
+    # exactly the same bits as a valid address.
+    seen, pending = set(), [root]
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        n = word(node) >> 8
+        if blob[node] == 0xc0:
+            base = node + 4 + ((n + 3) & ~3)
+            fields = ((blob[node+4+i], base + 4*i) for i in range(n))
+        else:
+            fields = ((blob[node+7+8*i], node+8+8*i) for i in range(n))
+        for kind, at in fields:
+            ptr = word(at)
+            if kind in (0xc0, 0xc1):
+                if ptr < tail or blob[ptr] != kind:
+                    raise ValueError('unexpected RSDB container')
+                pending.append(ptr)
+                ptr += 24
+            elif kind == 0xd5:
+                if not end <= ptr <= root - 8 or ptr % 8:
+                    raise ValueError('unexpected RSDB uint64')
+                ptr += 16
+            else:
+                continue
+            struct.pack_into('<I', edited, at + (20 if node == root else 24), ptr)
+
+    donor = word(pointers + 4 * 11265)
+    field = donor + row_size - 4
+    index = word(field)
+    if (blob[donor] != 0xc1 or 4 + 8 * (word(donor) >> 8) != row_size or blob[field-1] != 0xa0
+            or blob[strings+offsets[index]:strings+offsets[index+1]] != b'PouchPlayer\0'):
+        raise ValueError('unexpected RSDB donor')
+    edited.extend(edited[donor+24:field+24] + struct.pack('<I', count))
+    return bytes(edited)
+
+
+def resource_sizes(table, additions, replacements):
+    """Merge one sorted hash array, preserving the named collision section."""
+    if (table[:10] != b'RESTBL\x01\0\0\0' or zlib.crc32(table) != 0xb31555fa
+            or struct.unpack_from('<3I', table, 10) != (160, 379283, 32)):
+        raise ValueError('unexpected v143 resource table')
+    tail = table[-32*164:]
+    named = {zlib.crc32(tail[i:i+160].split(b'\0')[0]) for i in range(0, len(tail), 164)}
+    pairs = dict(struct.iter_unpack('<II', table[22:-len(tail)]))
+    seen = set()
+    for name in [*additions, *replacements]:
+        key = zlib.crc32(name.encode())
+        if key in seen or key in named:
+            raise ValueError(f'CRC collision for {name}')
+        seen.add(key)
+        old, new = (None, additions[name]) if name in additions else replacements[name]
+        if pairs.get(key) != old or (old and new < old):
+            raise ValueError(f'unexpected resource allocation for {name}')
+        pairs[key] = new
+    result = bytearray(table[:22])
+    struct.pack_into('<I', result, 14, len(pairs))
+    for key in sorted(pairs):
+        result.extend(struct.pack('<II', key, pairs[key]))
+    return result + tail
+
+
+def companion_graph(doc):
+    """Repurpose only the companion's copy of the inventory animation tree."""
     nodes = {node['Node Index']: node for node in doc['Nodes']}
     root = nodes.get(ROOT, {})
     entries = {c.get('Condition'): c for c in root.get('Body', {}).get('Child Nodes', [])}
@@ -823,7 +976,6 @@ def main():
         nodes[i]['Body'] = dict(nodes[266]['Body'], Animation=clip)
         t = 3051 + i - 343
         squat['Body']['Child Nodes'].insert(-1, {'Condition Min': t - .5, 'Condition Max': t + .5, 'Node Index': i})
-    # every clip his tree names must be one of Link's (a missing one plays nothing: he freezes in his last pose)
     # Share identical event payloads before reusing their indices. Keep each
     # command's event timing and the original node count.
     shared = ((33, 131, 135, 137), (111, 125), (126, 127), (129, 130, 134, 136),
@@ -843,23 +995,66 @@ def main():
         nodes[i]['Body'] = dict(nodes[266]['Body'], Animation='Shield_Board_' + suffix)
         squat['Body']['Child Nodes'].insert(-1, {'Condition Min': t - .5, 'Condition Max': t + .5, 'Node Index': i})
 
-    anims = b''.join(zstandard.ZstdDecompressor(dict_data=zs).decompress(read(f'Model/{f}.anim.bfres.zs'), max_output_size=1 << 28)
-                     for f in ('Player_Animation', 'Player_Demo_Animation'))
+    return doc
+
+
+def main():
+    if len(sys.argv) != 5:
+        sys.exit(__doc__)
+    mng, romfs, asb_tool, out = (Path(a).resolve() for a in sys.argv[1:])
+    if out.exists() and any(out.iterdir()):
+        sys.exit('use an empty output directory')
+    read = romfs_reader(romfs)
+    dictionaries = sarc(zstandard.ZstdDecompressor().decompress(read('Pack/ZsDic.pack.zs'), max_output_size=1 << 26))
+    zs = zstandard.ZstdCompressionDict(dictionaries['zs.zsdic'])
+    pack_dict = zstandard.ZstdCompressionDict(dictionaries['pack.zsdic'])
+
+    def raw(path):
+        return zstandard.ZstdDecompressor(dict_data=zs).decompress(read(path), max_output_size=1 << 28)
+
+    sys.path.insert(0, str(asb_tool))
+    from asb import ASB as AsbFile   # dt-12345/asb
+    original = raw(ASB)
+    if zlib.crc32(original) != 0x1c2389f0 or zlib.crc32(raw(BAEV)) != 0x417be4b3:
+        raise ValueError('unexpected v143 inventory animations')
+    doc = companion_graph(AsbFile.from_binary(original).asdict())
+    doc['Metadata']['Filename'] = ALIAS + '.root'
+    # String defaults at offset zero used to resolve to the donor filename.
+    for i in (0, 202, 220, 230, 259, 290, 319):
+        doc['Nodes'][i]['Body']['Parameter']['Default Value'] = 'PouchPlayer.root'
+    anims = b''.join(raw(f'Model/{f}.anim.bfres.zs') for f in ('Player_Animation', 'Player_Demo_Animation'))
     missing = sorted({n['Body']['Animation'] for n in doc['Nodes'] if n.get('Node Type') == 'SkeletalAnimation' and
                       n['Body'].get('Animation') and b'\0' + n['Body']['Animation'].encode() + b'\0' not in anims})
     if missing:
         sys.exit(f'clips that aren\'t Link\'s: {missing}')
-    AsbFile.from_dict(doc).to_binary(str(work) + '/')
-    edited = (work / 'PouchPlayer.root.asb').read_bytes()
+    out.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out) as work:
+        AsbFile.from_dict(doc).to_binary(work)
+        edited = (Path(work) / (ALIAS + '.root.asb')).read_bytes()
 
-    allocations = actor_pack(read, dictionaries, out)
-    # v143 charges an aligned ASB plus a fixed header and per-node workspace.
-    workspace = ((len(edited) + 31) & ~31) + 40 * len(doc['Nodes']) + 552
-    allocations[ASB[:-3]] = (66088, max(66088, workspace))
-    write_effects(read, zs, out, allocations)
-    target = out / ASB
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(zstandard.ZstdCompressor(level=16, dict_data=zs).compress(edited))
+    pack, growth = actor_pack(read, pack_dict)
+    payloads = {alias(ASB): edited, alias(PACK): pack,
+                ACTOR_INFO: clone_row(raw(ACTOR_INFO), ACTOR_INFO),
+                GAME_INFO: clone_row(raw(GAME_INFO), GAME_INFO),
+                ELINK: combat_effects(raw(ELINK)), SLINK: combat_sounds(raw(SLINK))}
+    # Keep the donor BAEV and shooter budgets. The ASB needs per-node workspace.
+    additions = {alias(ASB)[:-3]: align32(len(edited)) + 40 * len(doc['Nodes']) + 552,
+                 alias(PACK)[:-3]: align32(len(pack)) + 384, alias(BAEV)[:-3]: 8576,
+                 alias(ACTOR): 8520 + align32(growth), alias(SHOOTER): 5688}
+    budgets = {ACTOR_INFO: 4048544, GAME_INFO: 1013056, ELINK: 3056320, SLINK: 8463488}
+    replacements = {path[:-3]: (old, align32(len(payloads[path])) + 256) for path, old in budgets.items()}
+    table = zstandard.ZstdDecompressor().decompress(read(SIZES), max_output_size=1 << 25)
+    payloads[SIZES] = resource_sizes(table, additions, replacements)
+    frames = {alias(BAEV): read(BAEV)}
+    for path, data in payloads.items():
+        dictionary = None if path == SIZES else pack_dict if path == alias(PACK) else zs
+        frames[path] = zstandard.ZstdCompressor(level=16, dict_data=dictionary).compress(data)
+    if len({zlib.crc32(p.encode()) for p in frames}) != 8:
+        raise ValueError('duplicate manifest path or CRC')
+    for name, frame in frames.items():
+        target = out / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(frame)
     subprocess.run([sys.executable, str(mng / 'games/totk/scripts/make_mod_manifest.py'), str(out), '--romfs', str(romfs),
                     '--version', 'v143'], check=True)
     print(f'mod written to {out}: start the game with TOTK_ROMFS_MODS={out}')

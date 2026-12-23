@@ -252,7 +252,7 @@ static void peek_run(uintptr_t player) {
         n -= 2;
     }
     uintptr_t pouch = 0, addr = 0;
-    for (unsigned i = 0; i < stalker_count; i++) if (!strcmp(stalkers[i].name, "PouchPlayer")) pouch = stalkers[i].actor;
+    for (unsigned i = 0; i < stalker_count; i++) if (is_lonk_name(stalkers[i].name)) pouch = stalkers[i].actor;
     if (obs_peek(n, tok, player, pouch)) return;
     if (n == 1 && !strcmp(tok[0], "euscan")) { eu_scan(pouch ? pouch_eu(pouch) : 0); return; }
     if (n == 2 && !strcmp(tok[0], "aread")) {   /* read-only: what one actor points at (and one pointer deeper) */
@@ -644,7 +644,7 @@ static int anim_command(uintptr_t actor, const char *name, int slot) {
 static int pouch_anim(const char *name, int slot) {
     int started = 0;
     for (unsigned i = 0; i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t actor = stalkers[i].actor;
         anim_log("pouch before", actor);
         int ok = anim_command(actor, name, slot);
@@ -904,7 +904,7 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
         edge.frame+1==frame && edge.teleports==lonk_teleports && lonk_pose<0 &&
         !lonk_armed && !lonk_shield && !lonk_bow && dry_weight==1) gait=glide_target;
     for (unsigned i = 0; i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t actor = stalkers[i].actor, as = anim_state(actor), bb = as ? read_ptr(as + 0x40) : 0, vt = bb ? read_ptr(bb) : 0;
         uintptr_t set_int = vt ? read_ptr(vt + 0x30) : 0, set_float = vt ? read_ptr(vt + 0x38) : 0, set_bool = vt ? read_ptr(vt + 0x40) : 0;
         uintptr_t set_string = vt ? read_ptr(vt + 0x28) : 0;   /* the menu's node sets "Arrow" through it */

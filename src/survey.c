@@ -428,8 +428,14 @@ int runtime_survey_command(const char *line) {
         }
         unsigned active=0;
         for (unsigned i=0;i<S_COUNT;i++) active+=!!sfx.slots[i].left;
-        lonk_say("[survey] lonk: sfx %s active=%u starts=%u positions=%u stops=%u ended=%u\n",
-                 sfx.mute ? "off" : "on",active,sfx.starts,sfx.positions,sfx.stops,sfx.ended);
+        lonk_say("[survey] lonk: sfx %s active=%u starts=%u positions=%u stops=%u ended=%u id=%u calls=%u bank_mask=%u\n",
+                 sfx.mute ? "off" : "on",active,sfx.starts,sfx.positions,sfx.stops,sfx.ended,
+                 sfx_ext.active,sfx_ext.calls,sfx_ext.bank_mask);
+        if (!strcmp(word,"status")) for (unsigned i=0;i<S_END-S_JUST;i++) {
+            SoundStats *st=&sfx_ext.stats[i];
+            lonk_say("[survey] sfx: id=%u req=%u starts=%u stops=%u busy=%u bank=%u\n",
+                     sound_specs[i].id,st->req,st->starts,st->stops,st->busy,st->bank);
+        }
         pthread_mutex_unlock(&survey_lock);
         return 1;
     }
@@ -514,7 +520,7 @@ int runtime_survey_command(const char *line) {
     if (!kind && start_mood >= 0) {
         pthread_mutex_lock(&survey_lock);
         int busy = !survey_enabled || request.kind || hold_left || spawn_left, there = 0;
-        for (unsigned i = 0; i < stalker_count; i++) if (!strcmp(stalkers[i].name, "PouchPlayer")) there = 1;
+        for (unsigned i = 0; i < stalker_count; i++) if (is_lonk_name(stalkers[i].name)) there = 1;
 #if defined(TOTK_GAME_V143)
         if (start_mood==LONK_DUEL && (rv.phase || rv.cooldown)) busy=1;
         if (!busy) {
@@ -525,7 +531,7 @@ int runtime_survey_command(const char *line) {
         if (!busy) {
             /* (his body only once: started again, a second one stood inside him, and came out of him in a jump, seen) */
             if (!there) {
-                request.kind = 3; strcpy(request.tag, "lonk"); strcpy(request.name, "PouchPlayer");
+                request.kind = 3; strcpy(request.tag, "lonk"); strcpy(request.name, LONK_ACTOR);
                 request.off[0] = 4; request.off[1] = 0; request.off[2] = 0;
             }
             stalk_left = 216000000; stalk_stop = 1.5f;
@@ -577,6 +583,10 @@ int runtime_survey_command(const char *line) {
     }
 #endif
     if (!kind) { fprintf(stderr, "[survey] rejected: expected pos <tag>, move <tag> X Y Z <1..600 frames> or spawn <tag> <ActorName>\n"); return 1; }
+    if (kind==3 && strcmp(tag,"prop") && !strcmp(name,"PouchPlayer")) {
+        fprintf(stderr,"[survey] rejected: reserved inventory actor\n");
+        return 1;
+    }
     for (const char *p = tag; *p; ++p) if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-') {
         fprintf(stderr, "[survey] rejected: invalid tag\n"); return 1;
     }
@@ -687,7 +697,7 @@ static void duel_target(uintptr_t player, uint64_t frame) {
     uintptr_t him = 0;
     if (!rival_quiet() && player && stalk_left && lonk_kind == LONK_DUEL && lonk_anchored && survey_force && melee_life(player) > 0)
         for (unsigned i = 0; i < stalker_count; i++)
-            if (!strcmp(stalkers[i].name, "PouchPlayer")) him = stalkers[i].actor;
+            if (is_lonk_name(stalkers[i].name)) him = stalkers[i].actor;
     float pos[3];
     int active = him && him != player && read_mem(him + ACTOR_POS, pos, sizeof pos) && valid_xyz(pos);
     if (!active && !duel_watch && !duel_link.actor) return;
@@ -785,7 +795,7 @@ static int companion_permission(uintptr_t player) {
     if (!slot || !read_mem(slot + 0x1ec, &clock, sizeof clock)) clock = -1;
     int owned = 1, seen = 0;
     for (unsigned i = 0; i < stalker_count; ++i) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t body = stalkers[i].actor;
         if (seen++ || !model || body == player || !stalker_live(i)) { owned = 0; break; }
         uintptr_t bm = model(body), bas = anim_state(body);
@@ -815,7 +825,7 @@ void runtime_survey_tick(uint64_t frame) {
     int running=companion_permission(actor), resumed=resume_world;
     /* A pending creation can acquire its model on a stopped world clock.
        Only discover and mask it here. No equip or gameplay until resume. */
-    if (!running && spawn_left && spawn_body && !strcmp(spawn_name,"PouchPlayer") && spawn_find_actor(&(unsigned){0}))
+    if (!running && spawn_left && spawn_body && is_lonk_name(spawn_name) && spawn_find_actor(&(unsigned){0}))
         spawn_watch(frame);
     gear_frame=frame;
     if (!nock.arrow && (arrow_fuse.watcher || arrow_fuse.arrow)) arrow_cancel(frame,0);
@@ -877,7 +887,7 @@ void runtime_survey_tick(uint64_t frame) {
             float off[3] = {4, 0, 0};
             lonk_say("[survey] lonk: he's back\n");
             spawn_body = 1; lonk_anchored = 0;
-            spawn_request("lonk", "PouchPlayer", off, frame, actor);
+            spawn_request("lonk", LONK_ACTOR, off, frame, actor);
         }
     }
 #if defined(TOTK_GAME_V143)
@@ -919,7 +929,7 @@ void runtime_survey_tick(uint64_t frame) {
         if (gm && stalker_count) {
             uintptr_t him_ = 0;
             for (unsigned i = 0; i < stalker_count; i++)
-                if (!strcmp(stalkers[i].name, "PouchPlayer")) him_ = stalkers[i].actor;
+                if (is_lonk_name(stalkers[i].name)) him_ = stalkers[i].actor;
             foot_ik(him_, frame, lonk_pose >= 0);
             board_place(actor,him_,frame);
             if (shake_on) shake_step(actor, him_, frame, gait_names[lonk_gait < 0 ? 0 : lonk_gait]);

@@ -201,7 +201,7 @@ static uintptr_t arrow_selection(uintptr_t player, char name[64]) {
     char item[64];
     uintptr_t components = part ? read_ptr(part + 0x228) : 0;
     if (!components || !read_ptr(components + 0x120) || !actor_name_at(part, item) ||
-        !strncmp(item, "Enemy_", 6) || !strncmp(item, "Player", 6) || !strcmp(item, "PouchPlayer")) return 0;
+        !strncmp(item, "Enemy_", 6) || !strncmp(item, "Player", 6) || !strcmp(item, "PouchPlayer") || is_lonk_name(item)) return 0;
     snprintf(name, 64, "%s", item);
     return slot;
 }
@@ -375,7 +375,7 @@ static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
     if (!drawing) { arrow_cancel(frame,1); return; }
     uintptr_t him=0,shooter,source;
     for (unsigned i=0;i<stalker_count;i++)
-        if (!strcmp(stalkers[i].name,"PouchPlayer")) him=stalkers[i].actor;
+        if (is_lonk_name(stalkers[i].name)) him=stalkers[i].actor;
     if (!him || him==player) return;
     unsigned count,n;
     uintptr_t pool=arrow_pool(him,&shooter,&count),other=arrow_pool(player,&source,&n);
@@ -449,7 +449,7 @@ static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
 
     uintptr_t him = 0, source;
     for (unsigned i = 0; i < stalker_count; i++)
-        if (!strcmp(stalkers[i].name, "PouchPlayer")) him = stalkers[i].actor;
+        if (is_lonk_name(stalkers[i].name)) him = stalkers[i].actor;
     if (!him || him == player) return;
     unsigned n;
     uintptr_t pool = arrow_pool(player, &source, &n);
@@ -538,6 +538,24 @@ static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
 }
 
 static int coop_release(const float *start, float *aim);
+/* v143 BowParam.BaseAttack per projectile. Resolve the equipped copy at
+   release so a swap cannot inherit a previous arrow's fuse or modifiers. */
+static int bow_base_attack(const char *name) {
+    static const unsigned char power[] = {
+        [1]=5,[2]=14,[3]=12,[4]=4,[6]=14,[9]=10,[11]=25,[13]=15,[14]=20,[15]=25,
+        [16]=8,[17]=14,[26]=20,[27]=24,[28]=28,[29]=10,[30]=36,[32]=32,[33]=50,
+        [35]=26,[36]=38,[38]=4,[40]=14,[72]=30,[101]=30,[104]=5,[105]=11,[106]=24,
+        [107]=4,[116]=9,[128]=26,[129]=28,[166]=25
+    };
+    if (!name || strncmp(name,"Weapon_Bow_",11) || strlen(name)!=14) return 0;
+    unsigned index=0;
+    for (int i=11;i<14;i++) {
+        if (name[i]<'0' || name[i]>'9') return 0;
+        index=index*10+name[i]-'0';
+    }
+    return index<sizeof power ? power[index] : 0;
+}
+
 static int rival_aim(float v[3], const float start[3], const float target[3], int allowed) {
     if (!allowed) return 0;
     float d = arrow_distance(start,target);
@@ -602,7 +620,7 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
     uintptr_t him = 0, shooter = 0, source = 0;
     unsigned n = 0, count = 0;
     for (unsigned i = 0; i < stalker_count; i++)
-        if (!strcmp(stalkers[i].name,"PouchPlayer")) him = stalkers[i].actor;
+        if (is_lonk_name(stalkers[i].name)) him = stalkers[i].actor;
     uintptr_t pool = him && him != player ? arrow_pool(him,&shooter,&count) : 0;
     uintptr_t other = player ? arrow_pool(player,&source,&n) : 0;
     if (!pool || count > 6 || pool == other || shooter == source) return;
@@ -659,7 +677,14 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
         unsigned original = read_ptr(filter+8)&63;
         if (ally && original != 9) return;
         const float stats[] = {40,-.1f,3,-.2f,1,-9.8f};
-        if (arrow_request(shooter,count,i,start,v,stats,1) != (int)i) return;
+        int power=1;
+        if (ally) {
+            char bow[64];
+            eu_link_name(pouch_eu(him),3,bow);
+            power=bow_base_attack(bow);
+            if (!power) return;
+        }
+        if (arrow_request(shooter,count,i,start,v,stats,power) != (int)i) return;
         volley.fired=volley.serial;
         volley.reload=ally ? 2.59f : 4.39f;
         shot_frame=frame;
@@ -667,7 +692,7 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
         flight.sensor = sh; flight.original = original; flight.id = id;
         enemy_shot = ally;
         layer(sh,BULLET,ally ? 9 : 14);
-        fprintf(stderr,"[survey] %s: arrow frame=%llu layer=%u\n",ally ? "coop" : "duel",(unsigned long long)frame,ally ? 9u : 14u);
+        fprintf(stderr,"[survey] %s: arrow frame=%llu layer=%u power=%d\n",ally ? "coop" : "duel",(unsigned long long)frame,ally ? 9u : 14u,power);
         return;
     }
 }
@@ -841,7 +866,7 @@ static void twin_watch(uintptr_t player, int resumed) {
     fast%=3;
     uintptr_t pe=pouch_eu(player), eu=0;
     for (unsigned i=0;i<stalker_count;i++) {
-        if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         if (eu || !stalker_live(i)) return;
         eu=pouch_eu(stalkers[i].actor);
     }
@@ -873,19 +898,13 @@ static void twin_watch(uintptr_t player, int resumed) {
        player's equipment name. Repair just that slot, with a grace
        period for asynchronous equipment swaps and a bounded retry rate. */
     static int missing_weapon;
-    if (changed || (!coop_active && lonk_kind != LONK_DUEL && lonk_kind != LONK_SPAR) ||
-        !eu_link_actor(pe,0)) missing_weapon = 0;
-    else for (unsigned i = 0; i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name,"PouchPlayer")) continue;
-        uintptr_t eu = pouch_eu(stalkers[i].actor);
-        if (!eu || eu == pe || eu_link_actor(eu,0)) missing_weapon = 0;
-        else if (++missing_weapon >= 2) {
-            twin_equip(equip,eu,pe,0);
-            if (!dress_watch) dress_watch = 300;
-            missing_weapon = -2;
-            lonk_say("[survey] twins: replacing lost weapon copy\n");
-        }
-        break;
+    /* The last hit can break the copy after the target has disappeared. */
+    if (changed || !eu_link_actor(pe,0) || eu_link_actor(eu,0)) missing_weapon=0;
+    else if (++missing_weapon>=2) {
+        twin_equip(equip,eu,pe,0);
+        if (!dress_watch) dress_watch=300;
+        missing_weapon=-2;
+        lonk_say("[survey] twins: replacing lost weapon copy\n");
     }
     if (detailed && !lonk_recopy) { changed=0; return; }
     /* fusing keeps the weapon's name, so what's fused on yours is watched too (all three re-copied: the equip copies the fuse) */
@@ -936,7 +955,7 @@ static void twin_watch(uintptr_t player, int resumed) {
     int missing = 0;
     int check_names = nn && names_held >= 2 && strcmp(fused, seen_names);
     for (unsigned i = 0; check_names && i < stalker_count; i++) {
-        if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+        if (!is_lonk_name(stalkers[i].name)) continue;
         uintptr_t his[4];
         unsigned nh = fuse_parts(pouch_eu(stalkers[i].actor), his, 3);
         for (unsigned j = 0; j < nn; j++) {
@@ -950,7 +969,7 @@ static void twin_watch(uintptr_t player, int resumed) {
     if (names_moved || flags_moved || lonk_recopy) {
         lonk_recopy = 0;
         for (unsigned i = 0; i < stalker_count; i++) {
-            if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
+            if (!is_lonk_name(stalkers[i].name)) continue;
             uintptr_t eu = pouch_eu(stalkers[i].actor);
             if (eu && eu!=pe) {
                 for (unsigned w=0;w<3;w++) twin_equip(equip,eu,pe,(unsigned[]){0,7,8}[w]);
@@ -1580,14 +1599,14 @@ static void stalkers_check(void) {
         /* a death or a fast travel: the game takes his body apart (model and gear go first, the name much later). Writing
            into it meanwhile (his animation slot goes with it) crashed the game on the second fast travel: so a body that's
            lost its model is gone */
-        int pouch = !strcmp(stalkers[i].name, "PouchPlayer"), modeled = live && pouch && get_model && get_model(actor);
+        int pouch = is_lonk_name(stalkers[i].name), modeled = live && pouch && get_model && get_model(actor);
         if (modeled) had_model = actor;
         if (!live || (pouch && !modeled && had_model == actor)) {
             if (had_model == actor) had_model = 0;
             lonk_say("[survey] lonk: dropped %s (%#llx)\n", stalkers[i].name, (unsigned long long)actor);
             /* he comes back with a mood running, brain or not (with the brain off he used to stay gone after a death or a
                loading zone), and nothing of the old body carries over: its animation slot (freed with it), a jump, an emote */
-            if (!strcmp(stalkers[i].name, "PouchPlayer")) {
+            if (is_lonk_name(stalkers[i].name)) {
                 lonk_respawn_left = 120;
                 lonk_body_lost();
             }
@@ -1910,7 +1929,7 @@ static void melee_update(uintptr_t player, uint64_t frame) {
     if (!body || !stop || !layer || !disable) return;
     uintptr_t owner = 0;
     for (unsigned i = 0; i < stalker_count; i++)
-        if (!strcmp(stalkers[i].name,"PouchPlayer")) owner = stalkers[i].actor;
+        if (is_lonk_name(stalkers[i].name)) owner = stalkers[i].actor;
     uintptr_t eu = owner ? pouch_eu(owner) : 0, pe = player ? pouch_eu(player) : 0;
     uintptr_t current = eu && pe && eu != pe ? eu_link_actor(eu,0) : 0;
     uintptr_t w = melee_weapon ? melee_weapon : current;
@@ -1932,11 +1951,9 @@ static void melee_update(uintptr_t player, uint64_t frame) {
     if (melee_weapon) {
         uintptr_t coll = read_ptr(rb + 0x150);
         if (coll) melee_contacts = (unsigned)read_ptr(coll + 8);
-        /* The contact list includes objects other than PlayerTgt. In a
-           duel keep the same native attack ID through the sweep, so an
-           early overlap cannot cancel the later shield or body hit. */
-        /* Let a friendly-layer spin sweep the whole pack with one ID. */
-        int sweep=!melee.friendly && (g==GAIT_SPIN || g==GAIT_SPIN_L || g==GAIT_HEAVY_SPIN);
+        /* A prop or ground overlap can precede the actual hit. Retain one
+           native attack ID for the entire PvE window, including spins. */
+        int sweep=coop_active || (!melee.friendly && (g==GAIT_SPIN || g==GAIT_SPIN_L || g==GAIT_HEAVY_SPIN));
         int consumed = melee_contacts && !sweep && !(melee.mood == LONK_DUEL && melee.friendly);
         if (!valid || consumed || melee_gait != g || melee.mood != lonk_kind ||
             melee.friendly != ff || frame - melee.start >= 30) {
@@ -2227,7 +2244,7 @@ static void vfx_update(uintptr_t player, uint64_t frame) {
     }
     uintptr_t owner=0;
     for (unsigned i=0; i<stalker_count; i++)
-        if (!strcmp(stalkers[i].name,"PouchPlayer")) owner=stalkers[i].actor;
+        if (is_lonk_name(stalkers[i].name)) owner=stalkers[i].actor;
     if (!owner || owner == player) goto cancel;
     uintptr_t eu = pouch_eu(owner), pe = pouch_eu(player);
     uintptr_t w = eu && pe && eu != pe ? eu_link_actor(eu,0) : 0;
@@ -2290,6 +2307,80 @@ static KEEP struct {
     int mute, gait, swung, air, aiming;
     float clock;
 } sfx;
+
+/* Only the Player bank is guaranteed resident at boot. A ready SLink
+   call table does not establish residency of either collision bank. */
+enum { BANK_PLAYER=1, BANK_REACTION=2, BANK_MCOL=4 };
+enum { S_JUST=650, S_GUARD, S_ARROW_GUARD, S_SWIM, S_CALL, S_SCRAPE, S_HOP,
+       S_METAL, S_WOOD, S_STONE, S_END };
+typedef struct {
+    const char *key;
+    unsigned id, bank, duration, cooldown, priority;
+} SoundSpec;
+static const SoundSpec sound_specs[]={
+    {"GuardJust",S_JUST,BANK_REACTION,110,12,7},
+    {"ガード",S_GUARD,BANK_MCOL,60,10,6},
+    {"ガード(矢)_00",S_ARROW_GUARD,BANK_MCOL,60,8,5},
+    {"Swim_Start",S_SWIM,BANK_PLAYER,110,30,4},
+    {"ComeHere",S_CALL,BANK_PLAYER,90,90,3},
+    {"SurfBrake_01",S_SCRAPE,BANK_PLAYER,30,12,1},
+    {"SurfJumpAttack",S_HOP,BANK_PLAYER,60,15,4},
+    {"SurfLand_Shield_Metal",S_METAL,BANK_MCOL,60,12,4},
+    {"SurfLand_Shield_Wood",S_WOOD,BANK_MCOL,60,12,4},
+    {"SurfLand_Shield_Stone",S_STONE,BANK_MCOL,60,12,4}
+};
+typedef struct { unsigned cd, req, starts, stops, busy, bank; } SoundStats;
+static struct {
+    SoundStats stats[S_END-S_JUST];
+    uint64_t frame, scrape_frame;
+    unsigned cue, active, whistle_wait, bank_mask, calls;
+} sfx_ext={.bank_mask=BANK_PLAYER};
+static const SoundSpec *sound_spec(unsigned id) {
+    return id>=S_JUST && id<S_END ? &sound_specs[id-S_JUST] : NULL;
+}
+static const SoundSpec *sound_lookup(const char *key) {
+    if (key) for (unsigned i=0;i<S_END-S_JUST;i++)
+        if (!strcmp(key,sound_specs[i].key)) return &sound_specs[i];
+    return NULL;
+}
+static void sound_cue(unsigned id,uint64_t frame) {
+    const SoundSpec *spec=sound_spec(id);
+    if (!spec || sfx.mute) return;
+    SoundStats *stats=&sfx_ext.stats[id-S_JUST];
+    if (stats->cd) return;
+    ++stats->req;
+    if (!(sfx_ext.bank_mask & spec->bank)) { ++stats->bank; return; }
+    const SoundSpec *pending=sound_spec(sfx_ext.cue);
+    if (pending && sfx_ext.frame==frame && pending->priority>=spec->priority) { ++stats->busy; return; }
+    sfx_ext.frame=frame;
+    sfx_ext.cue=id;
+}
+static void sound_reply(int accepted) {
+    sfx_ext.whistle_wait=accepted && !sfx.mute ? 15 : 0;
+}
+static unsigned sound_landing(uintptr_t shield) {
+    const TwinWatch *watch=&twin_items[2];
+    if (!shield || !watch->seeded || watch->waiting || watch->manual ||
+        !watch->copied.detail || watch->copied.part[0]) return 0;
+    uintptr_t t=read_ptr(shield+0x228), x=t ? read_ptr(t+0x68) : 0;
+    uintptr_t u=x ? read_ptr(x+0x78) : 0, d=u ? read_ptr(u+0x58) : 0;
+    char name[64];
+    if (!d || read_ptr(x)!=survey_main+0x3956b78 || read_ptr(x+0x10)!=shield ||
+        read_ptr(u)!=survey_main+0x3918138 || !pouch_string(read_ptr(d+0x10),name)) return 0;
+    if (!strcmp(name,"Weapon_Shield_Metal")) return S_METAL;
+    if (!strcmp(name,"Weapon_Shield_Wood")) return S_WOOD;
+    /* These numbered SLink users have stone Phive bodies in v143. */
+    if (!strcmp(name,"Weapon_Shield_101") || !strcmp(name,"Weapon_Shield_102") ||
+        !strcmp(name,"Weapon_Shield_103")) return S_STONE;
+    return 0;
+}
+static void sound_board(uint64_t frame,int pose,int launch,int event,float speed) {
+    if (surf.forced>=BOARD_ON || pose==BOARD_ON || pose==BOARD_MOVING || pose==BOARD_HIT || pose==BOARD_OFF) return;
+    if (launch || event==BOARD_JUMP) sound_cue(S_HOP,frame);
+    if (event==BOARD_LAND) sound_cue(sound_landing(surf.shield),frame);
+    float threshold=sfx_ext.active==S_SCRAPE ? 1.5f : pose==BOARD_BRAKE ? 2.f : 3.f;
+    if (!surf.airborne && speed>=threshold) sfx_ext.scrape_frame=frame;
+}
 static struct {
     void (*emit)(uintptr_t,const char **,SoundPair *,uint32_t);
     bool (*valid)(const SoundPair *,uint32_t);
@@ -2332,7 +2423,7 @@ static int sound_owned(const SoundSlot *s) {
            read_ptr(event+0x28)==s->user && sound.valid(&s->pair,1);
 }
 
-/* Resolve only unique, non-reusing stock calls in the current bank. */
+/* Resolve only unique, non-reusing calls in the current bank. */
 static int sound_key(uintptr_t u, int kind, const char *key) {
     char name[64];
     uint32_t flags, bank, n;
@@ -2342,8 +2433,12 @@ static int sound_key(uintptr_t u, int kind, const char *key) {
         (flags&0x80a) || !read_mem(r+0x18,&bank,4)) return 0;
     uintptr_t b=read_ptr(r+0x20+(bank==1 ? 8 : 0)), info=b ? read_ptr(b+8) : 0;
     if (!info || !read_mem(b+0xb0,&ready,1) || !ready || !read_mem(info+8,&n,4)) return 0;
+    const SoundSpec *spec=NULL;
     if (kind==S_VOICE) {
-        if (strcmp(name,"PauseMenuPlayer") || n!=650) return 0;
+        if (strcmp(name,"PauseMenuPlayer") || (n!=650 && n!=660)) return 0;
+        spec=sound_lookup(key);
+        if (spec ? n!=660 || !(sfx_ext.bank_mask & spec->bank) :
+            strcmp(key,"PV405") && strcmp(key,"PV001")) return 0;
     } else if (kind==S_BOW) {
         if ((strcmp(name,"Weapon_Bow_Wood") || n!=43) && (strcmp(name,"Weapon_Bow_Metal") || n!=42)) return 0;
     } else {
@@ -2367,11 +2462,17 @@ static int sound_key(uintptr_t u, int kind, const char *key) {
         if (cmp<0) lo=mid+1;
         else if (cmp>0) hi=mid;
         else {
+            uint16_t matched_id=id;
             if (!read_mem(call+10,&bits,2) || (bits&8)) return 0;
             for (unsigned j=mid ? mid-1 : mid+1;j<n && j<=mid+1;j+=2) {
                 if (!read_mem(index+2*j,&id,2) || id>=n ||
                     !read_mem(read_ptr(calls+0x30*id),text,sizeof text) ||
                     !memchr(text,0,sizeof text) || !strcmp(text,key)) return 0;
+            }
+            if (spec && matched_id!=spec->id) return 0;
+            if (kind==S_VOICE && sfx_ext.calls!=n) {
+                sfx_ext.calls=n;
+                fprintf(stderr,"[survey] sfx: PauseMenuPlayer calls=%u bank_mask=%u\n",n,sfx_ext.bank_mask);
             }
             return 1;
         }
@@ -2398,6 +2499,10 @@ static int sound_busy(const SoundSlot *s, unsigned count, const SoundSlot *old) 
 }
 static void sound_clear(SoundSlot *s) {
     if (!s->left) return;
+    if (s==&sfx.slots[S_VOICE] && sfx_ext.active) {
+        ++sfx_ext.stats[sfx_ext.active-S_JUST].stops;
+        sfx_ext.active=0;
+    }
     if (sound_owned(s)) { sound.stop(&s->pair.sound,0); ++sfx.stops; }
     else ++sfx.ended;
     *s=(SoundSlot){0};
@@ -2415,7 +2520,10 @@ static int sound_visible(uintptr_t model, uintptr_t world) {
 }
 static void sound_tick(unsigned kind, uintptr_t player, uintptr_t owner, const char *key) {
     SoundSlot *s=&sfx.slots[kind];
-    if (!s->left && (!key || sfx.cooldown[kind])) return;
+    const SoundSpec *spec=kind==S_VOICE ? sound_lookup(key) : NULL;
+    SoundStats *stats=spec ? &sfx_ext.stats[spec->id-S_JUST] : NULL;
+    int probe=kind==S_VOICE && !sfx_ext.calls && !key;
+    if (!probe && !s->left && (!key || (stats ? stats->cd : sfx.cooldown[kind]))) return;
     uintptr_t actor=owner, pm=sound.model(player), world=pm ? read_ptr(pm+0x60) : 0;
     uintptr_t model=owner && owner!=player ? sound.model(owner) : 0;
     if (model==pm || !sound_visible(model,world)) goto cancel;
@@ -2446,24 +2554,44 @@ static void sound_tick(unsigned kind, uintptr_t player, uintptr_t owner, const c
         !read_mem(actor+0x24,&state,4) || state!=4 ||
         !read_mem(actor+ACTOR_POS,p,sizeof p) || !valid_xyz(p)) goto cancel;
     if (s->left && (actor!=s->actor || id!=s->id || u!=s->user || model!=s->model)) goto cancel;
-    if (s->left && lonk_ticks>=s->left) sound_clear(s);
-    if (s->left) s->left-=lonk_ticks;
+    if (s->left && (lonk_ticks>=s->left || !sound_owned(s))) sound_clear(s);
+    if (s->left) {
+        s->left-=lonk_ticks;
+        if (kind==S_VOICE) {
+            const SoundSpec *active=sound_spec(sfx_ext.active);
+            if (sfx_ext.active==S_SCRAPE) s->left=30;
+            if (key && (active ? active->priority : 2)>(spec ? spec->priority : 2)) {
+                if (stats) ++stats->busy;
+                key=NULL;
+            }
+        }
+    }
     float you[3];
     if (!read_mem(player+ACTOR_POS,you,sizeof you) || !valid_xyz(you) ||
         arrow_distance(you,p)>(kind==S_VOICE ? 8.f : 40.f)) goto cancel;
-    if (key && !sfx.cooldown[kind]) {
+    /* On a quiet start validate the table without emitting a sound. */
+    if (probe) sound_key(u,S_VOICE,"PV405");
+    if (key && !(stats ? stats->cd : sfx.cooldown[kind])) {
         SoundSlot next={.pair={{-1,0,-1,0},{-1,0,-1,0}},.manager=read_ptr(survey_main+0x3acf090),
-            .pool=read_ptr(survey_main+0x3acf108),.actor=actor,.id=id,.user=u,.model=model,.left=kind==S_VOICE ? 90 : 45};
+            .pool=read_ptr(survey_main+0x3acf108),.actor=actor,.id=id,.user=u,.model=model,.left=spec ? spec->duration : kind==S_VOICE ? 90 : 45};
         unsigned count=sound_pool(next.manager,next.pool);
-        if (!count || !sound_key(u,kind,key) || sound_busy(&next,count,s) || read_ptr(x+0x78)!=u) goto cancel;
+        if (!count || !sound_key(u,kind,key) || sound_busy(&next,count,s) || read_ptr(x+0x78)!=u) {
+            if (stats) { ++stats->busy; stats->cd=spec->cooldown; }
+            goto position;
+        }
         sound_clear(s);
         sound.emit(x,&key,&next.pair,1);
         if (!sound_owned(&next)) return;
         *s=next;
         ++sfx.starts;
-        sfx.cooldown[kind]=kind==S_VOICE ? 180 : kind==S_BOW ? 3 : 9;
+        if (spec) {
+            sfx_ext.active=spec->id;
+            stats->cd=spec->cooldown;
+            ++stats->starts;
+        } else sfx.cooldown[kind]=kind==S_VOICE ? 180 : kind==S_BOW ? 3 : 9;
     }
-    if (!sound_owned(s)) goto cancel;
+position:
+    if (!s->left || !sound_owned(s)) goto cancel;
     sound.position(&s->pair.sound,p);
     ++sfx.positions;
     return;
@@ -2502,14 +2630,32 @@ static void sound_update(uintptr_t player, uint64_t frame) {
         cue[S_SWING]="AttackSwing";
         if (g==GAIT_FINISH || g==GAIT_HEAVY_FINISH) cue[S_VOICE]="PV001";
     }
-    if (reset) return;
+    for (unsigned i=0;i<S_END-S_JUST;i++)
+        if (!lonk_paused) sfx_ext.stats[i].cd=tick_down(sfx_ext.stats[i].cd);
+    if (reset || !stalker_count) {
+        if (!stalker_count) for (unsigned i=0;i<S_COUNT;i++) sound_clear(&sfx.slots[i]);
+        sfx_ext.cue=sfx_ext.whistle_wait=0;
+        sfx_ext.scrape_frame=0;
+        return;
+    }
+    if (sfx_ext.whistle_wait && !(sfx_ext.whistle_wait=tick_down(sfx_ext.whistle_wait)))
+        sound_cue(S_CALL,frame);
+    int scrape=frame && sfx_ext.scrape_frame==frame && surf.pose && !surf.airborne;
+    if (sfx_ext.active==S_SCRAPE && !scrape) sound_clear(&sfx.slots[S_VOICE]);
+    if (scrape && !sfx.slots[S_VOICE].left && (!cue[S_VOICE] || sfx.cooldown[S_VOICE]))
+        sound_cue(S_SCRAPE,frame);
+    const SoundSpec *pending=sfx_ext.frame==frame ? sound_spec(sfx_ext.cue) : NULL;
+    if (pending) cue[S_VOICE]=pending->key;
+    sfx_ext.cue=0;
     uintptr_t owner=0;
-    for (unsigned i=0;i<S_COUNT;i++) if (cue[i] || sfx.slots[i].left) {
+    int probe=!sfx_ext.calls && frame%30==0;
+    for (unsigned i=0;i<S_COUNT;i++) if (cue[i] || sfx.slots[i].left || (probe && i==S_VOICE)) {
         if (!owner) for (unsigned j=0;j<stalker_count;j++) {
-            if (strcmp(stalkers[j].name,"PouchPlayer")) continue;
+            if (!is_lonk_name(stalkers[j].name)) continue;
             if (owner || !stalker_live(j)) { owner=0; break; }
             owner=stalkers[j].actor;
         }
+        if (!owner) sfx_ext.whistle_wait=0;
         sound_tick(i,player,owner,cue[i]);
     }
 }
