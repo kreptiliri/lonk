@@ -147,8 +147,14 @@ rate we set (checked by tripling the rate). It's steadier than the wall clock be
 where the wall clock said 17 to 37). His timers (moods, emotes, cooldowns, "lost for 3 seconds") count real 60ths of a
 second too. A standing jump at 40 frames a second: 0.46 s in the air, 0.63 m up (Link's: 0.4 s, 0.64 m).
 
-When the game's paused (the menu), his clip clock stops, and so does yours: he waits. Before, his clip froze
-mid-stride while he ran on (6 m in a 3-second menu) and even started his arrival emote in there.
+Once I opened the menu for three seconds and he ran 6 m with his legs frozen. Now I check who's
+running before moving him. The actors must still have their own IDs, models, animation controllers and
+blackboards and share the world scene. I wait for the player's animation clock to change twice before
+resuming writes, timers and respawns. Then I take fresh movement samples. A movie can stop that clock too.
+
+That check can't put the inventory poses back. The menu reads the same animation tree as Lonk and I've
+used its weapon branches for other clips. I still need to separate those branches and check the real
+equip preview with the menu open.
 
 He watches the player's animation slots the same way his own are read (`[as+0x20]`, 0x48 apart, the command's name at
 `+0x10`): slot 0 is the body (`Wait`, `Move`, `Jump`, `Land`...), slot 4 the face, then skin colour and the Zonai arm.
@@ -156,7 +162,7 @@ Slots 0 to 3 are the body (the lower body, the upper body and two more; an actio
 whistle, `HorseCall`, only plays in slot 1). When one of them changes he reacts: `Jump`, `BackFlip`, `SideStep`,
 `FrontRoll` (copycat jump), `Damage*`, `Freeze`, `Eaten` (startle), `CutS1`..`CutS4`, `CutSF`, `CutDash`, `ChargeAttack*`
 within 3 m and facing him (he's mad, below), `HorseCall` (he comes: buddy mode), `OpenTreasureBox*`, `Get`,
-`GetCookingGood/VeryGood` (a hop), `GetCookingBad` (yuck), `Climb*`, `Glide`, `ParasailGlide` (looks up),
+`GetCookingGood/VeryGood` (a hop), `GetCookingBad` (yuck), `Climb*`, `ParasailGlide` (glide),
 `UltraHandStart`, `LookAround*`, `Talk`, `TalkHello` (looks around). The names come from the Player's ASB command list (532 of them). Tested: jump, a
 spawned Bokoblin hitting the player (`DamageL`, `DamageS`), the whistle, and a sword swing at him (`CutS1`).
 
@@ -172,7 +178,7 @@ started and he climbed to its top. The low word is now `1`, and a hit right at a
 
 Adding new commands or nodes to the ASB crashes his spawn (a null arena at `0xb6def4` while his animation state is
 built), even a clone of an existing node, and so does pointing a face command at a body node (it starts, nothing moves).
-A plain decode and re-encode of the file loads fine, and so does renaming clips, which is all the mod does.
+A plain decode and re-encode of the file loads fine, and so does renaming clips, which was enough for the first walk.
 
 ## Dressing him
 
@@ -203,8 +209,10 @@ in the menu. When I tried again tonight, the Hylian trousers, tunic and hood dre
 Whatever the menu scene was doing to them, it was the same fight as the flashing legs.
 
 So `survey lonk twin` gives you matching outfits: it equips slots 9 to 11 with an empty name, which the game reads as
-"whatever the player has on" (the reason his first outfit was a floating head). Once a second it reads the names of your
-own pieces (your EquipmentUser has the same layout), and a slot that changed is copied onto him again.
+"whatever the player has on" (the reason his first outfit was a floating head). When he first appeared I could see him in
+his underwear while the equipment loaded. Now I save his draw masks as soon as I find him and hide
+him while I dress him. I check that the pieces are there and bound to the world before restoring the
+masks. In two recorded spawns that took five frames. I can't see what rendered before I found him.
 
 Outfits: every armor set uses one number for its three pieces (`Armor_1046_Head/Upper/Lower` is the froggy set), and the
 names come from the game's own text (`Mals/USen.Product.142.sarc.zs`, `ActorMsg/PouchContent.msbt`, `Armor_*_Name`).
@@ -245,19 +253,12 @@ on swords, spears, two-handers and shields. The search is a few hundred small me
 frame: one of the three every 5 frames, and at once when his weapon, bow or shield changes (done every frame it was
 3 of his 3.4 ms a frame).
 
-Fusing keeps a weapon's name, so the twins watcher also compares what's fused on yours: the parts numbered after your
-weapons (names sorted, "Weapon_" ones left out: mid-swap your new weapon looked like a part for a second), and your
-Link's own animation flags `IsAttachedWeapon` and `IsAttachedShield` (in Link's tree they mean "fused": they pick the
-`_Build` clips), which catch a fuse done in the field, where the part is made long after the weapon. They're read
-straight from the blackboard (the name table at `[[[bb+0xd0]+0x10]+0x20]`, the bytes at `[bb+0x28]+4`), only while that
-weapon is in your hand (put away they read 0), the first look counting as the baseline. A flag change that holds for
-two checks, or a part of yours he doesn't have for three, re-copies your weapon, bow and shield (the equip copies the
-fuse); his having more parts than you is fine (your list misses a part now and then, and a part fused in the field is
-on his list after a copy but never on yours). Nothing is checked while the game's paused, and after you put something
-on it waits 3 s for the parts to settle (he used to re-copy everything a second time, I saw him unequip and equip).
-Once a re-copy left his old shield's horn behind, a second one floating on him: now the parts on his old weapons are
-noted before a re-copy, and 1.5 s later any still alive (looked up in the tree by number), not on his new ones and
-still drawn in the world go back to the menu's scene, out of sight. `survey lonk recopy` forces a re-copy (a test).
+Fusing keeps a weapon's name. I used to guess what changed by looking at the loose parts near your
+weapons. Now I read the equipped entry in each pouch category. I compare `ColorVariation` for armor
+and `Combined.Name` for the sword or shield as well as the item's name. Two matching reads of a change
+let me copy just that slot. I keep the actor identities of the parts I moved into the world so an old
+horn can go back into the menu scene without taking its replacement with it. I've checked a rock on a
+sword. I still want a dye-only change and a quick swap between two identically named weapons in play.
 
 Swimming, climbing and gliding (new): the mod adds five whole-body loops, `Swim_Move_Slow_F`, `Swim_Wait`,
 `Climb_Wall_Move_U`, `Float_Glide_N` and a sword swing, `Sword_Attack_S1`. All of PauseMenuWait's cases were taken, so
@@ -279,28 +280,46 @@ the plain fall. The patch writes them only while a loop is on, and puts them bac
   tree had a loop in it, and the "free" clips were his face's blinks. Now the search follows them, and the build stops
   if the new branch could reach back into his tree.
 
-Clinging to a wall is the climb held still (rate 0). `survey lonk pose <swim|tread|climb|cling|glide|swing|off>` plays
-one where he stands for 5 s. When you glide and he's falling (he followed you off a ledge), he glides too, no paraglider
-of his own, sinking as fast as you do (your climb rate, between 1.5 and 6 m/s down) instead of dropping like a stone.
-Tested off a 4 m ledge with `survey peek fakeglide` (you count as gliding for 10 s): the glide loop, down at 1.6 m/s,
-then he landed. Not yet in real play.
+`survey lonk pose <name>` plays a clip where he stands for 5 s. Try `swim`, `fastswim` (preview only),
+`tread`, `climb`, `cling`, `climbdown`, `climbleft`, `climbright`, `glide`, `swing`, `bowidle`, `bowwalk`
+or `bowair`. `off` ends the preview.
+
+### In the air and on the road
+
+I wait for `ParasailGlide` on your lower body. When he falls after you he picks a side and aims 3.5 m
+out, banks up to 12° into a turn and follows your rise or sink up to 6 m/s. He has the glide pose.
+There's no canopy yet. His feet take two updates to show a new clip, so I start the landing pose early
+but leave the ground contact and foot IK until he actually crosses the floor. In a 5 m test drop with
+`survey peek fakeglide` the toe gap at contact went from 1.21 m to 3 cm. The change of pose still
+trips a toe alarm. I haven't measured a real updraft or a long turn with you.
+
+On horseback or at a steering stick your trail can go places his feet can't. He follows its projection
+onto dry ground, up to 18 m/s, and waits where the route breaks. After half a second back on foot on
+dry ground he tries to jog up or, if stranded, reappear behind you. A horse whistle still calls him.
+The surface checks need a real ride.
+
+On a clean rising jump I fit gravity from the change in your vertical speed. If it falls in the low
+range (5–13 m/s²) he uses that for this jump. Otherwise he keeps 32 m/s². I don't infer gravity from
+where you are on the map.
+
+### Swimming and climbing
 
 Swimming: his floor ray goes through water to the bottom, so the water's surface comes from the game's own
 `QueryPhysicsRaycastWaterSurfaceInDownwardFromPosition` (its compute, 0x26f144c, found from its name string through an
 ADRP+ADD scan and its vtable): the same raycast as his, with the filter's layer word for collision layer 0x26, the u32
 at `[[[[main+0x395dac0]]+0x18]+0x48] + 0x26*4` in the high half and 0x11 in the low (minus the usual 0xfffc bits), and
-a hit is water when its layer (`q+0x48`) is 0x26 to 0x2b. Every 4 frames he looks for it from 2.5 m over his feet down
-to 4 m under them. He swims when:
-- the surface is at his feet (from 4 m down, a river under a bridge would have counted), and
-- the floor, looked for from half a metre over the surface, is at least 1.6 m under it, or there's none within 60 m
-  (in ankle-deep water he floated 1.4 m under the surface, inside the ground with his head out).
+a hit is water when its layer (`q+0x48`) is 0x26 to 0x2b. I check the depth before picking his stride. A river under a bridge used
+to count, so the surface has to reach him too. He starts swimming at 1.65 m depth and stays in until
+1.50 m. That gap keeps a small change of depth from switching him back and forth. I leave his feet
+alone while he's wet and ease the ground fit back in after two dry samples.
 
 Treading water his feet are 1.4 m under the surface, as yours are. Swimming he's 1.5 m higher, since the swim clip's
 own root bones put his body down in the water; the height jumps one frame after the clip switches (the game shows a new
 clip one update later), or he snapped between the two. He swims at 2.5 m/s, at your speed when you swim faster (up to
-6 m/s, the stroke up to twice as fast), with a surge on each stroke; he treads water after 3/4 s of stopping, and swims
-while you swim (beside you he slowed and caught up, flipped between the two, and bobbed up and down). No fast-swim clip:
-its built-in lunge, with its own root bones, shot him ahead and snapped him back. No emotes in the water (a snack
+6 m/s, the stroke up to twice as fast), with a surge on each stroke (push 0.35 by default). The new
+burst and shore transitions have only had offline tests. He treads water after 3/4 s of stopping and swims
+while you swim (beside you he slowed and caught up, flipped between the two, and bobbed up and down). The fast-swim clip is preview only.
+Its built-in lunge, with its own root bones, shot him ahead and snapped him back. No emotes in the water (a snack
 treading water stood him still, and he stopped following), and a drop ahead doesn't count as blocked (the pond floor
 looked like a cliff every way). Out of the water: his ledge jump wins over the swim clip (it only takes off once his
 gait is the jump), and he flies till he comes down in the water again (from the jump's top the swim pulled him back,
@@ -310,7 +329,7 @@ the stroke at your height, treading water, swimming out onto the bank. `survey p
 
 Climbing (reworked, tested with the user climbing beside him): you're climbing (your body plays a `Climb` command), 1 m
 above him or more, and there's a wall in front of your chest (or between you) at 1 m and at 1.8 m up: he climbs it,
-eased onto it, 1.5 m to your side and 0.4 m below you. The mod gives him Link's own climbs: a float selector on
+starting in a hang, 1.5 m to your side and 0.4 m below you. The mod gives him Link's own climbs: a float selector on
 `Temperature` (which the patch writes while he climbs) picks up, down, left, the pull-up over the top, the climb jump,
 or hanging still; right goes through all three loop bools. They go round the root's bone blender (standing hips put his
 hands in the wall and his feet off it) through a free blender whose bone group holds his Root alone. Then the fit: every
@@ -326,7 +345,14 @@ off onto a walkable slope partway up: he keeps your height, slides over and step
 He drops only when you're below him and off the wall, or after 15 s without you, and follows you off ledges up to 25 m.
 Six cases is all that float selector takes: a seventh crashed the game as he spawned, as did a node of my own.
 
-Standing, he reaches for them like Link: Link's own `Equip_Sword_On_Natural` / `Equip_Sword_Off_Natural` (and the
+On a real cliff I put him on the wall with `testclimb`. He caught it in 0.30 s, moved up, left and
+down, hung still and pulled himself up once. He checks for support and headroom over the lip, then
+plants his feet for 0.35 s. That test skipped the approach. The turn onto the wall and the fall back
+down still set off alarms.
+
+### Drawing a weapon
+
+Standing, he reaches for his weapons like Link. Link's own `Equip_Sword_On_Natural` / `Equip_Sword_Off_Natural` (and the
 `Lsword` and `Spear` ones) as an emote. The `UseItem` value `EatCookingDish` (his meal, which now eats like a snack)
 goes to a free int selector (an idle branch's weapon cases) on `HoldAnimationType`, which nothing reads during an emote;
 21 to 23 draw a sword, two-hander or spear, 24 and 25 put away a two-hander or spear, anything else a sword (1 to 5
@@ -435,13 +461,9 @@ its run method `0x26f0448`) casts the same query as his floor ray and then reads
 word is a collision mask (the game takes it from a preset table, `0xb693dc(filter, preset, 1)` writes `filter+0xc`), the
 low word says what kinds of bodies count: bit 0 the world, bit 1 characters, bit 4 big invisible volumes.
 
-So every 15 frames he casts 16 chest-high rays out to 18 m (characters on: `0xfffcffff00000003`), and the nearest hit
-actor named `Enemy_*` within 6 m of his height is "seen" for 3 seconds. Tested with a spawned Bokoblin: "spotted
-Enemy_Bokoblin_Junior, 10.4 m away", then the fight (bomb barrel spawned at an exact spot halfway to it, startle, flee
-from the enemy, not from you), and another 25 s later. The same scan found the shrine gate and you (`Player`).
-
-Enemies aren't always a fight: one time in three he startles and hides behind you instead (the "behind" mood's teleport
-makes it look like he dove there).
+In my first test he saw a Bokoblin 10.4 m away, put a bomb barrel halfway to it and fled. The same
+scan found the shrine gate and you. [Fighting beside you and Medic](#fighting-beside-you-and-medic)
+covers how he picks an opponent now.
 
 ## Small things
 
@@ -461,19 +483,14 @@ makes it look like he dove there).
   frames later doesn't count. Tested with whistle keys: come, stay (he stayed while I went 15 m away), come. Coming from
   over 6 m away he heads straight for you, not for his spot beside you (that spot swings round as you turn, and so did
   he, copying your turns instead of coming), and doesn't stop to turn with you.
-- Fighting beside you (new, a reaction, not tested in a real fight yet, but against a fake enemy): you swing (`CutS*`, `CutDash`, `ChargeAttack*`,
-  `ChargeLSwordSpin`) not at him, and he's seen an enemy in the last 3 s: he sprints to 1.6 m short of it and swings
-  his sword at it (the swing loop, facing it), till it's been out of his sight for 3 s or you haven't swung for 5 s.
-  It does no damage yet (that needs the game's attack code). He doesn't go off planting a bomb barrel meanwhile.
-  Tested against `survey peek fakeenemy [x y z]` (an "enemy" 6 m east of you, or there, for 10 s) with `survey lonk spar`: he sprinted to
-  1.7 m short of it, turned to face it and swung, and stopped 5 s after (no swings of mine).
-- Photobomb (new, a reaction in any mood): your camera comes out (your body plays `LookPad`, or `SelfCameraPose` for a
-  selfie) and he's within 30 m: he sprints to 3.5 m in front of you, 0.8 m to one side (a selfie: 1 m behind you, to
-  one side), faces you and stands in the shot, till 2 s after you put the camera away. `survey lonk photo <frames>` does one (then
-  he follows you). Tested with the command; with the real camera, not yet (which way the camera looks is a guess: your
-  facing).
-- Race (new, weight 12 while your pace is over 5 m/s, never twice in a row): the finish is 45 m ahead of you along your
-  facing, or less if `path_free` finds a wall or a drop first (under 20 m of clear run: no race, he follows). He runs
+- Fighting beside you started with `survey peek fakeenemy`. He ran up to the dummy and swung on the spot.
+  I kept that loop for the dummy. Against a live enemy he uses [his own weapon](#native-melee-and-friendly-fire).
+- For a photobomb he checks the view cone, two sightlines and a route into the shot. If he can't read
+  the camera he uses your facing. I checked his turn against the live camera with `survey lonk photo`.
+  I still need the actual camera and selfie zoom.
+- Race (new, weight 12 while your pace is over 5 m/s, never twice in a row): he checks 45 m along your
+  facing and sets the finish a metre short of the clear stretch. Under 20 m he calls it off. I track your
+  best distance to the finish so a long race can run while you keep gaining ground. He runs
   for it at your speed + 0.6 m/s (at block's overtaking boost, + 2.5, he won every time). He gets within 0.8 m first:
   he hops for joy. You're within 1.5 m of it first, him still 2 m off: he sulks and follows. From the panel (you're
   standing at your mouse) he waits beside you up to 10 s and the race starts when you set off; set as a mood it's one
@@ -498,12 +515,23 @@ makes it look like he dove there).
   popped behind you, and tried again, every 3 seconds.
 - Buddy mode, both standing still for 7 s: now and then he looks up, looks around or snacks.
 
+### Stopping by a fire
+
+He needs to be standing still about two metres from a campfire or cooking pot. I borrow hits from the
+enemy scan and cast low rays too, then check the actor's name, identity and position again. He can
+crouch and have a bite where he stands. I can't tell whether the fire's lit. I've tested the rest and
+the interruption with a stand-in. I still need to measure where real pots and fires sit.
+
+I group the commands in your first four animation slots so one action gets one reaction. Building,
+Recall, Ascend, discoveries, cooking, the scope and the map have their own waits and share a 12 s gap.
+Heat and cold take three readings. For a view I look for two drops and wait for him to move 5 m before
+another. Which commands actually turn up in play still needs checking.
+
 ## What he costs
 
-The `lonk stats` line (every 10 s) also says how long the survey's frame tick took, and how much of it went to his
-step, the body check, the twins' draw and keeping his pieces in the world: about 0.3 ms a frame on average with the
-whole brain running (floor and wall rays, the enemy scan, dressing, fused parts, the animation), 3 ms at worst (the
-once-a-second twins check), on an M4 MacBook Air. A frame at 60 fps has 16.7 ms.
+The `lonk stats` line breaks down his step, body checks, dressing and drawing. With whole-session
+recording on at 30 fps, five quiet 600-step windows in Buddy averaged 0.91 ms per tick before I cut
+duplicate probes and reads and 0.90 ms after. The ranges overlap. That's an idle measurement.
 
 ## Coming back
 
@@ -537,11 +565,8 @@ follows a step back and sprints like stalk does: when you sprint, or when he's o
 I left him jogging). Turn round with him within 4 m and in front of you and he startles; once he's been behind your back
 for 3 s again, you can catch him again (once per mood meant once in a long behind and never again). A gift spawns an apple
 (`Item_Fruit_A`), a fish (`Item_FishGet_A`), a monster part (`Item_Enemy_01`) or a `BarrelBomb` next to Link through the
-same spawn call,
-then Lonk celebrates for two and a half seconds and flees for four. With gift as your mood (brain off) he follows you
-for 20 s between gifts (one every 9 s piled up at your feet), and a fight as your mood waits out the same 25 s between
-barrels as the brain does (he planted one every 5 s).
-
+same spawn call. Then Lonk celebrates for two and a half seconds and flees for four. Set to `gift` with
+his brain off he follows you for 20 s between gifts. In the first version of `fight` I had to put a 25 s wait between barrels. Left to himself he'd plant one every 5 s.
 
 What you're doing changes his dice: moving (your speed averaged over a few seconds above 3 m/s) he mostly buddies up or
 follows you (wandering off or hiding would only leave him behind); standing still for 10 s he plays more (wander, hide
@@ -593,7 +618,7 @@ much); looking up, which is a 0.8 s glance and read as nothing.
 I can't watch the game, so the patch keeps notes for me. The body log (`survey lonk body`, `bodylog <frames>`) gives both
 Links' hands, elbows, feet, knees, waist and head, each against the wall, floor and water, from the game's own bone
 matrices (a model's skinning palette, two copies written in turn, the newer one is the one that changed). The recorder
-keeps the last 15 s of both Links every frame; `survey lonk mark [note]` or the panel's "that was weird" writes it out,
+keeps the last 15 s of both Links every frame; `survey lonk mark [note]` or the panel's **Save 15s** writes it out,
 with the gaps worked out a little each frame so the game doesn't hitch. Alarms watch for a part inside a wall or the
 floor, a foot floating or sliding, a limb or his waist jumping in a frame, a clip not moving, a clip that goes somewhere
 while he doesn't, a sudden turn, two of him, or gear in his hand while it's put away; each also marks the recorder.
@@ -605,7 +630,7 @@ The body command is `Crouch` or `CrouchMove`. The low hop is `FrontRoll`. Its gr
 
 The standing root keeps the clip from moving him twice. It also removes the squat's change in height, so the runtime measures waist to toe distance before foot IK, lowers the drawn body and adds a short rise during the hop. The ground point still drives steering.
 
-When a ceiling ray hits above a crouching player, he aims for recent footsteps in order. He checks his own clearance before standing again. The lower wall probes still check for solid obstacles and ledges. This follows a recent route and can miss a tight turn or a moving obstacle.
+When a ceiling ray hits above a crouching player, he aims for recent footsteps in order. He keeps the bends, checks the floor along the middle and both edges and checks his own clearance before standing again. Sneaking suppresses the decision to join a fight. The lower wall probes still check for solid obstacles and ledges. This follows a recent route and can miss a tight turn or a moving obstacle.
 
 ### Lock-on movement
 
@@ -624,7 +649,24 @@ The runtime mirrors your melee attack commands (`CutS1`..`CutS4`, `CutSF`, `CutD
 - **One-handed combos & finishers:** Wind-ups (`Sword_Charge*`) bridge short `ChargeWait` gaps between swings. Cuts reset cleanly via the Lift selector so rapid swings don't get smoothed away by a 10-frame fade. The finisher and jump-attack landing bypass the standing root so his full-body spin and crouch land cleanly, with a single upward impulse matching your `CutJumpSt` rise.
 - **One-handed charged spins:** Stationary spins use an `ArmR` root-only blend so his waist doesn't drift across the ground while turning; walking while charging layers the charge torso mask over four directional strides (cases 18–19).
 - **Two-handed attacks:** Heavy swings, spins, dash cuts and jump slams use case 20, taking only `Root` from standing so hips stay active without doubling spin rotation or lurching forward on slams.
-- **Visual effects:** White weapon trails (`WeaponBlur`/`EffectBlur`) and ground impact shockwaves aren't present on `PouchPlayer` and remain deferred.
+
+### Trails, sparks and sound
+
+I kept the game's original effects and added six direct calls to the `PauseMenuPlayer` ELink user.
+[make_mod.py](../mod/make_mod.py) adds `SwordBlurRef`, `EffectBlur` and the spine parameters to his
+actor pack and raises the resource size entries for the enlarged data. Together with the animation
+tree that's four files in the mod manifest.
+
+The white trail starts on his own weapon. A charged sword spin uses the full circle, left or right.
+For a heavy slam or landing I cast down and turn the ring, dust and flash to fit the ground. They
+can't do damage. In one heavy release the blade tip went from 1.69 m above his feet to 2 mm in one
+frame. That's where I put the impact. `survey lonk vfx` reports the active slots, gait and clip clock.
+
+For sound I ask the game's SLink2 users for swing, bow and voice cues. I give the bow a callback to
+play its own draw first and wait for a confirmed shot before release. Eating already had sound.
+I check the owner and generation before moving or stopping a sound. `survey lonk sfx on|off|status`
+controls these extra cues (on by default). In the [floating HUD](../README.md#floating-hud) they're
+under **Style & more → Poses & options**. I've counted starts and stops. The mix still needs a listen.
 
 ### Bows, arrows and fused materials
 
@@ -633,14 +675,159 @@ Bow mirroring uses `HoldAnimationType` cases `27`–`33` layered over ground str
 - **Real recoverable arrows:** `PouchPlayer` already owns a `Shooter` component with a `NormalArrow`, but binds it to the inventory scene with a pool of 1. The mod expands `CreateNumOnInitialization` and `MaxActors` from 1 to 6 in `ShooterParam`. On aim, the runtime nocks one of Lonk's own arrows, moves it to the world scene along his wrist line, and fires it natively when your shooter counter advances, copying velocity, power and flight parameters while suppressing shots through the player. Landed arrows persist in the world and can be picked up; when all six slots are full, the oldest landed arrow is returned natively via `0x1bfa7a8` (and unused nocked arrows return on draw cancel).
 - **Fused arrows:** When you fuse a material to your arrow, the runtime reads the attached actor off your arrow's `Shootable` component (`+0x228` -> `+0x440` -> `+0x130`) and spawns a separate attachment copy for Lonk through a private asynchronous watcher, attaching it via `0x1d1ee5c` without touching your inventory, refund or durability paths. Mid-draw swaps and cancels update or clear his attachment cleanly, and nearby terrain guards reduce accidental self-hits on explosive/elemental fuses.
 
-### Shield blocking and 1v1 duel
+In mid-air a blank aim slot can last 100 ms. I let the pose bridge that gap and two release frames.
+The actual shot still follows the shooter counter. A throw makes him turn to watch. Long slow-motion
+draws and the different kinds of throw need more play.
 
-`PouchPlayer` doesn't have `Player`'s `Player_Tgt_Body` capsule or attack sensors, and adding new ASB nodes or `AtCollision` crashes spawn. To stay at the original node count, the mod shares duplicate `Face` event node 342 across its callers and reuses slots `343`–`347` (Temperature `3051`–`3055` under case 20) for `Sword_Guard_Hit`, `Shield_Guard_Hit`, `Sword_Guard_Just`, `Nml_Damage_S_F` and `Sword_Guard_Break`.
+## Native melee and friendly fire
 
-In `duel` mood (`survey lonk duel` or the panel), Lonk guards, circles around 3 m spacing, mixes combos, dash/jump cuts, spins and evasive side-hops/backflips with planted strike steps, and tests swept segments from your active blade and in-flight arrows against his live shield position before his body:
+I was looking for an attack sensor on `PouchPlayer`. His sword already had one. The sword's a separate actor,
+and its `Atk` rigid body stays disabled even when the blade goes right through a Bokoblin.
 
-- **Melee & pressure:** Shield hits push him back and build combo pressure, breaking his guard on the third rapid block; hits around his guard or during an opening trigger `Nml_Damage_S_F`. Holding a charge attack lets him read the release for a timed shield parry (`Sword_Guard_Just`). Hidden rival HP starts at your current life; at 10% or less he retreats, plays `UseItem/EatFood` to heal back up, and rejoins.
-- **Native weapon hits & friendly fire:** Lonk's equipped weapon is a real separate actor whose `Atk` physics body normally stays masked off (`rb+0x68` bit 11). During per-gait active strike windows, the runtime runs the native `Weapon`/`SensorHit` prep/on path (`0x1b68da4`, `0x1bf327c`), clears bit 11 via `0x3cd100`, mirrors the blade transform via `0x25a450`, and keeps the body awake via `0x283560` — using original layer 9 for co-op enemy hits and layer 14 (`PlayerTgt`) when friendly fire is on (`survey lonk ff auto|on|off|status`), so Link's own damage, shield blocks (`GuardFailHit`) and perfect parries (`GuardJust`) register natively. Layer and mask restore on swing end, mood/equipment change or timeout, and a missing twin weapon is re-equipped automatically.
-- **Duel bow & arrow stops:** When a confirmed in-flight normal or fused player arrow intersects his shield or body, the runtime retires it natively via `0x1bfa7a8` without touching inventory or unfuse paths. At 6–35 m in `duel` with friendly fire on, Lonk can draw and fire plain arrows from his own pool using `Bullet` sensor index 18 switched to layer 14 in flight (restoring layer 9 and retiring on exit or FF off).
-- **ZL lock-on and camera:** `PouchPlayer` has no `AttentionSender`, so in `duel` the runtime spawns a model-free `Enemy_Drake_Attention` anchor through the regular `PreActor` path, tracks it to Lonk's chest (`+1.15 m`), validates both pointers and its recycled instance id, and deletes it natively (`0x63baa8`) when leaving `duel`, despawning or on player death. Only that `PreActor` gets a private untagged descriptor copy (stripping `Camera_LockOn_GiantSize` without editing shared RSDB rows), and while `ExecutePlayerCameraLockOn` is locked onto that anchor it swaps in a private `PlayerCameraParamLockOn` copy (+10% boom limits `5.83–8.03 m` and a 60° yaw-offset ease to avoid reversed lock angles), restoring the original pointer immediately on release or target switches.
-- **Flurry Rush boundary:** Native `ExecuteRequestJustAvoidPermission` (`0x24312b0`) requires a component at `[[actor+0x228]+0x268]` that `PouchPlayer` lacks, so Flurry Rush is left unhacked rather than faking slow motion.
+For the part of each cut that can hit, I take the weapon from his own equipment link 0, check that it isn't yours
+and check that its attack layer is 9. I run the game's `Weapon` and `SensorHit` calls (`0x1b68da4`, `0x1bf327c`)
+to get an attack id and power, clear the disable bit (`rb+0x68`, bit 11) through `0x3cd100` and put the body
+where the blade is (`0x25a450`). I have to keep it awake (`0x283560`). Otherwise he can miss on the first
+physics step and sleep through the rest of the swing.
+
+- On layer 9 he hits enemies. In one recording a Moblin went from 58 to 54 while you were doing a backflip.
+- Layer 14 includes `PlayerTgt`. The same swing can hurt you, hit your shield (`GuardFailHit`) or get parried
+  (`GuardJust`). A contact in the first 0.24 s of your `GuardJust` interrupts him even if my blade check missed
+  the shield. I never have to write your life or call the damage routine myself.
+
+Normally the first contact ends the attack. In a duel with friendly fire on I keep the same attack id through
+the sweep. The first thing the blade touches can be something else entirely, with your shield still to come.
+I stop the sensor and restore its layer and disable bit when the window closes, he changes weapon or mood,
+you change friendly fire, or 30 frames go by. If his copy of your weapon goes missing, two failed checks of
+his link get him another one.
+
+`survey lonk ff auto` switches to 14 in `duel` only. `on` and `off` override that in every mood. Arrows have
+their own sensor. I spent a while watching him draw a bow that couldn't hurt you because I'd asked for `Weapon`
+(0) on an arrow. It's `Bullet` (18). With friendly fire on he can start a draw against you at 6–35 m in a duel.
+It's a plain arrow from his pool, on layer 14 in flight. On exit or `ff off` I put it back on 9 and retire it.
+I've seen one hit you at about 13 m. I haven't checked the far end in play.
+
+The other way round I still have to do the measurements. `PouchPlayer` has no `Player_Tgt_Body` capsule.
+I test the path your blade or arrow travelled since the last frame against his shield first, then his body.
+A normal or fused arrow that hits either goes back through `0x1bfa7a8`. Three quick blocks break his guard.
+Hold a charge long enough and he can read the release and parry it himself (`Sword_Guard_Just`). Outside a duel
+his raised shield is a pose.
+
+Adding nodes crashed his spawn. Sharing a duplicate face event at node 342 freed 343–347 for the two blocks,
+parry, hurt and guard break (case 20, `Temperature` 3051–3055). Flurry Rush still doesn't start. The game's
+`ExecuteRequestJustAvoidPermission` (`0x24312b0`) looks up `[[actor+0x228]+0x268]`. On him that's null.
+
+## ZL lock-on, only in a duel
+
+Link has an `AttentionReceiver`. The inventory Link has no sender. One sender gave him a Check
+prompt. `Enemy_Drake_Attention` has just `LockOn` and `AttackTarget`, with no model or fight of its own.
+I spawn one through the regular `PreActor` path and move it with his chest, 1.15 m above his feet, jumps included.
+The game picks the target and lets go of it. You can still switch to a Bokoblin.
+
+On leaving the duel I ask the game to delete the target (`0x63baa8`). I check the links both ways and the
+instance id before using it again. I saw the next target get both of the old one's addresses.
+
+That got me a reticle and a camera for fighting a giant. The tag row on the sender includes
+`Camera_LockOn_GiantSize`. I give just that `PreActor` a private 0xd8-byte copy of its descriptor with the
+tag index at `+0xd0` set to −1. The shared row stays as it was. In the recordings the median distance from
+the camera to Link's feet went from 11.09 m to 5.91 m.
+
+Once I got the distance down I caught a frame with Link looking straight at Lonk and the camera 179° round
+the wrong side. While `ExecutePlayerCameraLockOn` has our target in its `ActorLink` I give it a private copy
+of `PlayerCameraParamLockOn` too. I ease the allowed yaw either side of the target line from 180° to 60°,
+and give the camera another 10% of room (near and far boom lengths 5.3/7.3 m to 5.83/8.03 m). Those are
+limits on the boom. The distance to his feet varies. Let go of ZL or switch targets and the original pointer
+goes straight back. I leave the camera transform to the game.
+
+## Fighting beside you and Medic
+
+Every quarter second on the ground he casts 16 rays out to 18 m around himself and four out to 8 m
+around you. When you're aiming or attacking, seven more go 34 m along your facing at different slopes.
+He keeps up to eight sightings. I check the actor, instance ID and life before using one. The lock-on
+target I made for duels is called `Enemy_Drake_Attention`. Counting that as an enemy would have him
+trying to fight his own reticle.
+
+I match 44 boss and large-enemy names in 1.4.3. I use the main actor and ignore loose parts. In
+`buddy`, `fight` and `spar` he can take a path round the body or stand off with a bow for a high
+target. The shot needs a clear line past you and a ray back to the same opponent. Those arrows are
+plain, on layer 9. He only copies a fuse when he's copying your shot.
+
+If you take a hit, a threat within 5 m gets priority. With your weapon drawn he can also turn on one
+closing within 4 m. Sneaking keeps him out of it. In `fight` there's still a one in five roll for the
+barrel trick if there's room. After a kill he waits for two clear scans before he can cheer, longer
+for a boss. I can't tell from an empty patch of ground whether a whole boss fight is over. I still
+need real camps and bosses to check his choices and the shots.
+
+I can measure what he does to a monster. I don't get a reliable hit back from the monster on his menu body.
+For now, crowded within 1.55 m for 0.55 s between attacks, he staggers and loses four points off my own
+counter. He can retreat and eat as often as he needs to when he's on your side.
+
+Medic watches **your** life. A drop leaving 1 to 16 quarter-hearts gives him 10 s to get to you. He breaks
+off the fight and, on land within 2.4 m of you and less than 1.8 m above or below you, asks for one
+`Item_Fruit_A` at your feet. That starts a 45 s wait before he can do it again. You pick it up and eat it
+yourself. Recover above four hearts and he calls it off. He won't do it in `stay`, while he's mad at you,
+during a rivalry or with friendly fire on.
+
+## How a duel ends
+
+In a duel he circles about 3 m out. Letting him chase you through a spin took him 4.64 m in one
+recording. Now the first two cuts step 19 and 10 cm and he plants for the spin. He decides once
+whether to finish a heavy combo. If a locked side hop or backflip takes you clear of a blade that
+would have hit where you stood, he leaves a 0.75 s opening. I still need a clean dodge in play.
+The clock keeps running at normal speed.
+
+I give him as much life as you have when you start, in quarter-hearts. An arrow costs him two and an ordinary
+cut four. A finisher, charge, jump cut or melee guard break costs him six. At 10% or less **and still alive**, he backs
+off to 7 m or gives up trying after 2.5 s. Once grounded he spends one of his two apples, plays `UseItem`
+with `EatFood` and 1.6 s later he's back to full. Neither apple comes out of your pouch.
+
+Zero ends it straight away. He sulks for 2.5 s and tries to drop you a real apple. If the spawn slot stays
+busy you can miss out. If your life hits zero during the fight he gets 1.25 s to look up, provided the scene
+lasts that long. All I know is that you died. A fall counts too.
+
+### Picking a fight with him
+
+The first swing can still get the prank. I save his mood, brain and clothes before it. Swing at him again within
+4 s, facing him less than 3 m away with no enemy in sight, and he changes into the Yiga set, startles for
+0.9 s and fights you. I count changes of attack command at least a quarter of a second apart so the same cut
+in two animation slots counts once. `survey lonk hit` just asks for the prank. **Auto friendly fire comes
+on in the duel even if you started it by accident.**
+
+### Nemesis
+
+You have to ask for this one. `survey lonk nemesis on` gives him up to 6 s to hide. If he can find a place
+to shoot from he gets up to 2 s to line up one opening shot, with a bow, friendly fire and a clear line to
+you. Otherwise he tries to come round behind you for up to 3 s. After two moves or 18 s he gives it a rest.
+If you're still within 20 m after 30 s he tries once more, with whatever life and apples he has left.
+Seeing an enemy ends the hunt.
+
+Whistle to break it off. A rivalry also times out at 90 s, after 3 s over 35 m apart or after 4 s in the
+air, swimming or climbing. Losing either actor or warping away cancels it. I stop the attacks, let go of
+the ZL target and restore his previous behaviour and look (twins, an outfit or his own clothes).
+I don't keep individual slot edits. Give him 10 s before a rematch.
+
+I still want to see the whole sequence in play, from the second swing to the apple, and try the
+opening bow shot with someone ready to dodge.
+
+## How the nine files build
+
+I split the runtime up where I go looking for things. Both the app and the hot-reload plugin still compile
+one C file, `games/totk/runtime/world_survey.c`. It includes these in order from [src](../src/).
+
+| File | What's in it |
+|---|---|
+| `state.c` | Shared state, startup, actor creation and the trail of your footsteps |
+| `physics.c` | Calls into the game, raycasts and actor lookups |
+| `body.c` | Bones, feet, pose measurements and input probes |
+| `animation.c` | Animation slots, moods, dives and inspection commands |
+| `gear.c` | Keeping him in the world, dressing him, weapon links and draws |
+| `combat.c` | Arrows, fuses, enemy sightings, melee sensors and shield contacts |
+| `step.c` | `lonk_step`, including the decisions, fight timing, Medic and movement each frame |
+| `recorder.c` | Capturing frames, marks and alarms |
+| `survey.c` | Commands, ZL target and camera, frame dispatch and plugin reload |
+
+That's a unity build. A `static` helper in an earlier file is visible to the ones below it. Compile the
+entry point once. `KEEP` puts a variable in `__DATA,__lonk_keep`. On reload I match symbols by name and
+size and copy the ones that still match. An ordinary static starts over (the wait between Medic apples,
+for instance). Keep the declarations in order. Touch `world_survey.c` after changing an included file
+for an incremental app build. Make doesn't see those changes. The plugin script recompiles it every time.

@@ -201,6 +201,7 @@ final class Panel: NSObject, NSApplicationDelegate {
                 menu("More moods", 14, 297, moods.map { ($0.capitalized, $0 + " " + duration) })
                 menu("Poses & options", 164, 297, poses.map { ("Pose · " + $0, "pose " + $0) } + [
                     ("Nemesis off", "nemesis off"), ("Nemesis status", "nemesis status"), ("Friendly fire status", "ff status"),
+                    ("SFX on", "sfx on"), ("SFX off", "sfx off"), ("SFX status", "sfx status"),
                     ("Disable Buddy", "nobuddy"), ("Allow Buddy", "buddyok"), ("Disable Stalk", "nostalk"),
                     ("Allow Stalk", "stalkok"), ("Quit HUD", "")])
             }
