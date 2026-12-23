@@ -500,7 +500,7 @@ int runtime_survey_command(const char *line) {
     if (!kind && (used = 0, sscanf(line, "survey lonk start %15s %n", word, &used)) == 1 && used && !line[used]) {
         start_mood = strcmp(word, "brain") ? -1 : LONK_KINDS;
         for (int k = 0; k < LONK_KINDS; k++) if (!strcmp(word, lonk_names[k])) start_mood = k;
-        if (start_mood < 0) { fprintf(stderr, "[survey] rejected: lonk start [brain|stalk|block|behind|wander|gift|flee|party|buddy|duel]\n"); return 1; }
+        if (start_mood < 0) { fprintf(stderr, "[survey] rejected: lonk start [brain|stalk|block|behind|wander|gift|flee|party|buddy|fight|duel]\n"); return 1; }
     } else if (!((used = 0, sscanf(line, "survey lonk start %n", &used)) == 0 && used && !line[used])) start_mood = -1;
     if (!kind && start_mood >= 0) {
         pthread_mutex_lock(&survey_lock);
@@ -540,11 +540,12 @@ int runtime_survey_command(const char *line) {
         lonk_say("[survey] lonk: stopped\n");
         return 1;
     }
+    if (!kind && (used = 0, sscanf(line, "survey lonk fight %n", &used)) == 0 && used && !line[used]) line = "survey lonk fight 216000000";
     if (!kind && (used = 0, sscanf(line, "survey lonk duel %n", &used)) == 0 && used && !line[used]) line = "survey lonk duel 216000000";
     if (!kind && (used = 0, sscanf(line, "survey lonk %15s %u %n", word, &frames, &used)) == 2 && used && !line[used]) {
         int which = strcmp(word, "brain") ? -1 : LONK_KINDS;
         for (int k = 0; k < LONK_KINDS; k++) if (!strcmp(word, lonk_names[k])) which = k;
-        if (which < 0 || frames > 216000000) { fprintf(stderr, "[survey] rejected: lonk <brain|stalk|block|behind|wander|gift|flee|party|buddy|duel> <1..216000000 frames>\n"); return 1; }
+        if (which < 0 || frames > 216000000) { fprintf(stderr, "[survey] rejected: lonk <brain|stalk|block|behind|wander|gift|flee|party|buddy|fight|duel> <1..216000000 frames>\n"); return 1; }
         pthread_mutex_lock(&survey_lock);
 #if defined(TOTK_GAME_V143)
         if (which==LONK_DUEL) {

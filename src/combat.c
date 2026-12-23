@@ -281,7 +281,10 @@ static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
     if (!him || him == player) { held_by = 0; return; }
     unsigned count;
     uintptr_t pool = arrow_pool(him, &shooter, &count);
-    if (!pool || count > 6) return;
+    uintptr_t source=0;
+    unsigned n=0;
+    uintptr_t other=player ? arrow_pool(player,&source,&n) : 0;
+    if (!pool || count>6 || pool==other || shooter==source) return;
     if (!drawing) {
         if (held_by == shooter) {
             for (unsigned i = 0; i < count; i++) {
@@ -435,6 +438,46 @@ static int rival_aim(float v[3], const float start[3], const float target[3], in
     return 1;
 }
 
+/* Own only autonomous draw state. The late arrow pass records the
+   successful serial before sound or mirrored fire can change shot_frame. */
+static struct {
+    unsigned serial, fired;
+    int mode;
+    float clear, elapsed, retry, reload;
+} volley;
+
+static void bow_cancel(void) {
+    if (volley.elapsed && volley.fired!=volley.serial) volley.retry=.35f;
+    volley.clear=volley.elapsed=0;
+    duel_bow=0;
+}
+static int bow_tick(int lane, float dt) {
+    if (volley.elapsed>=1.16f) {
+        if (volley.fired!=volley.serial || (volley.elapsed+=dt)>=1.55f) {
+            bow_cancel();
+            return 0;
+        }
+        return GAIT_BOW_SHOOT;
+    }
+    if (!lane || volley.retry || volley.reload>.12f) { bow_cancel(); return 0; }
+    if (!volley.elapsed) {
+        if ((volley.clear+=dt)<.12f || volley.reload) return 0;
+        ++volley.serial;
+    }
+    volley.elapsed+=dt;
+    return volley.elapsed<1.16f ? GAIT_BOW_AIM : GAIT_BOW_SHOOT;
+}
+static int bow_terrain(const float *start, const float *target) {
+    uint64_t keep=ray_layers;
+    ray_layers=0xfffcffff00000001ull;
+    float h,hit[3],d=hypotf(target[0]-start[0],target[2]-start[2]);
+    int clear=d>=4 && d<=35 && valid_xyz(start) && valid_xyz(target) &&
+              ray_height(start[0],start[2],start[1]+.6f,start[1]-4,&h) && isfinite(h) &&
+              h<start[1] && !ray_cast(start,target,hit,NULL);
+    ray_layers=keep;
+    return clear;
+}
+
 /* Own only the single plain arrow released by this combatant. Restore its
    Bullet layer before returning the slot to the shared companion pool. */
 static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
@@ -461,7 +504,7 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
     void (*layer)(uintptr_t,unsigned,unsigned) = game_fn(0x1bf372c,layer_sig,5);
     if (!body || !layer) return;
     int allowed = !rival_quiet() && (ally || (lonk_kind == LONK_DUEL && melee_friendly())) && stalk_left && lonk_twin &&
-                  lonk_pose < 0 && !test_combo && !test_impact && !lonk_fake_enemy && other;
+                  lonk_pose < 0 && !test_combo && !test_impact && !lonk_fake_enemy;
     if (flight.slot) {
         uintptr_t slot = flight.slot;
         uint32_t id;
@@ -477,7 +520,8 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
         }
         memset(&flight,0,sizeof flight);
     }
-    if (!release || !allowed || !lonk_bow || duel_bow != GAIT_BOW_SHOOT) return;
+    if (!release || !allowed || !lonk_bow || duel_bow != GAIT_BOW_SHOOT ||
+        !twin_bow_ready(pouch_eu(player),him)) return;
     for (unsigned i = 0; i < count; i++) {
         uintptr_t slot = pool+i*0xf8;
         if (arrow_state(slot) != 1) continue;
@@ -494,7 +538,10 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
         memcpy(you,target,sizeof you);
         if (ally) {
             if (!coop_release(start,target)) return;
-        } else target[1] += 1;
+        } else {
+            target[1] += 1;
+            if (!bow_terrain(start,target)) return;
+        }
         if (!valid_xyz(target) || !rival_aim(v,start,target,allowed)) return;
         if (ally && !arrow_clear(start,v,you)) return;
         uintptr_t table = read_ptr(arrow+0x228), sh = table ? read_ptr(table+0x428) : 0;
@@ -505,6 +552,8 @@ static void rival_arrow(uintptr_t player, uint64_t frame, int release) {
         if (ally && original != 9) return;
         const float stats[] = {40,-.1f,3,-.2f,1,-9.8f};
         if (arrow_request(shooter,count,i,start,v,stats,1) != (int)i) return;
+        volley.fired=volley.serial;
+        volley.reload=ally ? 2.59f : 4.39f;
         shot_frame=frame;
         flight.shooter = shooter; flight.slot = slot; flight.arrow = arrow;
         flight.sensor = sh; flight.original = original; flight.id = id;
@@ -519,6 +568,7 @@ static void arrow_update(uintptr_t player, uint64_t frame) {
     bool drawing = lonk_gait == GAIT_BOW_AIM || lonk_gait == GAIT_BOW_AIR_AIM;
     /* Consume the release before cancelling any unused nock. */
     static int aimed;
+    static unsigned serial;
     if (rival_quiet()) {
         aimed = 0;
         rival_arrow(player,frame,0);
@@ -526,10 +576,12 @@ static void arrow_update(uintptr_t player, uint64_t frame) {
         return;
     }
     int duel = lonk_kind == LONK_DUEL ? 1 : coop_active ? 2 : 0;
-    int release = aimed && aimed == duel && lonk_gait == GAIT_BOW_SHOOT;
+    int release = aimed && aimed == duel && serial==volley.serial && volley.mode==duel &&
+                  duel_bow==GAIT_BOW_SHOOT && lonk_gait==GAIT_BOW_SHOOT;
     if (release) lonk_say("[survey] %s: release frame=%llu\n",duel == 2 ? "coop" : "duel",(unsigned long long)frame);
     rival_arrow(player,frame,release);
     aimed = drawing && duel_bow == GAIT_BOW_AIM && (duel == 2 || melee_friendly()) ? duel : 0;
+    serial=volley.serial;
     if (!duel) {
         arrow_step(player,frame,drawing);
         drawing=drawing && mirror_armed;
@@ -875,7 +927,7 @@ static int lonk_flee_from_set;
 /* Only complete roots own a fight. In particular, the duel camera sender
    is never an enemy, even if a recycled handle still looks alive. */
 enum coop_kind { C_NONE, C_NORMAL, C_LYNEL, C_HINOX, C_TALUS, C_FLUX, C_DRAKE, C_FROX,
-                 C_PHANTOM, C_KING, C_BOSS };
+                 C_PHANTOM, C_KING, C_BOSS, C_FLY };
 struct coop_profile { float body, limit, ring, close, aim; };
 static const struct coop_profile spacing[] = {
     [C_NORMAL]  = {0,1.18f,3.65f,1.68f,1},
@@ -887,7 +939,8 @@ static const struct coop_profile spacing[] = {
     [C_FROX]    = {5,7,16,0,5},
     [C_PHANTOM] = {.75f,1.5f,3.6f,1.95f,1.5f},
     [C_KING]    = {.75f,1.7f,4,2.15f,1.5f},
-    [C_BOSS]    = {1.3f,2.1f,4.2f,2.75f,2}
+    [C_BOSS]    = {1.3f,2.1f,4.2f,2.75f,2},
+    [C_FLY]     = {0,1.18f,8,0,.3f}
 };
 static enum coop_kind coop_class(const char *name) {
     if (!name || strncmp(name,"Enemy_",6) || !name[6] || strlen(name)>=63 ||
@@ -895,6 +948,9 @@ static enum coop_kind coop_class(const char *name) {
     for (const char *s=name+6; *s; ++s)
         if (!isalnum((unsigned char)*s) && *s!='_') return C_NONE;
     static const struct { const char *family, *suffixes; enum coop_kind kind; } roots[] = {
+        {"Toby","_Junior|_Junior_Sky|_Junior_Terminal",C_FLY},
+        {"Keese","|_AllDay|_Electric|_Electric_AllDay|_Fire|_Fire_AllDay|_Ice|_Ice_AllDay|_Ice_Army",C_FLY},
+        {"Wizzrobe","_Fire|_Fire_Senior|_Ice|_Ice_Senior|_Electric|_Electric_Senior",C_FLY},
         {"Lynel","_Junior|_Middle|_Senior|_Dark|_Boss|_Boss_Middle|_Boss_Senior|_Boss_Dark",C_LYNEL},
         {"Giant","_Junior|_Junior_KeyCrystal|_Middle|_Senior|_Bone|_Bone_AllDay",C_HINOX},
         {"Golem","_Junior|_Junior_KeyCrystal|_Middle|_Senior|_Fire|_Fire_KeyCrystal|_Ice|_Ice_KeyCrystal|_Fort_A|_Fort_A_Wander",C_TALUS},
@@ -926,7 +982,7 @@ static enum coop_kind coop_class(const char *name) {
 }
 
 static int coop_ranged(enum coop_kind kind, float d, float dy, int ranged) {
-    return !spacing[kind].close || d>6 || fabsf(dy)>1.6f || (ranged && (d>=5 || fabsf(dy)>=1.2f));
+    return !spacing[kind].close || d>15 || fabsf(dy)>1.6f || (ranged && fabsf(dy)>=1.2f);
 }
 static int coop_peel(int quiet, int hurt, int armed, int closing, float gap, float dy) {
     return !quiet && fabsf(dy)<2.5f && ((hurt && gap<5) || (armed && closing>=2 && gap<4));
@@ -966,14 +1022,18 @@ struct coop_track {
     char name[64];
     enum coop_kind kind;
     float pos[3], sample[3], gap, age, intent;
-    int closing, focused, seen, engaged, targeting;
+    int closing, focused, seen, engaged, targeting, life;
+    float knocked;
 };
 static struct {
     struct coop_track tracks[8], *selected;
     uintptr_t player, twin;
     uint32_t player_id, draw_id;
     float scan, quiet, hurt, celebration, hold, side_left, peel_left;
-    uint32_t peel_id;
+    uint32_t peel_id, challenger_id;
+    uintptr_t challenger;
+    int hunt;
+    float blocked;
     unsigned serial;
     int armed, busy, side, ranged, clear_scans, boss, overflow;
 } team;
@@ -1012,6 +1072,8 @@ static int coop_read(const struct coop_track *t, float pos[3]) {
 static void coop_select(struct coop_track *t) {
     if (team.selected!=t || enemy_id!=(t ? t->id : 0)) {
         team.side=team.ranged=team.draw_id=0;
+        team.challenger=team.challenger_id=0;
+        team.blocked=0;
         team.hold=.8f;
     }
     team.selected=t;
@@ -1022,9 +1084,10 @@ static void coop_drop(struct coop_track *t, int life) {
     if (life<0 && t->engaged) team.celebration=0;
     if (!life && t->engaged && t->kind!=C_KING) {
         team.celebration=4;
-        team.boss |= t->kind!=C_NORMAL;
+        team.boss |= t->kind!=C_NORMAL && t->kind!=C_FLY;
         team.clear_scans=0;
     }
+    if (team.peel_id==t->id) { team.peel_id=0; team.peel_left=0; }
     if (team.selected==t) coop_select(NULL);
     memset(t,0,sizeof *t);
 }
@@ -1062,7 +1125,15 @@ static void coop_observe(uintptr_t who, const float *a, const float *p, int focu
     if (t->seen) { t->focused|=focus; return; }
     float pos[3];
     if (!read_mem(who+ACTOR_POS,pos,12) || !valid_xyz(pos) ||
-        fabsf(pos[1]-a[1])>(kind==C_NORMAL ? 6 : 24) || melee_life(who)<=0 || !coop_id(who,id)) return;
+        fabsf(pos[1]-a[1])>(kind==C_NORMAL ? 6 : 24)) return;
+    int life=melee_life(who);
+    if (life<=0 || !coop_id(who,id)) return;
+    /* A hit alone needn't end a combo. If the victim also moved out of
+       reach, give a closer opponent a chance to win the next two scans. */
+    if (t==team.selected && t->engaged && t->age<=.4f && life<t->life && kind==C_NORMAL &&
+        hypotf(pos[0]-a[0],pos[2]-a[2])>2.65f &&
+        hypotf(pos[0]-t->sample[0],pos[2]-t->sample[2])>.75f) t->knocked=.85f;
+    t->life=life;
     float gap=hypotf(pos[0]-p[0],pos[2]-p[2])-spacing[kind].body;
     float was=hypotf(t->sample[0]-p[0],t->sample[2]-p[2])-spacing[kind].body;
     t->closing=t->actor && t->age<=.4f && t->gap-gap>.5f*t->age && was-gap>.5f*t->age ? t->closing+1 : 0;
@@ -1073,6 +1144,19 @@ static void coop_observe(uintptr_t who, const float *a, const float *p, int focu
     int targeting=coop_targeting(who,id,team.player,team.player_id);
     if (targeting==1 && t->targeting!=1) lonk_say("[survey] coop: slot0 %s id=%u\n",name,id);
     t->targeting=targeting;
+}
+/* Only voluntary changes need two consecutive wins. An urgent threat
+   can interrupt a draw but never redirect a committed blade. */
+static struct coop_track *coop_confirm(struct coop_track *winner, int urgent) {
+    struct coop_track *held=team.selected;
+    int change=held && held->seen && winner && winner!=held && !team.quiet;
+    if (change && !urgent && (team.challenger!=winner->actor || team.challenger_id!=winner->id)) {
+        team.challenger=winner->actor;
+        team.challenger_id=winner->id;
+        return held;
+    }
+    team.challenger=team.challenger_id=0;
+    return winner;
 }
 static int lonk_look_enemy(const float a[3], const float p[3], float fx, float fz, int focus, uint64_t serial, float out[3], char name[64]) {
     uint64_t keep=ray_layers;
@@ -1085,54 +1169,65 @@ static int lonk_look_enemy(const float a[3], const float p[3], float fx, float f
         int life=coop_read(t,pos);
         if (life<=0 || t->age>3) { coop_drop(t,life); continue; }
         t->seen=t->focused=0;
-        if (t==team.selected || ((t->engaged || t->gap<6) && checks++<3)) {
+        if (t==team.selected || t->actor==team.challenger ||
+            ((team.hunt || t->engaged || t->gap<9) && checks++<3)) {
             float start[]={a[0],a[1]+1.2f,a[2]};
             if (coop_lane(start,pos,t,hit)) coop_observe(t->actor,a,p,0);
         }
     }
     ray_layers=0xfffcffff00000003ull;
-    for (int k=focus ? -7 : 0;k<20;k++) {
-        float r=(k+(serial%2)*.5f)*6.2832f/16, dx=cosf(r), dz=sinf(r), hit[3];
-        float st[]={a[0]+dx*.5f,a[1]+1,a[2]+dz*.5f}, en[]={a[0]+dx*18,a[1]+1,a[2]+dz*18};
+    float radius=team.hunt ? 32 : 18, near=team.hunt ? 14 : 8;
+    int rays=team.hunt ? 24 : 16;
+    for (int k=focus ? -7 : 0;k<rays+4;k++) {
+        float r=(k+(serial%4)*.25f)*6.2832f/rays, dx=cosf(r), dz=sinf(r), hit[3];
+        float st[]={a[0]+dx*.5f,a[1]+1,a[2]+dz*.5f}, en[]={a[0]+dx*radius,a[1]+1,a[2]+dz*radius};
         if (k<0) {
             float slope=k==-7 ? .85f : k==-6 ? .55f : (k+3)*.16f;
             st[0]=p[0]+fx*.45f; st[1]=p[1]+.9f; st[2]=p[2]+fz*.45f;
             en[0]=p[0]+fx*34; en[1]=st[1]+34*slope; en[2]=p[2]+fz*34;
-        } else if (k>=16) {
-            r=((k-16)*4+serial%4)*6.2832f/16;
+        } else if (k>=rays) {
+            r=((k-rays)*4+serial%4)*6.2832f/16;
             dx=cosf(r); dz=sinf(r);
             st[0]=p[0]+dx*.45f; st[1]=p[1]+1; st[2]=p[2]+dz*.45f;
-            en[0]=p[0]+dx*8; en[1]=st[1]; en[2]=p[2]+dz*8;
+            en[0]=p[0]+dx*near; en[1]=st[1]; en[2]=p[2]+dz*near;
         }
         if (!ray_cast(st,en,hit,NULL)) continue;
         uintptr_t who=ray_hit_actor();
-        if (who && who!=duel_proxy() && k>=0 && k<16 && camp_hit_count<16)
+        if (who && who!=duel_proxy() && k>=0 && k<rays && camp_hit_count<16)
             camp_hits[camp_hit_count++]=who;
         coop_observe(who,a,p,k<0);
     }
     ray_layers=keep;
     float best=1e9f;
     struct coop_track *winner=NULL;
-    int survivors=team.overflow;
+    int survivors=team.overflow, urgent=0, pin=0;
     for (unsigned i=0;i<8;i++) {
         struct coop_track *t=&team.tracks[i];
         if (!t->actor) continue;
         survivors++;
-        if (!t->seen) continue;
+        if (!t->seen || (team.hunt && t->gap+spacing[t->kind].body>=54)) continue;
         float d=hypotf(t->pos[0]-a[0],t->pos[2]-a[2]);
         int known=t->kind!=C_NORMAL || !strncmp(t->name,"Enemy_Bokoblin_",15) ||
                   !strncmp(t->name,"Enemy_Moriblin_",15) || !strncmp(t->name,"Enemy_Lizalfos_",15) ||
                   !strncmp(t->name,"Enemy_Zonau_Golem_",18);
         int peel=known && coop_peel(team.quiet>0,team.hurt>0,team.armed,t->closing,t->gap,t->pos[1]-p[1]);
-        if (!team.quiet && (peel || t->focused)) t->intent=2;
-        if (peel && !team.busy && t->id!=team.peel_id && !team.peel_left) {
-            team.peel_id=t->id;
-            team.peel_left=1.75f;
+        int crowd=!team.quiet && spacing[t->kind].close && fabsf(t->pos[1]-a[1])<2 &&
+                  (d-spacing[t->kind].body<2.2f || t->gap<2.2f);
+        if (!team.quiet && (peel || crowd || t->focused)) t->intent=2;
+        int pinned=team.peel_left && t->id==team.peel_id && !team.quiet;
+        float score=.55f*d+.45f*t->gap-(pinned ? 110 : peel ? 100 : crowd ? 75 :
+                                       t->focused ? 50 : t->intent ? 25 : 0);
+        if (t==team.selected) score-=team.busy && !team.draw_id ? 500 : team.hold ? 15 : 3;
+        else if (team.selected && team.selected->knocked && spacing[t->kind].close &&
+                 d<4 && fabsf(t->pos[1]-a[1])<1.6f) score-=70;
+        if (score<best || (score==best && winner && t->id<winner->id)) {
+            best=score; winner=t; urgent=peel || pinned || crowd; pin=peel;
         }
-        if (team.peel_left && t->id==team.peel_id && !team.quiet) peel=1;
-        float score=.55f*d+.45f*t->gap-(peel ? 100 : t->focused ? 50 : t->intent ? 25 : 0);
-        if (t==team.selected) score-=team.busy ? 500 : team.hold ? 15 : 3;
-        if (score<best || (score==best && winner && t->id<winner->id)) { best=score; winner=t; }
+    }
+    winner=coop_confirm(winner,urgent);
+    if (winner && pin && !team.peel_left && !team.quiet) {
+        team.peel_id=winner->id;
+        team.peel_left=1.75f;
     }
     team.clear_scans=survivors ? 0 : team.clear_scans+1;
     coop_select(winner);
@@ -1176,6 +1271,13 @@ static void coop_steer(const float *a, const float *p, const float *c, float *ta
         team.side_left=1.2f;
     }
     memcpy(target,a,12);
+    /* Rush straight into reach when possible. Keep the two flank
+       options for an obstructed line or a ranged firing position. */
+    float d=hypotf(x,z);
+    if (!retreat && !team.ranged && d>.01f) {
+        float b[]={c[0]+radius*x/d,a[1],c[2]+radius*z/d};
+        if (coop_route(a,b,p)) { memcpy(target,b,12); return; }
+    }
     for (int i=0;i<(retreat ? 5 : 2);i++) {
         float b[3]={a[0],a[1],a[2]};
         if (retreat) {

@@ -785,6 +785,14 @@ static void twin_reset(void) {
     if (lonk_emote == GAIT_EQUIP) lonk_emote_left = 0;
 }
 static int player_drawn, ride_stowed;
+/* Autonomous shots need a distinct equipped twin link. Neither the
+   player's drawn state nor the count in the player's quiver is relevant. */
+static int twin_bow_ready(uintptr_t pe, uintptr_t twin) {
+    uintptr_t eu=twin ? pouch_eu(twin) : 0;
+    if (!pe || !eu || eu==pe) return 0;
+    uintptr_t mine=eu_link_actor(eu,3), yours=eu_link_actor(pe,3);
+    return mine && yours && mine!=yours;
+}
 static void twin_draw(uintptr_t player) {
     player_drawn=0;
     static const uint32_t w_draw[] = {0xd102c3ff, 0xa9067bfd, 0xa90767fa, 0xa9085ff8, 0xa90957f6, 0xa90a4ff4};
@@ -818,7 +826,11 @@ static void twin_draw(uintptr_t player) {
     lonk_bow = drawn(pe, 3) && !yours && !shield;
     if (lonk_kind == LONK_DUEL || coop_active) {
         int heavy = !strcmp(lonk_arm_kind, "Lsword");
-        lonk_bow = duel_bow && (coop_active || melee_friendly()) && eu_link_actor(pe,3);
+        lonk_bow = 0;
+        if (duel_bow && (coop_active || melee_friendly()))
+            for (unsigned i=0;i<stalker_count;i++)
+                if (!strcmp(stalkers[i].name,"PouchPlayer"))
+                    lonk_bow=twin_bow_ready(pe,stalkers[i].actor);
         shield = !heavy && !lonk_bow;
         yours = !lonk_bow && (heavy || !strcmp(lonk_arm_kind, "Sword")) && eu_link_actor(pe, 0);
     }

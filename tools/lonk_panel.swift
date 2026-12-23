@@ -1,5 +1,5 @@
 // lonk_panel: a small floating panel for Lonk, so you don't need a terminal while you play.
-// Each game action appends one or two command lines to the survey's commands file (TOTK_INPUT_FILE), the same lines you'd
+// Each game action appends command lines to the survey's commands file (TOTK_INPUT_FILE), the same lines you'd
 // type, and the panel shows his newest log lines. It stays on top of the game (also in full screen) and doesn't take
 // the keyboard from it: release the mouse from the game's camera first (the ` key), then click.
 //
@@ -20,7 +20,7 @@ let logPath = args.count > 2 ? args[2] : ProcessInfo.processInfo.environment["TO
 
 let mint = NSColor(srgbRed: 0.48, green: 0.94, blue: 0.78, alpha: 1)
 let duration = "216000000"
-let moods = ["stalk", "block", "behind", "wander", "gift", "hide", "race", "spar", "fight", "flee", "party"]
+let moods = ["stalk", "block", "behind", "wander", "gift", "hide", "race", "spar", "flee", "party"]
 let emotes = ["look", "lookup", "eat", "meal", "yuck", "jump", "sulk", "surprise"]
 let poses = ["swim", "fastswim", "tread", "climb", "cling", "glide", "swing", "off"]
 let outfits = ["hylian", "wild", "zora", "desert", "snowquill", "flamebreaker", "stealth", "climbing",
@@ -47,6 +47,47 @@ final class HUD: NSPanel {
 final class Glass: NSVisualEffectView {
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
+}
+
+struct Enemy {
+    let title: String
+    let actor: String
+
+    static let skirmish = [
+        Enemy(title: "Red Bokoblin", actor: "Enemy_Bokoblin_Junior"),
+        Enemy(title: "Blue Bokoblin", actor: "Enemy_Bokoblin_Middle"),
+        Enemy(title: "Black Bokoblin", actor: "Enemy_Bokoblin_Senior"),
+        Enemy(title: "Silver Bokoblin", actor: "Enemy_Bokoblin_Dark"),
+        Enemy(title: "Moblin", actor: "Enemy_Moriblin_Junior"),
+        Enemy(title: "Lizalfos", actor: "Enemy_Lizalfos_Junior"),
+        Enemy(title: "Horriblin", actor: "Enemy_Horablin_Junior"),
+        Enemy(title: "Soldier Construct I", actor: "Enemy_Zonau_Robot_Junior"),
+        Enemy(title: "Yiga Footsoldier", actor: "Enemy_Assassin_Junior"),
+        Enemy(title: "Yiga Blademaster", actor: "Enemy_Assassin_Middle"),
+        Enemy(title: "Aerocuda", actor: "Enemy_Toby_Junior"),
+        Enemy(title: "Keese", actor: "Enemy_Keese")
+    ]
+    static let heavy = [
+        Enemy(title: "Boss Bokoblin", actor: "Enemy_Bokoblin_Boss_Junior"),
+        Enemy(title: "Captain Construct I", actor: "Enemy_Zonau_Golem_Junior"),
+        Enemy(title: "Red-Maned Lynel", actor: "Enemy_Lynel_Junior"),
+        Enemy(title: "Blue-Maned Lynel", actor: "Enemy_Lynel_Middle"),
+        Enemy(title: "White-Maned Lynel", actor: "Enemy_Lynel_Senior"),
+        Enemy(title: "Silver Lynel", actor: "Enemy_Lynel_Dark"),
+        Enemy(title: "Hinox", actor: "Enemy_Giant_Junior"),
+        Enemy(title: "Stone Talus", actor: "Enemy_Golem_Junior"),
+        Enemy(title: "Flux Construct I", actor: "Enemy_Zonau_BlockMaster_Junior")
+    ]
+}
+
+struct Spawn {
+    let enemy: Enemy
+    let offset: String
+    var line: String { "survey spawn prop \(enemy.actor) \(offset)" }
+
+    static func wave() -> [Spawn] {
+        zip(Enemy.skirmish.shuffled(), ["10 -2.5 0.5", "12 0 0.5", "10 2.5 0.5"]).map(Spawn.init)
+    }
 }
 
 final class Pill: NSButton {
@@ -87,6 +128,10 @@ final class Panel: NSObject, NSApplicationDelegate {
     var logOffset: UInt64 = 0
     var recent: [String] = []
     var fade: Timer?
+    var spawns: [Spawn] = []
+    var spawnTimer: Timer?
+    var spawnDeadline = Date.distantPast
+    var retrySpawn = false
 
     func registerShortcut() {
         var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -150,7 +195,7 @@ final class Panel: NSObject, NSApplicationDelegate {
         let right = first ? screen.maxX - 16 : panel.frame.maxX
         let top = first ? screen.maxY - 16 : panel.frame.maxY
         let width: CGFloat = compact ? 146 : 322
-        let height: CGFloat = compact ? 40 : more ? 384 : 282
+        let height: CGFloat = compact ? 40 : more ? 416 : 314
         let glass = Glass(frame: NSMakeRect(0, 0, width, height))
         glass.material = .hudWindow
         glass.blendingMode = .behindWindow
@@ -221,23 +266,36 @@ final class Panel: NSObject, NSApplicationDelegate {
             settings.textColor = .secondaryLabelColor
             settings.alignment = .right
             glass.addSubview(settings)
-            row(61, [("Buddy", "buddy \(duration)"), ("Brain", "brain \(duration)"), ("Guard", "stay \(duration)")])
-            row(93, [("Duel  ·  1v1", "duel \(duration)"), ("Nemesis", "nemesis on"), ("Call Buddy", "start buddy")])
-            choices["start buddy"]?.toolTip = "Call or spawn Buddy. Medic automatically brings an apple after low-health hits with friendly fire inactive."
+            row(61, [("Buddy", "buddy \(duration)"), ("Fight", "fight \(duration)"), ("Duel · 1v1", "duel \(duration)"), ("Nemesis", "nemesis on")])
+            row(93, [("Brain", "brain \(duration)"), ("Guard", "stay \(duration)"), ("Call Buddy", "start buddy")])
+            choices["fight \(duration)"]?.toolTip = "Hunt nearby enemies alongside you"
+            choices["start buddy"]?.toolTip = "Call or spawn Buddy. Medic brings food after low-health hits with friendly fire inactive."
             choices["brain \(duration)"]?.toolTip = "Let Lonk choose his own mood"
             label("FRIENDLY FIRE", 14, 135)
             for (i, mode) in ["auto", "on", "off"].enumerated() {
                 choices["ff " + mode] = pill(mode.capitalized, 116 + CGFloat(i) * 66, 128, 60,
                     mode == "auto" ? "Damage in duels only" : "Friendly fire " + mode) { [weak self] in self?.send("ff " + mode) }
             }
-            row(166, [("Spawn twin", "twin\nstart"), ("Stop", "stop"), ("Save 15s", "mark")])
+            label("ENEMIES", 14, 169)
+            pill("Random Foe", 70, 162, 94, "Spawn a skirmish enemy 10 m ahead") { [weak self] in
+                guard let enemy = Enemy.skirmish.randomElement() else { return }
+                self?.enqueue([Spawn(enemy: enemy, offset: "10 0 0.5")])
+            }
+            pill("Wave ×3", 170, 162, 68, "Spawn three different enemies in a staggered line") { [weak self] in
+                self?.enqueue(Spawn.wave())
+            }
+            let spawn = pill("Spawn  ▾", 244, 162, 64, "Choose an enemy") {}
+            spawn.performClickAction = { [weak self, weak spawn] in
+                if let spawn { self?.showEnemies(at: spawn) }
+            }
+            row(198, [("Spawn twin", "twin\nstart"), ("Stop", "stop"), ("Save 15s", "mark")])
             choices["mark"]?.toolTip = "That was weird! Save the last 15 seconds of movement."
-            pill(more ? "Style & more   ▴" : "Style & more   ▾", 14, 199, 294, "Outfits, emotes and settings") { [weak self] in
+            pill(more ? "Style & more   ▴" : "Style & more   ▾", 14, 231, 294, "Outfits, emotes and settings") { [weak self] in
                 self?.more.toggle()
                 self?.layoutHUD()
             }
             if more {
-                row(233, [("Twins", "twin"), ("Yiga", "outfit yiga"), ("Wild", "outfit wild"), ("Random", "outfit random")])
+                row(265, [("Twins", "twin"), ("Yiga", "outfit yiga"), ("Wild", "outfit wild"), ("Random", "outfit random")])
                 func menu(_ name: String, _ x: CGFloat, _ y: CGFloat, _ items: [(String, String)]) {
                     let b = pill(name + "  ▾", x, y, 144, name) {}
                     b.performClickAction = { [weak self, weak b] in
@@ -252,10 +310,10 @@ final class Panel: NSObject, NSApplicationDelegate {
                         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.maxY), in: b)
                     }
                 }
-                menu("Outfits", 14, 265, outfits.map { ($0.capitalized, "outfit " + $0) } + [("Underwear", "naked")])
-                menu("Emotes", 164, 265, emotes.map { ($0.capitalized, "emote " + $0) } + [("Hit him", "hit")])
-                menu("More moods", 14, 297, moods.map { ($0.capitalized, $0 + " " + duration) })
-                menu("Poses & options", 164, 297, poses.map { ("Pose · " + $0, "pose " + $0) } + [
+                menu("Outfits", 14, 297, outfits.map { ($0.capitalized, "outfit " + $0) } + [("Underwear", "naked")])
+                menu("Emotes", 164, 297, emotes.map { ($0.capitalized, "emote " + $0) } + [("Hit him", "hit")])
+                menu("More moods", 14, 329, moods.map { ($0.capitalized, $0 + " " + duration) })
+                menu("Poses & options", 164, 329, poses.map { ("Pose · " + $0, "pose " + $0) } + [
                     ("Nemesis off", "nemesis off"), ("Nemesis status", "nemesis status"), ("Friendly fire status", "ff status"),
                     ("SFX on", "sfx on"), ("SFX off", "sfx off"), ("SFX status", "sfx status"), ("VFX status", "vfx"),
                     ("Disable Buddy", "nobuddy"), ("Allow Buddy", "buddyok"), ("Disable Stalk", "nostalk"),
@@ -280,6 +338,94 @@ final class Panel: NSObject, NSApplicationDelegate {
         if command.isEmpty { NSApp.terminate(nil) } else { send(command) }
     }
 
+    func showEnemies(at button: Pill) {
+        let menu = NSMenu()
+        for (heading, enemies, offset) in [("Skirmish", Enemy.skirmish, "10 0 0.5"),
+                                           ("Bosses & Heavy", Enemy.heavy, "14 0 0.5")] {
+            if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+            if #available(macOS 14, *) {
+                menu.addItem(.sectionHeader(title: heading))
+            } else {
+                menu.addItem(withTitle: heading, action: nil, keyEquivalent: "")
+            }
+            for enemy in enemies {
+                let item = menu.addItem(withTitle: enemy.title, action: #selector(pickEnemy(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = Spawn(enemy: enemy, offset: offset)
+            }
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY), in: button)
+    }
+
+    @objc func pickEnemy(_ sender: NSMenuItem) {
+        if let spawn = sender.representedObject as? Spawn { enqueue([spawn]) }
+    }
+
+    // The survey has one spawn slot. Wait for its acknowledgement before advancing a wave.
+    func enqueue(_ batch: [Spawn]) {
+        if !spawns.isEmpty {
+            spawns += batch
+            return
+        }
+        readLog() // Drain any older prop results before submitting.
+        spawns = batch
+        spawnTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.readLog()
+            guard !self.spawns.isEmpty else { return }
+            if Date() >= self.spawnDeadline {
+                if self.freshness != "Live" {
+                    // Without a log, pace the writes and leave the result unconfirmed.
+                    self.spawns.removeFirst()
+                    self.submitSpawn()
+                } else {
+                    self.finishSpawns()
+                    self.toast("Spawn unconfirmed · check the game", failed: true)
+                }
+            } else if self.retrySpawn {
+                self.submitSpawn()
+            }
+        }
+        submitSpawn()
+    }
+
+    func submitSpawn() {
+        guard let spawn = spawns.first else { return finishSpawns() }
+        if !retrySpawn {
+            spawnDeadline = Date().addingTimeInterval(freshness == "Live" ? 12 : 0.9)
+            toast("Requested \(spawn.enemy.title)")
+        }
+        retrySpawn = false
+        if !appendLines([spawn.line]) { finishSpawns() }
+    }
+
+    func finishSpawns() {
+        spawnTimer?.invalidate()
+        spawnTimer = nil
+        spawns.removeAll()
+        retrySpawn = false
+    }
+
+    func consumeSpawn(_ result: Substring) {
+        guard let spawn = spawns.first, let status = result.split(separator: " ", maxSplits: 1).first else { return }
+        switch status {
+        case "spawned":
+            guard result.contains(" name=\(spawn.enemy.actor) ") else { return }
+            toast("Spawned \(spawn.enemy.title)")
+            spawns.removeFirst()
+            submitSpawn()
+        case "busy":
+            retrySpawn = true
+        case "spawn_call":
+            break
+        case "spawn_requested" where result.contains(" ok=1 "):
+            break
+        default:
+            finishSpawns()
+            toast("Couldn’t spawn \(spawn.enemy.title)", failed: true)
+        }
+    }
+
     func isSelected(_ command: String) -> Bool {
         command == (nemesis ? "nemesis on" : mood) || command == fire || command == sound
     }
@@ -298,8 +444,7 @@ final class Panel: NSObject, NSApplicationDelegate {
         expand?.toolTip = "Expand HUD  ·  " + summary
     }
 
-    func send(_ command: String) {
-        let lines = command.components(separatedBy: "\n").map { "survey lonk " + $0 }
+    func appendLines(_ lines: [String]) -> Bool {
         let data = Data((lines.joined(separator: "\n") + "\n").utf8)
         do {
             if !FileManager.default.fileExists(atPath: inputPath) {
@@ -310,20 +455,27 @@ final class Panel: NSObject, NSApplicationDelegate {
                 try file.seekToEnd()
                 try file.write(contentsOf: data)
             }
-            if command.hasSuffix(" " + duration) || command == "stop" || command == "start buddy" || command == "twin\nstart" {
-                nemesis = false
-                mood = command
-            }
-            if command == "nemesis on" || command == "nemesis off" { nemesis = command == "nemesis on" }
-            if command == "start buddy" { mood = "buddy " + duration }
-            if command == "twin\nstart" { mood = "brain " + duration }
-            if command == "sfx on" || command == "sfx off" { sound = command }
-            if command.hasPrefix("ff ") && command != "ff status" { fire = command }
-            highlight()
-            toast("Sent  ·  " + lines.joined(separator: "\n"))
+            return true
         } catch {
             toast("Couldn’t write to the commands file", failed: true)
+            return false
         }
+    }
+
+    func send(_ command: String) {
+        let lines = command.components(separatedBy: "\n").map { "survey lonk " + $0 }
+        guard appendLines(lines) else { return }
+        if command.hasSuffix(" " + duration) || command == "stop" || command == "start buddy" || command == "twin\nstart" {
+            nemesis = false
+            mood = command
+        }
+        if command == "nemesis on" || command == "nemesis off" { nemesis = command == "nemesis on" }
+        if command == "start buddy" { mood = "buddy " + duration }
+        if command == "twin\nstart" { mood = "brain " + duration }
+        if command == "sfx on" || command == "sfx off" { sound = command }
+        if command.hasPrefix("ff ") && command != "ff status" { fire = command }
+        highlight()
+        toast("Sent  ·  " + lines.joined(separator: "\n"))
     }
 
     func toast(_ message: String, failed: Bool = false) {
@@ -407,6 +559,11 @@ final class Panel: NSObject, NSApplicationDelegate {
         }
         guard line.hasPrefix("[survey] ") else { return }
         let message = String(line.dropFirst(9))
+        let prop = "tag=prop status="
+        if message.hasPrefix(prop) {
+            consumeSpawn(message.dropFirst(prop.count))
+            return
+        }
         if message.hasPrefix("medic: ") || message.hasPrefix("twins: ") {
             recent.append(message)
             return
