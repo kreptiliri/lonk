@@ -57,7 +57,7 @@ static int ray_cast(const float start[3], const float end[3], float hit[3], floa
     if (!cast(q, 0)) return 0;
     memcpy(hit, q + 0x24, 12);
     if (normal) memcpy(normal, q + 0x30, 12);
-    for (int k = 0; k < 3; k++) if (!isfinite(hit[k])) return 0;
+    for (int k = 0; k < 3; k++) if (!isfinite(hit[k]) || (normal && (!isfinite(normal[k]) || fabsf(normal[k]) > 1.01f))) return 0;
     return 1;
 }
 /* Water's surface straight down (x, z) from top to bottom, 0 if no water: the game's QueryPhysicsRaycastWaterSurfaceIn-
@@ -166,6 +166,75 @@ static float path_free(const float at[3], float dx, float dz, float reach) {
         y = h;   /* follows the floor up and down a slope */
     }
     return free;
+}
+/* The camera stores eye, look-at and up. Use a conservative central cone
+   because the active zoom and crop are unknown. */
+static int lonk_read_camera(uintptr_t player, uint64_t now, float c[9]);
+struct photo_view { float eye[3], forward[3], right[3], up[3]; };
+static float photo_dot(const float *a, const float *b) {
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+static void photo_cross(const float *a, const float *b, float *out) {
+    for (int i = 0; i < 3; i++) out[i] = a[(i+1)%3]*b[(i+2)%3] - a[(i+2)%3]*b[(i+1)%3];
+}
+static int photo_basis(const float c[9], const float p[3], struct photo_view *v) {
+    float d[3];
+    for (int i = 0; i < 3; i++) {
+        v->eye[i] = c[i];
+        d[i] = p[i] - c[i];
+        v->forward[i] = c[i+3] - c[i];
+    }
+    float len = sqrtf(photo_dot(v->forward, v->forward));
+    float up = sqrtf(photo_dot(c+6, c+6));
+    if (!(len >= .3f && len <= 40 && photo_dot(d,d) <= 1600 && isfinite(up) && up > .001f)) return 0;
+    for (int i = 0; i < 3; i++) v->forward[i] /= len;
+    if (hypotf(v->forward[0], v->forward[2]) < .2f) return 0;
+    photo_cross(v->forward, c+6, v->right);
+    float width = sqrtf(photo_dot(v->right, v->right));
+    if (!isfinite(width) || width < .01f*up) return 0;
+    for (int i = 0; i < 3; i++) v->right[i] /= width;
+    photo_cross(v->right, v->forward, v->up);
+    return 1;
+}
+static int photo_visible(const struct photo_view *v, const float pos[3]) {
+    for (int k = 0; k < 2; k++) {
+        float point[3] = {pos[0], pos[1] + (k ? 1.55f : 1.f), pos[2]}, d[3], hit[3];
+        for (int i = 0; i < 3; i++) d[i] = point[i] - v->eye[i];
+        float z = photo_dot(d, v->forward);
+        if (!(z > .3f && fabsf(photo_dot(d,v->right)) <= .4f*z && fabsf(photo_dot(d,v->up)) <= .32f*z)) return 0;
+        if (ray_cast(v->eye, point, hit, NULL)) {
+            for (int i = 0; i < 3; i++) d[i] = point[i] - hit[i];
+            if (photo_dot(d,d) > .09f) return 0;
+        }
+    }
+    return 1;
+}
+static int photo_plan(const struct photo_view *v, const float *p, const float *a, float fx, float fz,
+                      int selfie, float *side, float spot[2]) {
+    float lead = selfie ? 1 : 3.5f;
+    const float *eye = v ? v->eye : p;
+    if (v) {
+        float h = hypotf(v->forward[0], v->forward[2]);
+        fx = v->forward[0]/h; fz = v->forward[2]/h;
+        lead = fmaxf(3, lead + (p[0]-eye[0])*fx + (p[2]-eye[2])*fz);
+    } else if (selfie) { fx = -fx; fz = -fz; }
+    int routes = 0;
+    for (int k = 0; k < 4 && routes < 2; ++k) {
+        float s = k%2 ? -*side : *side, ahead = lead + k/2;
+        float q[3] = {eye[0] + fx*ahead - fz*s, p[1], eye[2] + fz*ahead + fx*s};
+        float off = hypotf(q[0]-p[0], q[2]-p[2]), dx = q[0]-a[0], dz = q[2]-a[2], len = hypotf(dx,dz);
+        float up, water, hit[3];
+        if (off < 1.25f || off > 7 || len > 32 ||
+            !ray_floor(q[0],q[2],p[1]+1.2f,p[1]-1.5f,&q[1],&up) || up <= .65f ||
+            water_surface(q[0],q[2],q[1]+2,q[1],&water)) continue;
+        float low[3] = {q[0], q[1]+.1f, q[2]}, high[3] = {q[0], q[1]+1.9f, q[2]};
+        if (ray_cast(low, high, hit, NULL) || (v && !photo_visible(v,q))) continue;
+        routes++;
+        if (len >= .2f && path_free(a,dx/len,dz/len,len) < len) continue;
+        spot[0] = q[0]; spot[1] = q[2]; *side = s;
+        return 1;
+    }
+    return 0;
 }
 /* The clearest of <tries> directions: the first that's free for <want> m, else the one that goes furthest. Directions
    are (base angle + offs[i]); returns the free length and the direction in out. */
@@ -394,7 +463,8 @@ static void findptr_walk(uintptr_t base, int depth, uintptr_t want, char *path, 
 }
 static void eu_scan(uintptr_t eu);
 static void weapon_scan(uintptr_t eu, const char *who);
-static int actor_name_at(uintptr_t actor, char out[64]);
+enum { ACTOR_NAME_CAP = 64 };
+static int actor_name_at(uintptr_t actor, char out[ACTOR_NAME_CAP]);
 static void weapon_scan_area(uintptr_t base, size_t size, uintptr_t self, const char *who, const char *path);
 static uintptr_t pouch_eu(uintptr_t actor);
 static uintptr_t fuse_menu_scene;   /* the menu's scene his pieces come from (dress_show sees it) */
@@ -420,7 +490,6 @@ static uintptr_t fuse_find(uintptr_t root, uint32_t key) {   /* the actor with c
 }
 static uintptr_t fuse_lookup(uintptr_t from, uint32_t key) { return fuse_find(fuse_root(from), key); }
 static void eu_link_name(uintptr_t eu, unsigned index, char out[64]);
-static int actor_name_at(uintptr_t actor, char out[64]);
 static uintptr_t eu_link_actor(uintptr_t eu, unsigned index) {   /* read only: live when handle+0x48 == id */
     uintptr_t q = read_ptr(eu + 0x20 + index * 0x18 + 8);
     uint32_t id = 0, now = 0;

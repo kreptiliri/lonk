@@ -226,6 +226,19 @@ static int joint_at(const struct body_model *m, const float mm[12], int slot, fl
     for (int r = 0; r < 3; r++) out[r] = mm[r * 4] * b[0] + mm[r * 4 + 1] * b[1] + mm[r * 4 + 2] * b[2] + mm[r * 4 + 3];
     return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
 }
+static void ankle_normal(const float n[3], float nn[3]) {
+    float h = hypotf(n[0], n[2]), len = hypotf(h, n[1]);
+    if (!isfinite(len) || h < 1e-6f || n[1] <= 0) {
+        nn[0] = nn[2] = 0;
+        nn[1] = 1;
+    } else if (n[1] < .8660254f * len) {
+        nn[0] = .5f * n[0] / h;
+        nn[1] = .8660254f;
+        nn[2] = .5f * n[2] / h;
+    } else {
+        for (int k = 0; k < 3; k++) nn[k] = n[k] / len;
+    }
+}
 static int leg_ik(struct body_model *m, uintptr_t pal, int side, float dy, const float n[3], float stride, float mats[6][12]) {   /* one leg of one buffer */
     const int16_t *slot = m->leg + side * 6;   /* (thigh, knee helper, shin, ankle helper, ankle, toe) */
     for (int j = 0; j < 6; j++) if (slot[j] < 0 || !read_mem(pal + (uintptr_t)slot[j] * 0x30, mats[j], sizeof mats[j])) return 0;
@@ -266,11 +279,8 @@ static int leg_ik(struct body_model *m, uintptr_t pal, int side, float dy, const
     rot_between(s1, s2, R2);
     mul33(R2, R1, R12);
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) back[i * 3 + j] = R12[j * 3 + i];   /* (the foot as it was) */
-    float up[3] = {0, 1, 0}, nn[3] = {n[0], n[1], n[2]};
-    if (nn[1] < 0.866f) {   /* (tilted at most 30 degrees) */
-        float hl = sqrtf(nn[0] * nn[0] + nn[2] * nn[2]);
-        nn[0] = nn[0] / hl * 0.5f; nn[2] = nn[2] / hl * 0.5f; nn[1] = 0.866f;
-    }
+    float up[3] = {0, 1, 0}, nn[3];
+    ankle_normal(n, nn);
     if (drawn_contact.lean != 0) {
         up[0] = sinf(drawn_contact.lean)*drawn_contact.fx; up[1] = cosf(drawn_contact.lean);
         up[2] = sinf(drawn_contact.lean)*drawn_contact.fz;
@@ -432,6 +442,10 @@ static void foot_ik(uintptr_t him, uint64_t frame, int posing) {   /* (posing: a
             for (int side = 0; side < 2; side++) {
                 float mats[6][12];
                 if (!leg_ik(m, pal, side, fik_dy[side] + fik_drop + lift[side], fik_n[side], stride[side], mats)) continue;   /* (his body went down by the drop: the feet come back up by it) */
+                int finite = 1;
+                for (int j = 0; j < 6; j++)
+                    for (int k = 0; k < 12; k++) finite &= !!isfinite(mats[j][k]);
+                if (!finite) { fik_fails++; continue; }
                 for (int j = 0; j < 6; j++) {
                     if (write_mem(pal + (uintptr_t)m->leg[side * 6 + j] * 0x30, mats[j], sizeof mats[j])) fik_writes++; else fik_fails++;
                 }
@@ -654,7 +668,7 @@ static uintptr_t obs_hit_actor(void) {   /* (the actor whose body the last obs_r
 /* Only the world's own geometry for the rock tests: a hit on an actor's body (gear, his fused rocks, an enemy, a thing
    you carry) is passed through and the cast goes on (static rock and ground have no actor). obs_skipped counts them,
    obs_skipped_name keeps the last one's name. */
-static unsigned obs_skipped; static char obs_skipped_name[48];
+static unsigned obs_skipped; static char obs_skipped_name[ACTOR_NAME_CAP];
 static int obs_ray_static(const float s0[3], const float e[3], float hit[3], float n[3]) {
     float a[3] = {s0[0], s0[1], s0[2]}, d[3] = {e[0] - s0[0], e[1] - s0[1], e[2] - s0[2]};
     float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);

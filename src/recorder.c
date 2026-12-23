@@ -298,6 +298,7 @@ static const struct rec_frame *rec_ago(float seconds) {
 static void alarm_check(struct rec_frame *r, const struct rec_frame *q) {
     unsigned inside_now = 0;
     lonk_parts_inside = 0;
+    lonk_parts_frame = r->frame;
     static unsigned in_run[2][BODY_PARTS], sunk_run[2][4], slide_run[2][2], float_run, clock_run, pose_run, gear_run[3], here_frames;
     /* (quiet for 2 s after he's come, or come back in a new body, and 0.3 s after we've teleported him: his bones settle) */
     if (!isfinite(r->him[0]) || !q || r->him_actor != q->him_actor) { here_frames = 0; return; }
@@ -612,6 +613,23 @@ static void obs_cam_find(uintptr_t player) {
         if (actor_name_at(nd - 0x390, nm) && !strcmp(nm, "PlayerCamera")) { obs_cam_actor = nd - 0x390; obs_cam_vt = 0; fprintf(stderr, "[obs] camera: PlayerCamera %#llx\n", (unsigned long long)obs_cam_actor); return; }
     }
 }
+static int lonk_read_camera(uintptr_t player, uint64_t now, float c[9]) {
+    if (obs_cam_actor && now - obs_cam_checked_ns > 1000000000ull) {
+        char nm[64]; obs_cam_checked_ns = now;
+        if (!actor_name_at(obs_cam_actor, nm) || strcmp(nm, "PlayerCamera")) obs_cam_actor = obs_cam_vt = 0;
+    }
+    if (!obs_cam_actor && now - obs_cam_looked_ns > 5000000000ull) { obs_cam_looked_ns = now; obs_cam_find(player); }
+    uintptr_t owner = obs_cam_actor ? read_ptr(obs_cam_actor + 0x578) : 0;
+    uintptr_t cam = owner ? read_ptr(owner + 0x200) : 0;
+    uintptr_t vt = cam ? read_ptr(cam) : 0;
+    if (!vt || (obs_cam_vt && vt != obs_cam_vt)) {
+        obs_cam_actor = obs_cam_vt = 0;
+        return 0;
+    }
+    if (!read_mem(cam + 0x38, c, 9 * sizeof *c) || !valid_xyz(c) || !valid_xyz(c + 3)) return 0;
+    obs_cam_vt = vt;
+    return 1;
+}
 static void obs_side_take(struct rec_frame *r, uintptr_t player, uintptr_t him) {
     obs_in_look();
     if (obs_in.user_keys) for (int k = 0; k < 128; k++) if (obs_in.user_keys[k]) {
@@ -635,15 +653,8 @@ static void obs_side_take(struct rec_frame *r, uintptr_t player, uintptr_t him) 
     for (int k = 0; k < 9; k++) r->cam[k] = NAN;
     r->cam_hit[0] = r->cam_hit[1] = r->cam_head[0] = r->cam_head[1] = NAN;
     uint64_t now = r->ns;
-    if (obs_cam_actor && now - obs_cam_checked_ns > 1000000000ull) {
-        char nm[64]; obs_cam_checked_ns = now;
-        if (!actor_name_at(obs_cam_actor, nm) || strcmp(nm, "PlayerCamera")) obs_cam_actor = 0;
-    }
-    if (!obs_cam_actor && now - obs_cam_looked_ns > 5000000000ull) { obs_cam_looked_ns = now; obs_cam_find(player); }
-    uintptr_t cam = obs_cam_actor ? read_ptr(read_ptr(obs_cam_actor + 0x578) + 0x200) : 0, vt = cam ? read_ptr(cam) : 0;
     float c[9];
-    if (cam && vt && (!obs_cam_vt || vt == obs_cam_vt) && read_mem(cam + 0x38, c, sizeof c) && valid_xyz(c) && valid_xyz(c + 3)) {
-        obs_cam_vt = vt;
+    if (lonk_read_camera(player, now, c)) {
         memcpy(r->cam, c, sizeof c);
         for (int w = 0; w < 2; w++) {   /* camera -> head */
             int hi = -1; for (unsigned b = 0; b < obs_skel_n; b++) if (!strcmp(obs_skel_names[b], "Head")) hi = (int)b;
@@ -677,19 +688,21 @@ static void obs_side_take(struct rec_frame *r, uintptr_t player, uintptr_t him) 
     }
 }
 static void obs_event_push(uint16_t type, uint64_t frame, const char *text);
-static void obs_side_events(uintptr_t player, uintptr_t him, uint64_t frame) {   /* (names that change now and then: as events, not per frame) */
+static void obs_side_events(uintptr_t player, uintptr_t him, uint64_t frame, const char *cmds) {   /* (names that change now and then: as events, not per frame) */
     static char last_gear[300], last_cmds[400];
-    char cmds[400];
-    anim_cmds(player, cmds, sizeof cmds);
     if (strcmp(cmds, last_cmds)) { snprintf(last_cmds, sizeof last_cmds, "%s", cmds); obs_event_push(7, frame, cmds); }
     if (frame % 15) return;
-    char g[300]; int n = 0;
-    for (int w = 0; w < 2; w++) {
+    char g[300]; size_t n = 0;
+    for (int w = 0; w < 2 && n < sizeof g; w++) {
         uintptr_t eu = (w ? him : player) ? pouch_eu(w ? him : player) : 0;
-        n += snprintf(g + n, sizeof g - n, "%s%s", w ? " | him" : "you", eu ? "" : " -");
+        n = log_append(g, sizeof g, n, "%s%s", w ? " | him" : "you", eu ? "" : " -");
         static const unsigned links[6] = {0, 3, 4, 8, 9, 10};
         static const char *const what[6] = {"w", "b", "s", "head", "upper", "lower"};
-        for (int k = 0; eu && k < 6; k++) { char nm[64]; eu_link_name(eu, links[k], nm); n += snprintf(g + n, sizeof g - n, " %s=%s", what[k], nm[0] ? nm : "-"); }
+        for (int k = 0; eu && k < 6 && n < sizeof g; k++) {
+            char nm[64];
+            eu_link_name(eu, links[k], nm);
+            n = log_append(g, sizeof g, n, " %s=%s", what[k], nm[0] ? nm : "-");
+        }
     }
     if (strcmp(g, last_gear)) { snprintf(last_gear, sizeof last_gear, "%s", g); obs_event_push(6, frame, g); }
 }
@@ -886,14 +899,19 @@ static int obs_live(void) {   /* is this build the one the game runs now? (the h
 /* Nearby actors, once a second, by the writer thread (a walk of the whole actor tree is ~21 ms: not the game thread's):
    read only, from the actor the game thread last saw as you (obs_near_player), every actor within 25 m of you or him.
    Record 10 (raw deflate): {u64 frame, ns} then lines "name x y z". */
-static _Atomic uintptr_t obs_near_player;
+static pthread_mutex_t obs_near_lock = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t obs_near_player;
 static float obs_near_at[2][3];
-static _Atomic unsigned long long obs_near_frame;
+static uint64_t obs_near_frame;
 static size_t obs_near_take(uint8_t *out, size_t size) {
-    uintptr_t player = atomic_load(&obs_near_player);
+    float at[2][3];
+    pthread_mutex_lock(&obs_near_lock);
+    uintptr_t player = obs_near_player;
+    uint64_t frame = obs_near_frame;
+    memcpy(at, obs_near_at, sizeof at);
+    pthread_mutex_unlock(&obs_near_lock);
     if (!player) return 0;
-    float at[2][3]; memcpy(at, obs_near_at, sizeof at);
-    uint64_t frame = atomic_load(&obs_near_frame), ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     memcpy(out, &frame, 8); memcpy(out + 8, &ns, 8);
     size_t len = 16;
     uintptr_t root = fuse_root(player + 0x390), stack[256]; unsigned sp = 0, seen = 0;
@@ -979,10 +997,14 @@ static void *obs_writer(void *unused) {
     atomic_store(&obs_thread_on, 0);
     return NULL;
 }
-static void obs_push(const struct rec_frame *r) {   /* (the game thread: one frame into the ring) */
+static void obs_push(const struct rec_frame *r, uintptr_t player) {   /* (the game thread: one frame into the ring) */
     obs_frame_now = r->frame;
-    memcpy(obs_near_at[0], r->you, sizeof r->you); memcpy(obs_near_at[1], r->him, sizeof r->him); atomic_store(&obs_near_frame, r->frame);
-    if (obs_is_off()) return;
+    pthread_mutex_lock(&obs_near_lock);
+    obs_near_player = player;
+    obs_near_frame = r->frame;
+    memcpy(obs_near_at[0], r->you, sizeof r->you);
+    memcpy(obs_near_at[1], r->him, sizeof r->him);
+    pthread_mutex_unlock(&obs_near_lock);
     if (!obs_path[0]) {
         time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
         const char *home = getenv("HOME");
@@ -1037,16 +1059,24 @@ static void rec_take(uintptr_t player, uint64_t frame) {
             if (body_models[w][from].changed == frame) r->fresh[w] |= (uint16_t)(1u << p);
         }
     }
-    atomic_store(&obs_near_player, player);
-    if (!obs_is_off()) { obs_skel_take(r, frame); obs_side_take(r, player, him); obs_side_events(player, him, frame); obs_rock_parts(r); obs_scan_step(r); }
-    anim_cmds(player, r->you_cmds, sizeof r->you_cmds);
-    r->player_life = melee_life(player);
-    char enemy_name[64];
-    r->enemy_life = lonk_enemy_left && melee_enemy && actor_name_at(melee_enemy, enemy_name) &&
-                    !strncmp(enemy_name, "Enemy_", 6) ? melee_life(melee_enemy) : -1;
-    r->melee_contacts = melee_contacts;
-    r->melee_active = melee_weapon != 0;
-    r->friendly_fire = melee_friendly();
+    int observe = !obs_is_off();
+    char cmds[400];
+    anim_cmds(player, cmds, sizeof cmds);
+    snprintf(r->you_cmds, sizeof r->you_cmds, "%s", cmds);
+    if (observe) {
+        obs_skel_take(r, frame);
+        obs_side_take(r, player, him);
+        obs_side_events(player, him, frame, cmds);
+        obs_rock_parts(r);
+        obs_scan_step(r);
+        r->player_life = melee_life(player);
+        char enemy_name[64];
+        r->enemy_life = lonk_enemy_left && melee_enemy && actor_name_at(melee_enemy, enemy_name) &&
+                        !strncmp(enemy_name, "Enemy_", 6) ? melee_life(melee_enemy) : -1;
+        r->melee_contacts = melee_contacts;
+        r->melee_active = melee_weapon != 0;
+        r->friendly_fire = melee_friendly();
+    }
     memcpy(r->said, lonk_said, sizeof r->said); lonk_said[0] = 0;
     r->you_climb = (int8_t)lonk_you_climb;
     r->gait = (int8_t)lonk_gait; r->kind = (int8_t)lonk_kind; r->climb = (int8_t)lonk_climb; r->clip = (int8_t)lonk_climb_clip;
@@ -1097,7 +1127,7 @@ static void rec_take(uintptr_t player, uint64_t frame) {
             r->over[w] = r->under[w] = r->under_deg[w] = r->water[w] = NAN;
             if (!isfinite(pos[0])) continue;
             float ws;
-            if (water_surface(pos[0], pos[2], pos[1] + 3, pos[1] - 40, &ws)) r->water[w] = ws - pos[1];
+            if (observe && water_surface(pos[0], pos[2], pos[1] + 3, pos[1] - 40, &ws)) r->water[w] = ws - pos[1];
             if (ray_floor(pos[0], pos[2], pos[1] + 12, pos[1] + 1.9f, &h, NULL)) r->over[w] = h - pos[1];
             if (ray_floor(pos[0], pos[2], pos[1] + 0.7f, pos[1] - 20, &h, &up)) { r->under[w] = h - pos[1]; r->under_deg[w] = acosf(fminf(up, 1)) * 57.3f; }
         }
@@ -1106,7 +1136,7 @@ static void rec_take(uintptr_t player, uint64_t frame) {
     rec_head = (rec_head + 1) % REC_FRAMES;
     if (rec_count < REC_FRAMES) rec_count++;
     if (!alarms_off) alarm_check(r, q);
-    obs_push(r);
+    if (observe) obs_push(r, player);
     rec_spent_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; rec_spent_n++;
     if (!alarm_stats_ns) alarm_stats_ns = t0;
     if (t0 - alarm_stats_ns >= 60000000000ull) {   /* a line a minute: how often each test went off, on him and on you */

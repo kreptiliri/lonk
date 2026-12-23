@@ -67,6 +67,7 @@ static void pouch_show(uintptr_t player) {
 }
 /* "survey drop <name prefix|all>": body pieces leave Lonk. There's no delete yet, so each one is hidden (view mask 0) and put
    50 m under where it stands, out of the player's reach and interaction search. */
+static void lonk_body_lost(void);
 static void drop_run(void) {
     static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
     static const uint32_t w_mask[] = {0x79449008, 0xb9401009, 0x6b08013f, 0x1a883128, 0x34000168};
@@ -77,10 +78,9 @@ static void drop_run(void) {
     unsigned dropped = 0;
     for (unsigned i = 0; i < stalker_count;) {
         if (!all && strncmp(stalkers[i].name, drop_request, len)) { ++i; continue; }
-        uintptr_t actor = stalkers[i].actor, name = read_ptr(actor + GAME_ACTOR_NAME);
-        char text[64] = {0};
+        uintptr_t actor = stalkers[i].actor;
         float pos[3];
-        int live = name && read_mem(name, text, sizeof text - 1) && !strcmp(text, stalkers[i].name);   /* gone already: just forget it */
+        int live = stalker_live(i);
         uintptr_t model = live && get_model && set_mask ? get_model(actor) : 0;
         if (model) set_mask(model, 0);
         if (live && read_mem(actor + ACTOR_POS, pos, sizeof pos) && valid_xyz(pos)) {
@@ -88,7 +88,9 @@ static void drop_run(void) {
             survey_force((void *)actor, matrix, 0);
         }
         fprintf(stderr, "[survey] drop: %s (%#llx) live=%d hidden=%d\n", stalkers[i].name, (unsigned long long)actor, live, model != 0);
+        if (!strcmp(stalkers[i].name, "PouchPlayer")) lonk_body_lost();
         stalkers[i] = stalkers[--stalker_count];
+        stalker_id[i] = stalker_id[stalker_count];
         dropped++;
     }
     if (!dropped) fprintf(stderr, "[survey] drop: nothing named %s*\n", drop_request);
@@ -122,7 +124,7 @@ static void dress_log(const char *when, uintptr_t player) {
         if (all_created && all_created(eu)) {   /* again every check: a piece's model can arrive after the piece (real armor loads first) */
             static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
             uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_model, 5);
-            uintptr_t world_model = get_model ? get_model(player) : 0;
+            uintptr_t world_model = player && get_model ? get_model(player) : 0;
             dress_show(eu, world_model ? read_ptr(world_model + 0x60) : 0, false);
         }
     }
@@ -200,7 +202,6 @@ static void dress_keep(uintptr_t player) {
    actor+0x390 = {child, child, parent | bits, key (low 32 bits)}, and a weapon makes its part right after itself (your
    sword d86c, its rock d86d; his d86f, d870). So: the few actors numbered just after his weapon, near it, stuck in the
    menu's scene. Read only, a few reads a frame. */
-static int actor_name_at(uintptr_t actor, char out[64]);
 static unsigned fuse_turn;
 static unsigned fuse_show(uintptr_t eu, uintptr_t world, bool quiet) {
     static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
@@ -215,17 +216,33 @@ static unsigned fuse_show(uintptr_t eu, uintptr_t world, bool quiet) {
        his weapon, bow or shield changes */
     static uintptr_t found[3][4], had[3];
     static unsigned got[3], age;
+    static uint32_t keys[3][4];
     uintptr_t has[3] = {eu_link_actor(eu, 0), eu_link_actor(eu, 3), eu_link_actor(eu, 4)};
-    for (unsigned k = 0; k < 3; k++)
-        if (has[k] != had[k]) { got[k] = fuse_parts(eu, found[k], k); had[k] = has[k]; }
-    if (++age >= 5) { unsigned k = (age = 0, ++fuse_turn % 3); got[k] = fuse_parts(eu, found[k], k); }   /* one of the three every 5 frames */
+    unsigned turn = 3;
+    if (++age >= 5) { age = 0; turn = ++fuse_turn % 3; }
+    for (unsigned k = 0; k < 3; k++) {
+        if (has[k] == had[k] && k != turn) continue;
+        got[k] = fuse_parts(eu, found[k], k);
+        had[k] = has[k];
+        for (unsigned j = 0; j < got[k]; j++) keys[k][j] = fuse_key(found[k][j] + 0x390);
+    }
     uintptr_t parts[4];
     unsigned n = 0;
     for (unsigned k = 0; k < 3; k++)
         for (unsigned j = 0; j < got[k] && n < 4; j++) {
             int dup = 0;
             for (unsigned i = 0; i < n; i++) dup |= parts[i] == found[k][j];
-            if (!dup) parts[n++] = found[k][j];
+            if (dup) continue;
+            float pos[3];
+            char name[ACTOR_NAME_CAP];
+            uintptr_t part = found[k][j];
+            if (!has[k] || !keys[k][j] || fuse_lookup(has[k] + 0x390, keys[k][j]) != part ||
+                !actor_name_at(part, name) || !read_mem(part + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos)) {
+                had[k] = 0;
+                got[k] = 0;
+                break;
+            }
+            parts[n++] = part;
         }
     for (unsigned i = 0; i < n; i++) {
         uintptr_t model = get_model(parts[i]);
@@ -248,9 +265,9 @@ static uintptr_t orphan[4];
 static uint32_t orphan_key[4];
 static unsigned orphan_n, orphan_left;
 static void fuse_orphans_note(uintptr_t eu) {
+    if (orphan_left) return;
     uintptr_t parts[4];
     unsigned n = fuse_parts(eu, parts, 3);
-    if (orphan_left) return;   /* (a second re-copy before the check: the first list is the old one) */
     for (unsigned i = 0; i < n; i++) { orphan[i] = parts[i]; orphan_key[i] = fuse_key(parts[i] + 0x390); }
     orphan_n = n; orphan_left = n ? 90 : 0;
 }
@@ -297,8 +314,6 @@ static unsigned dress_show(uintptr_t eu, uintptr_t world, bool quiet) {
         if (!valid(link)) continue;
         link_ref ref = get(link);
         if (!ref.actor) continue;
-        char text[64] = {0};
-        read_mem(read_ptr(ref.actor + GAME_ACTOR_NAME), text, sizeof text - 1);
         uintptr_t model = get_model(ref.actor), scene = model ? read_ptr(model + 0x60) : 0;
         if (model && !lonk_twin && (slot < 8 || (slot >= 11 && slot < 18))) set_mask(model, 0);   /* out of twins: weapons stay hidden */
         else if (model && world && scene != world) {
@@ -306,14 +321,18 @@ static unsigned dress_show(uintptr_t eu, uintptr_t world, bool quiet) {
             set_mask(model, 0xffffffffu);
             moved++;
             if (scene) fuse_menu_scene = scene;
-            if (!quiet) fprintf(stderr, "[survey] dress show: link %d %s (%#llx) model=%#llx scene %#llx -> %#llx\n", slot, text, (unsigned long long)ref.actor,
+            if (!quiet) {
+                char text[64] = {0};
+                read_mem(read_ptr(ref.actor + GAME_ACTOR_NAME), text, sizeof text - 1);
+                fprintf(stderr, "[survey] dress show: link %d %s (%#llx) model=%#llx scene %#llx -> %#llx\n", slot, text, (unsigned long long)ref.actor,
                     (unsigned long long)model, (unsigned long long)scene, (unsigned long long)world);
+            }
         }
         if (ref.held) __atomic_fetch_sub((int32_t *)(ref.actor + 0x1b0), 1, __ATOMIC_SEQ_CST);
     }
     return moved;
 }
-static void dress_run(void) {
+static void dress_run(uintptr_t player) {
     static const uint32_t w_equip[] = {0xd10383ff, 0xa9087bfd, 0xa9096ffc, 0xa90a67fa, 0xa90b5ff8, 0xa90c57f6};
     void (*equip)(uintptr_t, uint32_t, const char **, int32_t, bool, bool) =
         (void (*)(uintptr_t, uint32_t, const char **, int32_t, bool, bool))game_fn(0x1b6cd78, w_equip, 6);
@@ -349,7 +368,7 @@ static void dress_run(void) {
         }
         dress_watch = 600;
     }
-    dress_log("called", 0);
+    dress_log("called", player);
 }
 /* The name of the piece in one link of an equipment user ("" if none; links as in dress_show), through the same calls */
 static void eu_link_name(uintptr_t eu, unsigned index, char out[64]) {
@@ -390,11 +409,11 @@ static void eu_scan(uintptr_t eu) {
 }
 /* "survey peek wscan": what an equipment user's weapon (link 0) and shield (4) point at, looking for the fused part: actor
    pointers and ActorLinks in the actor and one pointer deeper, by name */
-static int actor_name_at(uintptr_t actor, char out[64]) {
+static int actor_name_at(uintptr_t actor, char out[ACTOR_NAME_CAP]) {
     uintptr_t np = read_ptr(actor + GAME_ACTOR_NAME);
     out[0] = 0;
-    if (np < 0x100000000ull || np > 0x7fffffffffffull || !read_mem(np, out, 63)) return 0;
-    out[63] = 0;
+    if (np < 0x100000000ull || np > 0x7fffffffffffull || !read_mem(np, out, ACTOR_NAME_CAP - 1)) return 0;
+    out[ACTOR_NAME_CAP - 1] = 0;
     int k = 0;
     while (out[k] && (isalnum((unsigned char)out[k]) || out[k] == '_')) k++;
     return k >= 4 && !out[k];
@@ -492,6 +511,15 @@ static KEEP float lonk_draw_at = 0.12f, lonk_put_at = 0.15f;   /* how far into t
 static int duel_bow, coop_active;
 static int rival_quiet(void);
 static int melee_friendly(void);
+static int draw_was, draw_reaching, draw_fresh;
+static unsigned draw_settle;
+static void twin_reset(void) {
+    draw_was = draw_reaching = draw_fresh = draw_settle = 0;
+    lonk_armed = lonk_shield = lonk_bow = lonk_arm_blunt = lonk_arm_fused = 0;
+    lonk_equip_clip = bow_legs = duel_bow = 0;
+    lonk_winding = 0;
+    if (lonk_emote == GAIT_EQUIP) lonk_emote_left = 0;
+}
 static void twin_draw(uintptr_t player) {
     static const uint32_t w_draw[] = {0xd102c3ff, 0xa9067bfd, 0xa90767fa, 0xa9085ff8, 0xa90957f6, 0xa90a4ff4};
     static const uint32_t w_drawn[] = {0xd101c3ff, 0xa9017bfd, 0xf90013fb, 0xa90367fa, 0xa9045ff8, 0xa90557f6};
@@ -500,9 +528,7 @@ static void twin_draw(uintptr_t player) {
     void (*sheathe)(uintptr_t, uint32_t, uint32_t) = (void (*)(uintptr_t, uint32_t, uint32_t))game_fn(0x4f5194, w_sheathe, 6);
     bool (*drawn)(uintptr_t, uint32_t) = (bool (*)(uintptr_t, uint32_t))game_fn(0x3e322c, w_drawn, 6);
     uintptr_t pe = pouch_eu(player);
-    if (!draw || !sheathe || !drawn || !pe) return;
-    static int was, reaching, fresh;   /* reaching: 1 drawing, 2 putting away (his clip is on its way); fresh: it's started over */
-    static unsigned settle;   /* frames he's had to stop in (you'd stopped walking, he was still braking: they just switched) */
+    if (!draw || !sheathe || !drawn || !pe || !companion_present()) { twin_reset(); return; }
     /* Guarding with an empty sword hand still draws the shield. Keep the
        sword's reach animation and armed poses independent of that hand. */
     int yours = drawn(pe, 0), shield = drawn(pe, 4);
@@ -530,22 +556,22 @@ static void twin_draw(uintptr_t player) {
     if (rival_quiet()) yours = shield = lonk_bow = 0;
     lonk_armed = yours;
     lonk_arm_blunt = yours && ((test_combo && test_blunt) || bb_bool(player, "WeaponBlunt") == 1);
-    if (yours) { int v = bb_bool(player, "IsAttachedWeapon"); if (v != -9) lonk_arm_fused = v == 1; }
-    if (yours != was) fprintf(stderr, "[survey] twins: you %s your weapons, so does he\n", yours ? "draw" : "put away");
-    was = yours;
+    if (yours) { int v = bb_bool(player, "IsAttachedWeapon"); if (v == 0 || v == 1) lonk_arm_fused = v == 1; }
+    if (yours != draw_was) fprintf(stderr, "[survey] twins: you %s your weapons, so does he\n", yours ? "draw" : "put away");
+    draw_was = yours;
     int clip_on = lonk_emote == GAIT_EQUIP && lonk_emote_left, playing = clip_on && lonk_gait == GAIT_EQUIP;
     float loop = 0;
     if (playing && lonk_body) read_mem(lonk_body + 0x1e0, &loop, sizeof loop);
-    if (reaching && (!clip_on || (reaching == 1) != yours)) reaching = 0;   /* cut short, or you changed your mind: they just switch */
-    if (playing && loop < 0.15f) fresh = 1;   /* (the slot shows the last clip's loop for a frame or two) */
+    if (draw_reaching && (!clip_on || (draw_reaching == 1) != yours)) draw_reaching = 0;   /* cut short, or you changed your mind: they just switch */
+    if (playing && loop < 0.15f) draw_fresh = 1;   /* (the slot shows the last clip's loop for a frame or two) */
     for (unsigned i = 0; i < stalker_count; i++) {
         if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
         uintptr_t eu = pouch_eu(stalkers[i].actor);
-        if (!eu) continue;
+        if (!eu) { twin_reset(); continue; }
         /* his bow never stays out without yours: the game draws it on him by itself (he's the pause menu's Link: right after
            you picked up arrows it came out and sat in his left hand 80 s, till you picked up a mushroom; measured) */
         if (lonk_bow) {
-            reaching = 0;
+            draw_reaching = 0;
             if (drawn(eu, 0)) sheathe(eu, 0, 0);
             if (drawn(eu, 4)) sheathe(eu, 4, 0);
             lonk_shield = 0;
@@ -565,21 +591,21 @@ static void twin_draw(uintptr_t player) {
         int busy = lonk_emote_left && lonk_emote != GAIT_EQUIP;
         /* A cut can interrupt the reach before the hand gets its sword. */
         int cutting = yours && lonk_gait >= GAIT_CUT1;
-        if (cutting) reaching = 0;
+        if (cutting) draw_reaching = 0;
         int can = !cutting && !lonk_air && !busy && (lonk_gait == GAIT_IDLE || lonk_gait == GAIT_EQUIP) && lonk_v < 0.3f;
-        settle = his == yours || can ? 0 : settle + lonk_ticks;
-        if (his != yours && !cutting && !reaching && !can && settle < 30 && lonk_v < 1.5f) continue;   /* half a second to come to a stop (still walking, it just switches) */
-        if (his != yours && !reaching && can) {
+        draw_settle = his == yours || can ? 0 : draw_settle + lonk_ticks;
+        if (his != yours && !cutting && !draw_reaching && !can && draw_settle < 30 && lonk_v < 1.5f) continue;   /* half a second to come to a stop (still walking, it just switches) */
+        if (his != yours && !draw_reaching && can) {
             int kind = !strcmp(lonk_arm_kind, "Lsword") ? 1 : !strcmp(lonk_arm_kind, "Spear") ? 2 : 0;
             lonk_equip_clip = yours ? 21 + kind : kind ? 23 + kind : 26;
             lonk_emote_start(GAIT_EQUIP);
             if (lonk_gait == GAIT_EQUIP) lonk_gait = -1;   /* from one of these clips to the other: pouch_gait starts it over */
-            reaching = yours ? 1 : 2; fresh = 0;
+            draw_reaching = yours ? 1 : 2; draw_fresh = 0;
             fprintf(stderr, "[survey] twins: he reaches for his %s (%s)\n", lonk_arm_kind, yours ? "draw" : "put away");
         }
-        if (reaching == 1 && (!playing || !fresh || loop < lonk_draw_at)) continue;
-        if (reaching == 2 && (!playing || !fresh || loop < lonk_put_at)) continue;
-        reaching = 0;
+        if (draw_reaching == 1 && (!playing || !draw_fresh || loop < lonk_draw_at)) continue;
+        if (draw_reaching == 2 && (!playing || !draw_fresh || loop < lonk_put_at)) continue;
+        draw_reaching = 0;
         for (unsigned k = 0; k < 2; k++) {   /* each one as yours: with a two-hander your shield stays on your back (tested) */
             uint32_t link = k ? 4 : 0;
             int want = k ? shield : yours;

@@ -719,8 +719,8 @@ static void twin_watch(uintptr_t player) {
     static const uint32_t w_drawn[] = {0xd101c3ff, 0xa9017bfd, 0xf90013fb, 0xa90367fa, 0xa9045ff8, 0xa90557f6};
     bool (*drawn)(uintptr_t, uint32_t) = (bool (*)(uintptr_t, uint32_t))game_fn(0x3e322c, w_drawn, 6);
     static int flag_w = -9, flag_s = -9, seen_w = -9, seen_s = -9, was_w = -9, was_s = -9;   /* (-9: not seen out yet) */
-    if (drawn && drawn(pe, 0)) { int v = bb_bool(player, "IsAttachedWeapon"); if (v != -9) flag_w = v; }
-    if (drawn && drawn(pe, 4)) { int v = bb_bool(player, "IsAttachedShield"); if (v != -9) flag_s = v; }
+    if (drawn && drawn(pe, 0)) { int v = bb_bool(player, "IsAttachedWeapon"); if (v == 0 || v == 1) flag_w = v; }
+    if (drawn && drawn(pe, 4)) { int v = bb_bool(player, "IsAttachedShield"); if (v == 0 || v == 1) flag_s = v; }
     /* A change counts once it has held: the part names for three checks (around a draw or the menu the list misses a part
        for a second, and he re-copied his fused shield over the old one: a second horn floated on him, tested), a flag for
        two; a flag's first look is where it starts, not a change (that was a re-copy too); nothing while the game's paused */
@@ -741,7 +741,8 @@ static void twin_watch(uintptr_t player) {
     /* (the names: one of yours he doesn't have; his having more is fine: your list misses a part now and then, and a part
        fused in the field isn't numbered next to your weapon, so it's on his list after a copy and never on yours) */
     int missing = 0;
-    for (unsigned i = 0; i < stalker_count; i++) {
+    int check_names = nn && names_held >= 2 && strcmp(fused, seen_names);
+    for (unsigned i = 0; check_names && i < stalker_count; i++) {
         if (strcmp(stalkers[i].name, "PouchPlayer")) continue;
         uintptr_t his[4];
         unsigned nh = fuse_parts(pouch_eu(stalkers[i].actor), his, 3);
@@ -752,7 +753,7 @@ static void twin_watch(uintptr_t player) {
             missing |= !has;
         }
     }
-    int names_moved = names_held >= 2 && missing && strcmp(fused, seen_names), flags_moved = flags_held && (flag_w != seen_w || flag_s != seen_s);
+    int names_moved = missing, flags_moved = flags_held && (flag_w != seen_w || flag_s != seen_s);
     if (names_moved || flags_moved || lonk_recopy) {
         lonk_recopy = 0;
         for (unsigned i = 0; i < stalker_count; i++) {
@@ -932,6 +933,45 @@ static int lonk_pick_hide(const float a[3], const float p[3], float out[2]) {
     (void)a; (void)p; (void)out;
     return 0;
 }
+static uint64_t lonk_parts_frame;
+static float vy, water_at, sink, was_sink;
+static unsigned water_look, out_wait, sink_wait, lost, inside_ticks;
+static unsigned whistle_left, whistle_debounce;
+static unsigned jump_rest, detour_left, blocked_run, watch_frames, watch_wanted, stuck_seconds, busy_seconds;
+static float climb_top, climb_in;
+static unsigned climb_open;
+static void lonk_reset_motion(void) {
+    lonk_air = lonk_dive = lonk_swim = lonk_climb = lonk_climb_test = 0;
+    lonk_jump = vy = climb_vy = climb_side_v = lonk_v = 0;
+    climb_jump_t = -1;
+    climb_open = climb_side = lonk_climb_dir = 0;
+    climb_top = climb_in = climb_tilt = climb_yaw = climb_fit_d = climb_fit_t = 0;
+    climb_fit_age = 999;
+    jump_rest = detour_left = blocked_run = watch_frames = watch_wanted = stuck_seconds = busy_seconds = 0;
+    lonk_jump_aimed = lonk_jump_tries = lonk_falling = climb_left = 0;
+    lonk_jump_to[0] = lonk_jump_to[1] = lonk_air_vel[0] = lonk_air_vel[1] = 0;
+    plunge_time = plunge_depth = plunge_start = 0;
+    water_at = sink = was_sink = lonk_swim_sink = 0;
+    water_look = out_wait = sink_wait = 0;
+    lonk_swim_gait = -1;
+    lost = inside_ticks = lonk_parts_inside = lonk_blocked = lonk_no_gain = lonk_you_moved = 0;
+    for (int k = 0; k < 3; k++) { lonk_last_solid[k] = NAN; lonk_pop[k] = 0; }
+#if defined(TOTK_GAME_V143)
+    contact = drawn_contact = (struct contact_pose){0};
+    fik_drop = fik_dy[0] = fik_dy[1] = 0;
+    for (int i = 0; i < 2; i++) { fik_n[i][0] = fik_n[i][2] = 0; fik_n[i][1] = 1; }
+#endif
+}
+static void lonk_body_lost(void) {
+    lonk_reset_motion();
+    lonk_body = 0;
+    lonk_anchored = lonk_emote_left = lonk_emote_late = 0;
+    lonk_gait = -1;
+    whistle_left = whistle_debounce = 0;
+#if defined(TOTK_GAME_V143)
+    twin_reset();
+#endif
+}
 /* Forgets bodies the game has taken apart (a death, a fast travel), before anything else touches them this frame: it runs
    while the game is paused for a load too (lonk_step doesn't), since his gear and weapon code call into his body every frame,
    and that crashed the game once the body's memory was reused. */
@@ -940,25 +980,24 @@ static void stalkers_check(void) {
     uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_body, 5);
     static KEEP uintptr_t had_model;   /* his body once it's had a model */
     for (unsigned i = 0; i < stalker_count;) {
-        uintptr_t actor = stalkers[i].actor, name = read_ptr(actor + GAME_ACTOR_NAME);
-        char text[64] = {0};
-        float pos[3];
+        uintptr_t actor = stalkers[i].actor;
+        int live = stalker_live(i);
         /* a death or a fast travel: the game takes his body apart (model and gear go first, the name much later). Writing
            into it meanwhile (his animation slot goes with it) crashed the game on the second fast travel: so a body that's
            lost its model is gone */
-        int pouch = !strcmp(stalkers[i].name, "PouchPlayer"), modeled = pouch && get_model && get_model(actor);
+        int pouch = !strcmp(stalkers[i].name, "PouchPlayer"), modeled = live && pouch && get_model && get_model(actor);
         if (modeled) had_model = actor;
-        if (!name || !read_mem(name, text, sizeof text - 1) || strcmp(text, stalkers[i].name) ||
-            !read_mem(actor + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos) || (pouch && !modeled && had_model == actor)) {
+        if (!live || (pouch && !modeled && had_model == actor)) {
             if (had_model == actor) had_model = 0;
             lonk_say("[survey] lonk: dropped %s (%#llx)\n", stalkers[i].name, (unsigned long long)actor);
             /* he comes back with a mood running, brain or not (with the brain off he used to stay gone after a death or a
                loading zone), and nothing of the old body carries over: its animation slot (freed with it), a jump, an emote */
             if (!strcmp(stalkers[i].name, "PouchPlayer")) {
                 lonk_respawn_left = 120;
-                lonk_body = 0; lonk_air = lonk_dive = 0; plunge_time = 0; lonk_falling = 0; lonk_jump = 0; lonk_jump_aimed = 0; lonk_emote_left = 0; lonk_v = 0;
+                lonk_body_lost();
             }
             stalkers[i] = stalkers[--stalker_count];
+            stalker_id[i] = stalker_id[stalker_count];
             continue;
         }
         ++i;
@@ -1134,6 +1173,11 @@ static int melee_window(int g, float t) {
 /* The menu twin has a separate weapon. Its Atk body normally stays masked
    even after SensorHit starts. Queue the native filter change and mirror
    the weapon transform until first contact or the end of the strike. */
+static int weapon_rotation_valid(const float r[9]) {
+    for (int i = 0; i < 9; ++i)
+        if (!isfinite(r[i]) || fabsf(r[i]) > 1.01f) return 0;
+    return 1;
+}
 static void melee_update(uintptr_t player, uint64_t frame) {
     static const uint32_t stop_sig[] = {0xa9bc7bfd,0xf9000bf7,0xa90257f6,0xa9034ff4,0x910003fd};
     static const uint32_t body_sig[] = {0xd10183ff,0xa9017bfd,0xa90267fa,0xa9035ff8,0xa90457f6};
@@ -1198,7 +1242,8 @@ static void melee_update(uintptr_t player, uint64_t frame) {
     if (!rb || (melee_weapon && rb != melee.body)) { melee_weapon = 0; return; }
     float r[9], p[3];
     int valid = window && w == current && move && enable && prep && on &&
-                read_mem(w + ACTOR_ROT,r,sizeof r) && read_mem(w + ACTOR_POS,p,sizeof p) && valid_xyz(p);
+                read_mem(w + ACTOR_ROT,r,sizeof r) && weapon_rotation_valid(r) &&
+                read_mem(w + ACTOR_POS,p,sizeof p) && valid_xyz(p);
     if (melee_weapon) {
         uintptr_t coll = read_ptr(rb + 0x150);
         if (coll) melee_contacts = (unsigned)read_ptr(coll + 8);

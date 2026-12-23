@@ -69,6 +69,7 @@ static void rival_look(int menace) {
     if (lonk_outfit == outfit && lonk_twin == twin) return;
     lonk_outfit = outfit;
     lonk_twin = twin;
+    if (!twin) twin_reset();
     dress_slot = -1;
     dress_left = 1;
 }
@@ -293,12 +294,32 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     if (!isfinite(flen) || flen < 0.1f) { fx = 0; fz = 1; } else { fx /= flen; fz /= flen; }
     /* the player's speed (m/s, smoothed), for walking beside him */
     static float last_p[3], player_speed;
+    static uintptr_t last_player;
+    static uint32_t last_id;
+    uint32_t id;
+    if (!valid_xyz(p) || !read_mem(player + 0x10, &id, sizeof id)) return;
+    if (last_player != player || last_id != id) {
+        memcpy(last_p, p, sizeof last_p);
+        last_player = player;
+        last_id = id;
+        player_speed = 0;
+        lonk_you_moved = whistle_left = whistle_debounce = 0;
+#if defined(TOTK_GAME_V143)
+        rv.strike = 0;
+#endif
+    }
     float bow_dy = p[1] - last_p[1];
     int bow_time = 0;
     float moved_p = hypotf(p[0] - last_p[0], p[2] - last_p[2]);
     /* you jumped 15 m in a frame: a respawn after dying (an autosave can be far off) or a load. He'd sprinted over from
        where you died (tested: pop next to me) */
     if (moved_p > 15) lonk_you_moved = 30;
+#if defined(TOTK_GAME_V143)
+    if (moved_p > 15 || fabsf(bow_dy) > 15) {
+        rv.strike = 0;
+        whistle_left = whistle_debounce = 0;
+    }
+#endif
     player_speed += ((moved_p > 2 ? 0 : moved_p / lonk_dt) - player_speed) * ease(0.2f);
     if (lonk_fake_run) { lonk_fake_run = tick_down(lonk_fake_run); player_speed = fmaxf(player_speed, 8.0f); }   /* (a test: you count as running) */
     /* for copying your run or sprint beside you: your speed over about half a second, and a wide gap between the two,
@@ -353,6 +374,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #endif
     /* PouchPlayer puts itself at 0,0,0: an anchor taken from there (or left far behind) starts 4 m in front of the player */
     if (hypotf(lonk_anchor[0] - p[0], lonk_anchor[2] - p[2]) > 100) {
+        lonk_reset_motion();
         lonk_anchor[0] = p[0] + fx * 4; lonk_anchor[1] = p[1]; lonk_anchor[2] = p[2] + fz * 4;
     }
     if (lonk_brain && !lonk_phase_left) lonk_roll();
@@ -363,6 +385,9 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #if defined(TOTK_GAME_V143)
     char all[256];
     anim_cmds(player, all, sizeof all);
+    int camera = strstr(all, "SelfCamera") ? 2 : strstr(all, "LookPad") ? 1 : 0;
+    float lens[2] = {0};
+    int lens_ok = 0;
     int focus = !strncmp(all,"LockOn",6) || strstr(all,"Bow") || !strncmp(all,"Cut",3);
     /* he keeps an eye out: an enemy seen in the last 3 s, and (with his brain on, once every 25 s) he picks a fight, or
        one time in three hides behind you */
@@ -394,7 +419,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #endif
     float *a = lonk_anchor, target[3] = {p[0], p[1], p[2]}, speed = stalk_speed, stop = stalk_stop;
     int face_player = 1, buddy_face = 0, entering = !lonk_entered;
-    lonk_entered = 1;
+    int relocated = 0;
+    static int to_goto;
     /* stalking you or behind you, he sprints when you do, or when he's fallen behind (more than 8 m off, till he's within 4).
        Behind only had his run: you sprinted off at 8 m/s and he jogged after you at 5.7 (tested) */
     static int stalk_dash;
@@ -408,6 +434,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         float cooldown, draw, reload, opening, heading[2], travel;
         int disengage, heavy;
         uintptr_t owner, twin;
+        uint32_t target_id;
     } duel;
     int coop = 0, medic = 0;
 #if defined(TOTK_GAME_V143)
@@ -428,7 +455,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     previous_hp = hp;
     medic = aid_left != 0;
     int combat_mood = !rv.phase && (lonk_kind == LONK_BUDDY || lonk_kind == LONK_SPAR || lonk_kind == LONK_FIGHT);
-    if (entering) prank = lonk_kind == LONK_FIGHT && !lonk_fight_cooldown && !arc4random_uniform(5);
+    if (!medic && entering) prank = lonk_kind == LONK_FIGHT && !lonk_fight_cooldown && !arc4random_uniform(5);
     if (lonk_enemy_left && !lonk_fake_enemy && melee_enemy && combat_mood) {
         char name[64];
         uint32_t id;
@@ -466,6 +493,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #endif
     const float *foe = coop ? lonk_enemy : p;
     float range_to_foe = coop ? hypotf(foe[0]-a[0],foe[2]-a[2]) : off;
+    if (!medic) lonk_entered = 1;
     switch (medic ? -1 : coop ? LONK_DUEL : lonk_kind) {
 #if defined(TOTK_GAME_V143)
     case -1: {
@@ -518,7 +546,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         break;
     }
     case LONK_RACE: {   /* "race you!": a finish 45 m ahead of you, he sprints past you to it; first there, he hops for joy, beaten, he sulks */
-        static float finish[2];
+        static float finish[2], best;
+        static unsigned stalled;
         static int done, ready;
         static unsigned wait_left;
         /* set from the panel you're standing at your mouse, not running ("no race" every time, seen): he waits beside you,
@@ -548,39 +577,68 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                 lonk_enter(LONK_STALK, 300); target[0] = a[0]; target[2] = a[2]; break;
             }
             d -= 1;
+            best = d;
+            stalled = 0;
+            unsigned budget = (unsigned)ceilf(60.f * (d / LONK_RUN + 4.f));
+            if (lonk_brain && lonk_phase_left < budget) lonk_phase_left = budget;
             finish[0] = p[0] + fx * d; finish[1] = p[2] + fz * d;
             lonk_say("[survey] lonk: race you! (to %.0f m ahead)\n", d);
         }
         float him = hypotf(finish[0] - a[0], finish[1] - a[2]), you = hypotf(finish[0] - p[0], finish[1] - p[2]);
+        if (you <= best - .25f) { best = you; stalled = 0; }
+        else stalled += lonk_ticks;
         target[0] = finish[0]; target[2] = finish[1]; stop = 0.3f; face_player = 0;
         speed = fmaxf(LONK_RUN, player_speed + 0.6f);   /* about your pace: at block's overtaking boost (+2.5) he won every time (seen) */
         if (!done && him < 0.8f) {
             done = 1;
             lonk_say("[survey] lonk: wins the race\n");
             lonk_enter(LONK_STALK, 300); lonk_emote_start(GAIT_JUMP);
-        } else if (!done && you < 1.5f && him > 2) {   /* you got there first */
+        } else if (!done && you < 1.5f) {   /* you got there first */
             done = 1;
             lonk_say("[survey] lonk: you won the race\n");
             lonk_enter(LONK_STALK, 300); lonk_emote_start(GAIT_SULK);
-        } else if (lonk_phase_left <= 1 || (!done && lonk_ticks && you > 40)) lonk_enter(LONK_STALK, 300);   /* (you ran off elsewhere) */
+        } else if (lonk_phase_left <= 1 || you > best + 6 || stalled >= 240) lonk_enter(LONK_STALK, 300);   /* (you ran off elsewhere) */
         break;
     }
-    case LONK_PHOTO: {   /* your camera's out: into the shot (3.5 m in front of you, a little to one side; a selfie: just behind your
-                            shoulder), facing you, and he stays in it till 2 s after you put it away */
-        static float spot[2];
-        static unsigned after;
+    case LONK_PHOTO: {
+#if defined(TOTK_GAME_V143)
+        static float spot[2], side;
+        static unsigned after, plan_left, blocked;
+        static int have_spot;
         if (entering) {
-            float side = arc4random_uniform(2) ? 0.8f : -0.8f, rx = -fz, rz = fx;
-            if (lonk_you_camera == 2) { spot[0] = p[0] - fx * 1.0f + rx * side; spot[1] = p[2] - fz * 1.0f + rz * side; }
-            else { spot[0] = p[0] + fx * 3.5f + rx * side; spot[1] = p[2] + fz * 3.5f + rz * side; }
-            lonk_photo_there = 0; after = 0;
-            if (!lonk_brain && lonk_home == LONK_PHOTO) lonk_home = LONK_STALK;   /* (set as a mood: one photobomb, then he follows you) */
+            side = arc4random_uniform(2) ? .8f : -.8f;
+            lonk_photo_there = have_spot = 0;
+            after = plan_left = blocked = 0;
+            if (!lonk_brain && lonk_home == LONK_PHOTO) lonk_home = LONK_STALK;
         }
-        target[0] = spot[0]; target[2] = spot[1]; speed = LONK_SPRINT; stop = 0.2f;
-        face_player = hypotf(spot[0] - a[0], spot[1] - a[2]) < 1;
-        if (!lonk_photo_there && hypotf(spot[0] - a[0], spot[1] - a[2]) < 0.4f) { lonk_photo_there = 1; lonk_say("[survey] lonk: in your shot\n"); }
-        after = lonk_you_camera ? 0 : after + lonk_ticks;
-        if (after > 120 && lonk_phase_left > 1) lonk_phase_left = 1;   /* (ends next frame) */
+        plan_left = tick_down(plan_left);
+        int plan = entering || (camera && (camera != lonk_you_camera || !plan_left));
+        struct photo_view view;
+        float c[9];
+        int live = (plan || have_spot) && lonk_read_camera(player, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c) &&
+                   photo_basis(c, p, &view);
+        if (plan) {
+            plan_left = 12;
+            if (!live || !lonk_photo_there || camera != lonk_you_camera || !photo_visible(&view,a))
+                have_spot = photo_plan(live ? &view : NULL, p, a, fx, fz, camera == 2, &side, spot);
+            if (entering) lonk_say("[survey] lonk: photo %s, %s\n", live ? "camera" : "player facing",
+                                   have_spot ? "approaching" : "no safe spot");
+        }
+        blocked = have_spot ? 0 : blocked + lonk_ticks;
+        target[0] = have_spot ? spot[0] : a[0];
+        target[2] = have_spot ? spot[1] : a[2];
+        speed = LONK_SPRINT; stop = .2f;
+        float distance = hypotf(target[0]-a[0], target[2]-a[2]);
+        face_player = distance < 1;
+        lens_ok = live && have_spot && distance < .4f && lonk_v < .3f && photo_visible(&view,a);
+        if (lens_ok) {
+            lens[0] = view.eye[0]; lens[1] = view.eye[2];
+            if (!lonk_photo_there) lonk_say("[survey] lonk: in your shot\n");
+        }
+        lonk_photo_there = lens_ok;
+        after = camera ? 0 : after + lonk_ticks;
+        if (after > 120 || blocked >= 90) lonk_phase_left = 0;
+#endif
         break;
     }
     case LONK_DUEL: {
@@ -599,6 +657,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             duel.owner = player;
             duel.twin = twin;
             lonk_emote_left = 0;
+        }
+        if (coop && duel.target_id != enemy_id) {
+            duel.target_id = enemy_id;
+            duel.committed = duel.tagged = duel_bow = 0;
+            duel.clock = duel.travel = duel.draw = 0;
         }
         if (!coop) duel.health = rv.health;
         else duel.health.apples = -1;
@@ -703,7 +766,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         /* Only the training dummy still uses the looping practice swing. */
         if (!lonk_fake_enemy) {
             lonk_sparring = 0;
-            lonk_phase_left = 1;
+            if (!lonk_brain && (lonk_home < 0 || lonk_home == LONK_SPAR)) lonk_home = LONK_BUDDY;
+            lonk_phase_left = 0;
             break;
         }
         lonk_you_swung += lonk_ticks;
@@ -728,14 +792,15 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #if defined(TOTK_GAME_V143)
             if (ground_mode == GROUND_TERRAIN) spot_near(p, fx, fz, at);
 #endif
+            relocated = a[0] != at[0] || a[2] != at[1];
+            if (relocated) lonk_reset_motion();
             a[0] = at[0]; a[2] = at[1];
         }
         speed = stalk_dash ? LONK_SPRINT : LONK_RUN; stop = 1.2f; break;
     case LONK_WANDER: {
         /* after a wander and its emote, a couple of seconds' rest and he's off somewhere else (with the brain off, a
            wander used to be one trip, then standing there for the rest of the hour); a "goto" stays put */
-        static int to_goto;
-        static unsigned rest;
+        static unsigned rest, rest_goal;
         if (entering && lonk_goto_set) {   /* right of the player is (-fz, fx) */
             lonk_wander[0] = p[0] - fz * lonk_goto[0] + fx * lonk_goto[1]; lonk_wander[2] = p[2] + fx * lonk_goto[0] + fz * lonk_goto[1];
             lonk_goto_set = 0; to_goto = 1;
@@ -743,9 +808,10 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         } else if (entering) { lonk_pick_wander(a, p); to_goto = 0; }
         static float pace;   /* a stroll, one trip in three a jog (always running there looked like an errand) */
         if (entering && !to_goto) pace = arc4random_uniform(3) ? LONK_WALK : LONK_RUN;
-        if (entering) rest = 0;
+        if (entering && !to_goto) { rest = 0; rest_goal = 120 + arc4random_uniform(120); }
         int there = hypotf(lonk_wander[0] - a[0], lonk_wander[2] - a[2]) <= 0.35f;
-        if (!to_goto && there && lonk_emoted && !lonk_emote_left && (rest += lonk_ticks) > 120 + arc4random_uniform(120)) {
+        if (!to_goto && there && lonk_emoted && !lonk_emote_left && (rest += lonk_ticks) >= rest_goal) {
+            rest_goal = 120 + arc4random_uniform(120);
             lonk_pick_wander(a, p); lonk_emoted = 0; rest = 0; pace = arc4random_uniform(3) ? LONK_WALK : LONK_RUN;
         }
         target[0] = lonk_wander[0]; target[2] = lonk_wander[2]; speed = to_goto ? lonk_goto_speed : pace ? pace : LONK_WALK; stop = 0.3f; face_player = 0; break;
@@ -781,6 +847,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         float side = lonk_buddy_side;
         if (entering) { side = lonk_buddy_side = arc4random_uniform(2) ? 1 : -1; look_left = 0; squeezed = 0; lonk_buddy_round = 0; }
         /* you turn round: he stays on the side he's on and turns with you, instead of crossing over to his old side */
+        buddy_swap_hold = entering ? 0 : tick_down(buddy_swap_hold);
         lonk_buddy_round = tick_down(lonk_buddy_round);
         float lat = (a[0] - p[0]) * -fz + (a[2] - p[2]) * fx;   /* his offset to your right (side 1) */
         if (!lonk_buddy_round && !squeezed && fabsf(lat) > 0.8f && (lat > 0) != (side > 0)) {
@@ -803,7 +870,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             buddy_room = here;
             /* (once he's swapped, he stays 2 s: on a narrow steep top neither side had room, and he swapped every quarter
                second, running round you in circles for 7 s: the recorder, 2026-11-06) */
-            buddy_swap_hold = tick_down(buddy_swap_hold);
             if (here < 1.0f && there > here + 0.4f && !buddy_swap_hold) {
                 side = lonk_buddy_side = -side; lonk_buddy_round = 150; buddy_swap_hold = 120; buddy_room = there;
                 lonk_say("[survey] lonk: buddy: no room on that side (%.1f m), the other side\n", here);
@@ -964,9 +1030,10 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     /* arrived somewhere on a wander: looks around, looks up, or has a snack (which is sometimes gross) */
     if (!lonk_emoted && !lonk_emote_left) {
         float lx = a[0] - p[0], lz = a[2] - p[2], ll = hypotf(lx, lz);
-        if (lonk_kind == LONK_WANDER && lonk_v < 0.3f && contact.drop <= 0 && hypotf(target[0] - a[0], target[2] - a[2]) <= stop + 0.05f) {
+        if (!medic && lonk_kind == LONK_WANDER && lonk_v < 0.3f && contact.drop <= 0 && hypotf(target[0] - a[0], target[2] - a[2]) <= stop + 0.05f) {
             static const int pick[] = {GAIT_LOOK, GAIT_LOOK, GAIT_LOOK, GAIT_LOOKUP, GAIT_LOOKUP, GAIT_EAT, GAIT_EAT, GAIT_MEAL};
-            lonk_emote_start(pick[arc4random_uniform(sizeof pick / sizeof *pick)]);
+            if (lonk_armed) lonk_emoted = 1;
+            else lonk_emote_start(pick[arc4random_uniform(sizeof pick / sizeof *pick)]);
         } else if (lonk_kind == LONK_BEHIND && (lonk_brain || lonk_home != -1) && !entering && ll > 0.5f && ll < 4 && (fx * lx + fz * lz) / ll > 0.8f) lonk_emote_start(GAIT_SURPRISE);
         if (lonk_emote_left) lonk_emoted = 1;
     }
@@ -1219,8 +1286,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     lonk_fake_climbjump = tick_down(lonk_fake_climbjump);
     lonk_you_climbjump = strstr(all, "ClimbJump") != NULL || lonk_fake_climbjump;
     {   /* your camera comes out (the pad up, or a selfie): he photobombs it */
-        int camera = strstr(all, "SelfCamera") ? 2 : strstr(all, "LookPad") ? 1 : 0;
-        if (!rv.phase && !dueling && camera && !lonk_you_camera && hypotf(p[0] - a[0], p[2] - a[2]) < 30 && lonk_kind != LONK_FIGHT && lonk_kind != LONK_MAD &&
+        if (!rv.phase && !dueling && !medic && !lonk_enemy_left && lonk_kind != LONK_PHOTO &&
+            !(lonk_kind == LONK_WANDER && to_goto) && camera && !lonk_you_camera && hypotf(p[0] - a[0], p[2] - a[2]) < 30 && lonk_kind != LONK_FIGHT && lonk_kind != LONK_MAD &&
             lonk_kind != LONK_STAY && lonk_kind != LONK_SPAR &&   /* (staying means staying) */
             !lonk_air && !lonk_swim && !lonk_climb) {
             lonk_say("[survey] lonk: your camera! photobombs it\n");
@@ -1229,6 +1296,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         }
         lonk_you_camera = camera;
     }
+    whistle_left = tick_down(whistle_left);
+    whistle_debounce = tick_down(whistle_debounce);
     int whistle_consumed = 0;
     for (int slot = 0; slot < 4 && cur; slot++) {
         char *bar = strchr(cur, '|'), cmd[48];
@@ -1241,6 +1310,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             if (!strcmp(cmd,"HorseCall") || !strcmp(cmd,"CallComeon")) {
                 rival_end();
                 dueling = duel.committed = cut = shot = 0;
+                whistle_left = 0; whistle_debounce = 10;
                 whistle_consumed = 1;
             }
             continue;
@@ -1262,16 +1332,18 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             lonk_you_swung = 0;
             if (lonk_kind != LONK_SPAR) { lonk_say("[survey] lonk: fights beside you\n"); lonk_enter(LONK_SPAR, 1800); }
         } else if (!strcmp(cmd, "HorseCall") || !strcmp(cmd, "CallComeon")) {   /* you whistled: he comes; whistle again right after: he stays */
-            static uint64_t last_whistle;
-            if (frame - last_whistle < 10) { last_whistle = frame; continue; }   /* (one whistle, seen in two of your slots) */
-            if (lonk_kind == LONK_BUDDY && frame - last_whistle < 300) {   /* (a whistle lasts nearly 3 s: again within 5 s) */
+            rv.strike = 0;
+            if (whistle_debounce) continue;
+            whistle_debounce = 10;
+            int twice = lonk_kind == LONK_BUDDY && whistle_left;
+            whistle_left = twice ? 0 : 300;
+            if (twice) {
                 lonk_say("[survey] lonk: you whistled twice, he stays\n");
                 lonk_enter(LONK_STAY, 216000000);
             } else if (lonk_kind != LONK_BUDDY) {
                 lonk_say("[survey] lonk: you whistled, he comes\n");
                 lonk_enter(LONK_BUDDY, 900);
             }
-            last_whistle = frame;
         } else if (!strcmp(cmd, "UltraHandStart") || !strncmp(cmd, "LookAround", 10) || !strcmp(cmd, "Talk") || !strcmp(cmd, "TalkHello")) react = GAIT_LOOK;
         else if (!strncmp(cmd, "OpenTreasureBox", 15) || !strcmp(cmd, "Get") || !strcmp(cmd, "GetCookingVeryGood") || !strcmp(cmd, "GetCookingGood")) react = GAIT_JUMP;
         else if (!strcmp(cmd, "GetCookingBad")) react = GAIT_YUCK;
@@ -1587,12 +1659,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
            that worked last time first, so he doesn't dither), then the other; boxed in, he stands still */
         static int steer = 1;
         static float detour[2];
-        static unsigned detour_left;   /* a way round, kept for a third of a second so he doesn't flip between sides */
-        static unsigned blocked_run;   /* (frames in a row the straight way read blocked) */
         wanted = step > 0.001f;
-        if (step > 0.001f && detour_left && isfinite(a[1]) && way_blocked(a, ux, uz) && !way_blocked(a, detour[0], detour[1])) {
+        int straight_blocked = wanted && isfinite(a[1]) && way_blocked(a, ux, uz);
+        if (straight_blocked && detour_left && !way_blocked(a, detour[0], detour[1])) {
             ux = detour[0]; uz = detour[1]; detour_left = tick_down(detour_left);
-        } else if (step > 0.001f && isfinite(a[1]) && way_blocked(a, ux, uz) && ++blocked_run >= 2) {   /* (2 frames running: a one-frame "blocked" jerked him aside and back) */
+        } else if (straight_blocked && ++blocked_run >= 2) {   /* (2 frames running: a one-frame "blocked" jerked him aside and back) */
             static const float turns[] = {0.524f, 0.785f, 1.571f, 2.094f};
             int found = 0;
             for (int side = 0; side < 2 && !found; side++, steer = -steer)
@@ -1602,7 +1673,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                 }
             if (found) { steer = -steer; detour[0] = ux; detour[1] = uz; detour_left = 20; lonk_stat_detour++; }   /* undo the flip the loop did after the side that worked */
             else { step = 0; detour_left = 0; lonk_stat_boxed++; lonk_v = 0; }
-        } else { detour_left = 0; if (!(step > 0.001f && isfinite(a[1]) && way_blocked(a, ux, uz))) blocked_run = 0; }
+        } else { detour_left = 0; if (!straight_blocked) blocked_run = 0; }
 #endif
         a[0] += ux * step; a[2] += uz * step;
     } else lonk_v = 0;
@@ -1624,7 +1695,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
        the jump and that got him over) */
     float rise = p[1] - a[1], gap = hypotf(target[0] - a[0], target[2] - a[2]);
     static float closest;   /* not getting any closer (sliding along the ledge's foot counts as stuck too) */
-    static unsigned jump_rest;   /* and not hopping on the spot: 2 s between tries */
     unsigned no_gain = lonk_no_gain;
     if (gap < closest - 0.3f || gap > closest + 3 || gap < stop + 0.5f) { closest = gap; no_gain = 0; } else no_gain += lonk_ticks;
     lonk_no_gain = follows ? no_gain : 0;
@@ -1748,14 +1818,12 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     /* a second of trying to get somewhere without getting 0.4 m further: a wander picks somewhere else, a flee turns,
        anything else counts as stuck (three such seconds and he pops back next to you, below) */
     static float watch_from[2];
-    static unsigned watch_frames, watch_wanted, stuck_seconds;
     if (wanted) watch_wanted += lonk_ticks;
     if ((watch_frames += lonk_ticks) >= 60) {
         int stuck = watch_wanted > 40 && hypotf(a[0] - watch_from[0], a[2] - watch_from[1]) < 0.4f && !lonk_climb;
         /* or pacing: 3 s of running somewhere still far off and ending up within 1.5 m of where he was (he ran up and down
            a ledge's edge at full speed for 15 s, getting 0.4 m further every second, tested) */
         static float was_at[3][2];
-        static unsigned busy_seconds;
         int busy = watch_wanted > 40 && hypotf(target[0] - a[0], target[2] - a[2]) > stop + 2;
         busy_seconds = busy ? busy_seconds + 1 : 0;
         if (!stuck && !lonk_climb && busy_seconds >= 3 && hypotf(a[0] - was_at[1][0], a[2] - was_at[1][1]) < 1.5f) {
@@ -1763,7 +1831,11 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             lonk_say("[survey] lonk: pacing up and down, counts as stuck\n");
         }
         memmove(was_at[1], was_at[0], sizeof was_at[0] * 2); was_at[0][0] = watch_from[0]; was_at[0][1] = watch_from[1];
-        if (stuck && lonk_kind == LONK_WANDER) {
+        if (stuck && !medic && (lonk_kind == LONK_PHOTO || lonk_kind == LONK_RACE)) {
+            lonk_enter(LONK_STALK, 300);
+            stuck = 0;
+        }
+        if (stuck && !medic && lonk_kind == LONK_WANDER && !to_goto) {
             lonk_pick_wander(a, p);
             lonk_say("[survey] lonk: stuck, wandering somewhere else\n");
         } else if (stuck && lonk_kind == LONK_FLEE) {
@@ -1964,11 +2036,17 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
 #endif
     if (lonk_kind != LONK_SPAR) lonk_sparring = 0;
     if (lonk_sparring) { face_player = 0; dx = lonk_enemy[0] - a[0]; dz = lonk_enemy[2] - a[2]; }   /* (facing what he swings at) */
-    float hx = face_player ? p[0] - a[0] : dx, hz = face_player ? p[2] - a[2] : dz, hl = hypotf(hx, hz);
+    float hx = face_player ? p[0] - a[0] : dx, hz = face_player ? p[2] - a[2] : dz;
+#if defined(TOTK_GAME_V143)
+    if (lens_ok && lonk_kind == LONK_PHOTO && !locking && !dodge && !cut && !shot && !heavy && grounded_low) {
+        hx = lens[0] - a[0]; hz = lens[1] - a[2];
+    }
+#endif
+    float hl = hypotf(hx, hz);
     if (hl < 0.01f) { hx = face[0]; hz = face[1]; hl = 1; }   /* nowhere to look: on as he was (it was "your way back", a spin) */
     hx /= hl; hz /= hl;
     /* turn toward that over a few frames instead of snapping; a teleport (behind) snaps */
-    if (!(lonk_kind == LONK_BEHIND && entering)) {   /* by angle: blending the two directions got stuck on a U-turn */
+    if (!relocated) {   /* by angle: blending the two directions got stuck on a U-turn */
         float now = atan2f(face[1], face[0]), want = atan2f(hz, hx), d = remainderf(want - now, 6.2832f);
         lonk_want_off = d * 57.2958f; lonk_want_why = face_player ? 1 : match_facing ? 2 : lonk_sparring ? 3 : 0;
         float turn = d * ease(0.18f), least = 0.03f * lonk_dt * 60;
@@ -1988,8 +2066,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
        finds no wall for 3 frames: his chest is over the top, he pulls himself up and steps 1 m in onto it, both eased.
        You let go (or 15 s): he drops too, down along the wall's face to the floor, so a wall leaning back doesn't catch
        him (he fell straight into one and stuck in it, seen). lonk_climb 1 on the wall, 2 over the top, 3 dropping */
-    static float climb_top, climb_in;   /* (pulling himself up: the top's floor; how far in he has stepped) */
-    static unsigned climb_open;   /* (frames the ray found no wall) */
     if (lonk_climb != 1) { lonk_climb_dir = 0; climb_jump_t = -1; }
     if (lonk_climb != 1) { climb_tilt -= climb_tilt * ease(0.15f); if (fabsf(climb_tilt) < 0.001f) climb_tilt = 0; }   /* (off the wall, or over the top: upright again) */
     if (lonk_climb == 2) {   /* over the top: up the last bit at the wall, quickly, then a step in onto it */
@@ -2040,8 +2116,9 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                 float side = e ? -0.35f : 0.35f, f2[3] = {a[0] + sx * side, y, a[2] + sz * side}, t2[3] = {f2[0] - climb_n[0] * 2.5f, y, f2[2] - climb_n[1] * 2.5f};
                 got += ray_cast(f2, t2, pts[e], NULL);
             }
+            if (got != 2) continue;
             float cx = pts[0][0] - pts[1][0], cz = pts[0][2] - pts[1][2], cl = hypotf(cx, cz);   /* (from his right to his left) */
-            if (got == 2 && cl > 0.3f) { across[0] += cz / cl; across[1] -= cx / cl; }
+            if (cl > 0.3f) { across[0] += cz / cl; across[1] -= cx / cl; }
         }
         if (wall) {
             float nl = hypotf(n[0], n[2]), want[2] = {n[0] / nl, n[2] / nl}, al = hypotf(across[0], across[1]);
@@ -2231,8 +2308,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
     if (ground_mode == GROUND_TERRAIN) {
         /* He has feet: the floor is looked for from a step (0.7 m) above them down, so a cave roof or a boulder beside him
            doesn't count. Lower floor and he falls; none within 60 m and he stays put (and gets lost, below). */
-        static float vy;
-        int snap = (lonk_kind == LONK_BEHIND && entering) || !isfinite(a[1]);
+        int snap = relocated || !isfinite(a[1]);
         float feet = snap ? p[1] : a[1], h, up = 0;
         feet_mode = 1;
         float incoming = vy;
@@ -2269,12 +2345,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         }
         /* deep water (the surface more than 1.2 m over the floor, looked for every 4 frames): he floats with the surface
            at his chest, the way Link swims (his feet 1.4 m under it, as yours were) */
-        static float water_at;
-        static unsigned water_look, out_wait;
         /* His climb already sets standing height. A pending swim offset used to fire
            seconds later on the ledge, dropping him 1.5 m and forcing another climb. */
-        static float sink, was_sink;
-        static unsigned sink_wait;
         if (lonk_climb) { lonk_swim = 0; water_look = out_wait = 0; plunge_time = 0; }
         else if (lonk_dive || plunge_time > 0 || !(water_look = tick_down(water_look))) {
             float wh, fh;
@@ -2374,7 +2446,8 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
                     static uint64_t said;
                     if (frame - said > 120) lonk_say("[survey] lonk: into the ground (a floor %.2f m above his feet, his ray missed it), back to where he stood\n", h_over - feet);
                     said = frame;
-                    a[0] = lonk_last_solid[0]; a[2] = lonk_last_solid[2]; feet = lonk_last_solid[1]; h = feet; lonk_v = 0;
+                    a[0] = lonk_last_solid[0]; a[2] = lonk_last_solid[2]; feet = lonk_last_solid[1]; h = feet;
+                    lonk_reset_motion();
                     ground_src = "back out";
                 } else {
                 vy -= LONK_GRAVITY * lonk_dt;
@@ -2436,7 +2509,6 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         ground = feet;
         /* lost for 3 s (5 m above or below you or 30 m away and not getting anywhere, 60 m away, stuck against something, or
            nothing under him): he's back behind you. Up a staircase or off on a run of his own is fine. */
-        static unsigned lost;
         float far = hypotf(p[0] - a[0], p[2] - a[2]);
         const char *why = fabsf(feet - p[1]) > 5 && lonk_blocked > 30 ? "height" : (far > 30 && lonk_blocked > 30) || (far > 60 && lonk_kind != LONK_STAY) ? "far" : lonk_no_gain > 240 ? "no way to you" : !strcmp(ground_src, "none") ? "no floor" :
                           stuck_seconds ? "stuck" : !lonk_air && feet < p[1] - 8 && !lonk_you_glide && player_climb > -2 ? "fell below you" : NULL;
@@ -2444,8 +2516,7 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
         /* inside something: 5 or more of his body parts in it for half a second, off any wall and out of the water (in a
            rock, his rays don't stop him: he ran about in one for 13 s and jumped 6 m out of its top, seen). Your Link never
            had 5 in for even a third of a second */
-        static unsigned inside_ticks;
-        inside_ticks = lonk_parts_inside >= 5 && !lonk_climb && !lonk_swim ? inside_ticks + lonk_ticks : 0;   /* (lonk_buried: measured only, not trusted yet: it missed him in the slab, 2026-11-06) */
+        inside_ticks = frame == lonk_parts_frame + 1 && lonk_parts_inside >= 5 && !lonk_climb && !lonk_swim ? inside_ticks + lonk_ticks : 0;   /* (lonk_buried: measured only, not trusted yet: it missed him in the slab, 2026-11-06) */
         if (inside_ticks > 30) { lost = 999; why = "inside something"; inside_ticks = 0; }
         if (lonk_you_moved && far > 10) { lost = 999; why = "you teleported"; }
         if (lonk_you_moved) lonk_you_moved--;
@@ -2455,12 +2526,13 @@ static void lonk_step(uint64_t frame, uintptr_t player) {
             lonk_stat_lost++;
             float at[2];
             spot_near(p, fx, fz, at);
-            a[0] = at[0]; a[2] = at[1]; ground = p[1]; vy = 0; lost = 0; lonk_climb = 0; climb_vy = 0;   /* (off any wall) */
+            lonk_reset_motion();
+            a[0] = at[0]; a[2] = at[1]; ground = p[1];
         }
     }
 #endif
     /* ease toward the new height (no pops when the nearest footstep changes); a teleport snaps */
-    if (!feet_mode && !(lonk_kind == LONK_BEHIND && entering) && isfinite(a[1]) && fabsf(ground - a[1]) < 30) ground = a[1] + (ground - a[1]) * 0.15f;
+    if (!feet_mode && !relocated && isfinite(a[1]) && fabsf(ground - a[1]) < 30) ground = a[1] + (ground - a[1]) * 0.15f;
     for (unsigned i = 0; i < stalker_count; i++) {
         float y = ground;
 #if defined(TOTK_GAME_V143)

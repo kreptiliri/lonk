@@ -250,7 +250,15 @@ int runtime_survey_command(const char *line) {
         obs_scan_ask(!strcmp(onoff, "him"), 2); fprintf(stderr, "[obs] scan round %s asked\n", onoff); return 1;
     }
     if ((used = 0, sscanf(line, "survey lonk obs %7[a-z] %n", onoff, &used)) == 1 && used && !line[used] && (!strcmp(onoff, "on") || !strcmp(onoff, "off"))) {
-        obs_off = !strcmp(onoff, "off"); fprintf(stderr, "[obs] session recording %s\n", obs_off ? "off" : "on"); return 1;
+        pthread_mutex_lock(&survey_lock);
+        obs_off = !strcmp(onoff, "off");
+        if (obs_off) {
+            pthread_mutex_lock(&obs_near_lock);
+            obs_near_player = 0;
+            pthread_mutex_unlock(&obs_near_lock);
+        }
+        pthread_mutex_unlock(&survey_lock);
+        fprintf(stderr, "[obs] session recording %s\n", obs_off ? "off" : "on"); return 1;
     }
     if ((used = 0, sscanf(line, "survey lonk rec %7[a-z] %n", onoff, &used)) == 1 && used && !line[used] && (!strcmp(onoff, "on") || !strcmp(onoff, "off"))) {
         rec_off = !strcmp(onoff, "off"); lonk_say("[survey] lonk: recorder %s\n", rec_off ? "off" : "on"); return 1;
@@ -329,6 +337,7 @@ int runtime_survey_command(const char *line) {
     if (!kind && (twin || ((used = 0, sscanf(line, "survey lonk naked %n", &used)) == 0 && used && !line[used]))) {
         pthread_mutex_lock(&survey_lock);
         rival_end();
+        if (!twin) twin_reset();
         lonk_twin = twin; lonk_outfit = 0; dress_slot = -1; dress_left = 1;
         lonk_say("[survey] lonk: %s\n", twin ? "twins! he dresses like you" : "back in his underwear");
         atomic_store_explicit(&runtime_survey_pending, 1, memory_order_release); pthread_mutex_unlock(&survey_lock);
@@ -415,10 +424,11 @@ int runtime_survey_command(const char *line) {
         pthread_mutex_unlock(&survey_lock);
         return 1;
     }
-    if (!kind && (!strcmp(line, "survey lonk ff") ||
+    int bare_ff = (used = 0, sscanf(line, "survey lonk ff %n", &used)) == 0 && used && !line[used];
+    if (!kind && (bare_ff ||
         ((used = 0, sscanf(line, "survey lonk ff %15s %n", word, &used)) == 1 && used && !line[used]))) {
         pthread_mutex_lock(&survey_lock);
-        if (!strcmp(line, "survey lonk ff") || !strcmp(word, "status")) { /* report below */ }
+        if (bare_ff || !strcmp(word, "status")) { /* report below */ }
         else if (!strcmp(word, "auto")) melee_ff = 0;
         else if (!strcmp(word, "on")) melee_ff = 1;
         else if (!strcmp(word, "off")) melee_ff = -1;
@@ -690,16 +700,22 @@ void runtime_survey_tick(uint64_t frame) {
     uintptr_t actor = player_actor();
 #ifdef SURVEY_SPAWN
     if (spawn_left) spawn_watch(frame);
-    if (request.kind == 3 && actor) {   /* tag "prop": a thing on its own, not a piece of him */
+    if (request.kind == 3 && actor && !spawn_left) {   /* tag "prop": a thing on its own, not a piece of him */
         spawn_body = strcmp(request.tag, "prop") != 0; spawn_request(request.tag, request.name, request.off, frame, actor); request.kind = 0;
     }
     if (stalker_count) PART(1, stalkers_check());
 #if defined(TOTK_GAME_V143)
     if (!rv.phase && stalk_left && !lonk_brain && lonk_kind==LONK_DUEL) rival_begin(RV_ACTIVE);
     rival_validate(actor);
+    if (!actor || !stalk_left || !companion_present()) {
+        rv.strike = 0;
+        whistle_left = whistle_debounce = 0;
+        twin_reset();
+    } else if (rv.strike && melee_life(actor) <= 0) rv.strike = 0;
 #endif
     if (stalk_left && actor) { PART(0, lonk_step(frame, actor)); if (!--stalk_left) lonk_say("[survey] lonk: done\n"); }
     /* never gone for long: once the player stands somewhere real again (not the loading screen's origin), he respawns */
+    if (lonk_respawn_left && companion_present()) lonk_respawn_left = 0;
     if (lonk_respawn_left && actor && !spawn_left && !request.kind) {
         float pp[3];
         int real = read_mem(actor + ACTOR_POS, pp, sizeof pp) && valid_xyz(pp) && (fabsf(pp[0]) > 1 || fabsf(pp[2]) > 1);
@@ -724,7 +740,7 @@ void runtime_survey_tick(uint64_t frame) {
         anim_cmds(actor, now, sizeof now);
         if (strcmp(now, last)) { fprintf(stderr, "[survey] player cmds f=%llu %s\n", (unsigned long long)frame, now); snprintf(last, sizeof last, "%s", now); }
     }
-    if (dress_left && actor && !--dress_left) dress_run();
+    if (dress_left && actor && !--dress_left) dress_run(actor);
     if (sheathe_request && actor) { sheathe_request = 0; lonk_sheathe(); }
     if (!stalk_left && rv.phase) rival_end();
     melee_update(actor, frame);
@@ -732,10 +748,10 @@ void runtime_survey_tick(uint64_t frame) {
     duel_target(actor, frame);
     duel_camera(actor, !rival_quiet() && lonk_kind==LONK_DUEL ? duel_link.actor : 0, frame);
     if (actor && stalker_count && !lonk_paused) arrow_update(actor,frame);
-    else if (rival_quiet()) rival_arrow(actor,frame,0);
+    else if (rival_quiet() || !melee_friendly()) rival_arrow(actor,frame,0);
     if (!lonk_paused && actor) rv.cleanup=0;
     int recording = !rec_off && stalker_count;
-    if (actor && (body_once || body_every || lonk_climb || sneak_release > 0 || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
+    if (actor && (body_once || body_every || lonk_climb || sneak_release > 0 || duel_bow || lonk_bow || recording)) {   /* (tracked every frame, to know what's drawn; a line now and then; his fit on a wall; the recorder) */
         static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
         uintptr_t gm = (uintptr_t)game_fn(0xba8854, w_model, 5);
         if (gm) body_track(actor, gm, frame);

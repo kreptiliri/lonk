@@ -74,6 +74,9 @@ static KEEP int dress_dye;   /* "survey equip <slot> <Name> [dye]": the colour v
 static KEEP unsigned dress_left, dress_watch;
 static KEEP int lonk_gait = -1;   /* the gait last set on PouchPlayer (pouch_gait), -1 = not yet */   /* a fresh PouchPlayer gets dressed 60 frames in; then isAllCreated is logged */
 static KEEP struct { uintptr_t actor; char name[64]; } stalkers[STALK_MAX];
+/* Parallel to the retained table so existing plugin snapshots remain compatible.
+   On the first tick after reload seed IDs only after name and position checks. */
+static uint32_t stalker_id[STALK_MAX];
 static KEEP unsigned stalker_count, stalk_left, lonk_phase_left;
 static KEEP float stalk_speed = 2.5f, stalk_stop = 1.5f;
 static KEEP int lonk_kind, lonk_brain, lonk_entered, lonk_anchored, lonk_gifted, ground_mode = GROUND_TERRAIN, spawn_body = 1;
@@ -362,6 +365,24 @@ static void report(const char *tag, const char *status, uint64_t frame, uintptr_
 #ifdef SURVEY_SPAWN
 /* The created actor, once the PreActor holds it: a pointer in the PreActor's first 0x100 bytes whose actor name is the
    requested one (1.2.1 keeps it at +0x20; found by name here so a moved field shows in the log instead of misreading). */
+static int companion_present(void) {
+    for (unsigned i = 0; i < stalker_count; ++i)
+        if (!strcmp(stalkers[i].name, "PouchPlayer")) return 1;
+    return 0;
+}
+static int stalker_live(unsigned i) {
+    uintptr_t actor = stalkers[i].actor;
+    char text[64] = {0};
+    float pos[3];
+    uint32_t id;
+    if (!actor || !read_mem(actor + 0x10, &id, sizeof id) || !id ||
+        (stalker_id[i] && stalker_id[i] != id) ||
+        !read_mem(read_ptr(actor + GAME_ACTOR_NAME), text, sizeof text - 1) ||
+        strcmp(text, stalkers[i].name) ||
+        !read_mem(actor + ACTOR_POS, pos, sizeof pos) || !valid_xyz(pos)) return 0;
+    stalker_id[i] = id;
+    return 1;
+}
 static uintptr_t spawn_find_actor(unsigned *at) {
     for (unsigned off = 0; off < 0x100; off += 8) {
         uintptr_t actor = read_ptr(spawn_pre + off), name = actor ? read_ptr(actor + GAME_ACTOR_NAME) : 0;
@@ -372,6 +393,14 @@ static uintptr_t spawn_find_actor(unsigned *at) {
 }
 static const float *spawn_where;   /* set: the next spawn goes exactly there instead of relative to the player */
 static void spawn_request(const char *tag, const char *name, const float *off, uint64_t frame, uintptr_t player) {
+    if (spawn_left) return;
+    if (spawn_body && !strcmp(name, "PouchPlayer")) {
+        if (companion_present()) { lonk_respawn_left = 0; return; }
+        /* Keep retry armed across unavailable managers and rejected requests.
+           The shared watch prevents submission while creation is in flight. */
+        lonk_respawn_left = 120;
+        if (stalker_count >= STALK_MAX) return;
+    }
     float pos[3], rot[9];
     void *mgr = (void *)read_ptr(survey_main + SPAWN_MGR);
     if (!survey_spawn_create || !mgr) { fprintf(stderr, "[survey] tag=%s status=spawn_unavailable fn=%d mgr=%p\n", tag, survey_spawn_create != 0, mgr); return; }
@@ -403,15 +432,34 @@ static void spawn_watch(uint64_t frame) {
     unsigned at = 0;
     uintptr_t actor = spawn_find_actor(&at);
     float xyz[3];
-    if (actor && read_mem(actor + ACTOR_POS, xyz, sizeof xyz)) {
+    int companion = spawn_body && !strcmp(spawn_name, "PouchPlayer");
+    uint32_t id;
+    if (actor && read_mem(actor + ACTOR_POS, xyz, sizeof xyz) && valid_xyz(xyz) &&
+        read_mem(actor + 0x10, &id, sizeof id) && id) {
         fprintf(stderr, "[survey] tag=%s status=spawned frame=%llu preactor=%#llx actor=%#llx (preactor+%#x) name=%s xyz=%.3f,%.3f,%.3f\n", spawn_tag,
                 (unsigned long long)frame, (unsigned long long)spawn_pre, (unsigned long long)actor, at, spawn_name, xyz[0], xyz[1], xyz[2]);
         spawn_left = 0;
-        if (spawn_body && stalker_count < STALK_MAX) { stalkers[stalker_count].actor = actor; strcpy(stalkers[stalker_count++].name, spawn_name); }
+        if (companion) {
+            lonk_respawn_left = 0;
+            if (companion_present()) return;
+        }
+        if (spawn_body && stalker_count < STALK_MAX) {
+            stalker_id[stalker_count] = id;
+            stalkers[stalker_count].actor = actor;
+            strcpy(stalkers[stalker_count++].name, spawn_name);
+        }
 #if defined(TOTK_GAME_V143)
         if (spawn_body && !strcmp(spawn_name, "PouchPlayer")) { pouch_idle_left = 30; pouch_idle_tries = 10; dress_slot = -1; dress_left = 60; lonk_gait = -1; }
 #endif
     } else if (!--spawn_left) {
+        /* Keep polling the same preactor throughout backoff. A late body
+           registered here cancels the retry before another can be submitted. */
+        if (companion && lonk_respawn_left > 1) {
+            spawn_left = lonk_respawn_left;
+            lonk_respawn_left = 1;
+            return;
+        }
+        if (companion) lonk_respawn_left = 1;
         uint64_t head[8] = {0}; read_mem(spawn_pre, head, sizeof head);
         fprintf(stderr, "[survey] tag=%s status=spawn_no_actor frame=%llu preactor=%#llx head=%llx %llx %llx %llx %llx %llx %llx %llx\n", spawn_tag,
                 (unsigned long long)frame, (unsigned long long)spawn_pre, (unsigned long long)head[0], (unsigned long long)head[1], (unsigned long long)head[2],

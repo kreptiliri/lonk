@@ -1,3 +1,14 @@
+/* Saturate the cursor at capacity on truncation or a formatting error. */
+static size_t log_append(char *buf, size_t cap, size_t at, const char *fmt, ...) {
+    if (at >= cap) return cap;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + at, cap - at, fmt, ap);
+    va_end(ap);
+    if (n < 0) buf[at] = 0;
+    return n < 0 || (size_t)n >= cap - at ? cap : at + (size_t)n;
+}
+
 /* The player's WaterDiveJump rises ~1.5 m in 0.33 s. Test the landing, not the shore
    below takeoff. No second launch when he brushes a slope on the way down. */
 #define LONK_DIVE_UP 9.8f
@@ -59,15 +70,15 @@ static int obs_peek(int n, char **tok, uintptr_t player, uintptr_t pouch) {
     }
     if (n == 1 && !strcmp(tok[0], "input")) {   /* what's held right now */
         obs_in_look();
-        char line[600]; int len = snprintf(line, sizeof line, "[obs] input now: user keys");
-        for (int k = 0; k < 128; k++) if (obs_in.user_keys && obs_in.user_keys[k]) len += snprintf(line + len, sizeof line - len, " %d(btn %llx ax %d)", k,
+        char line[600]; size_t len = snprintf(line, sizeof line, "[obs] input now: user keys");
+        for (int k = 0; k < 128; k++) if (obs_in.user_keys && obs_in.user_keys[k]) len = log_append(line, sizeof line, len, " %d(btn %llx ax %d)", k,
                                                    obs_in.key_button ? (unsigned long long)obs_in.key_button[k] : 0ull, obs_in.key_axis ? obs_in.key_axis[k] : -1);
-        len += snprintf(line + len, sizeof line - len, " | synthetic");
-        for (int k = 0; k < 128; k++) if (obs_in.keys && obs_in.keys[k]) len += snprintf(line + len, sizeof line - len, " %d", k);
-        len += snprintf(line + len, sizeof line - len, " | mouse");
-        for (int k = 0; k < 5; k++) if (obs_in.mouse_down && obs_in.mouse_down[k]) len += snprintf(line + len, sizeof line - len, " b%d", k);
-        if (obs_in.mouse_rx) len += snprintf(line + len, sizeof line - len, " look %.2f %.2f", *obs_in.mouse_rx, *obs_in.mouse_ry);
-        if (obs_in.pad) snprintf(line + len, sizeof line - len, " | pad %llx %d %d %d %d", (unsigned long long)obs_in.pad->buttons, obs_in.pad->lx, obs_in.pad->ly, obs_in.pad->rx, obs_in.pad->ry);
+        len = log_append(line, sizeof line, len, " | synthetic");
+        for (int k = 0; k < 128; k++) if (obs_in.keys && obs_in.keys[k]) len = log_append(line, sizeof line, len, " %d", k);
+        len = log_append(line, sizeof line, len, " | mouse");
+        for (int k = 0; k < 5; k++) if (obs_in.mouse_down && obs_in.mouse_down[k]) len = log_append(line, sizeof line, len, " b%d", k);
+        if (obs_in.mouse_rx) len = log_append(line, sizeof line, len, " look %.2f %.2f", *obs_in.mouse_rx, *obs_in.mouse_ry);
+        if (obs_in.pad) log_append(line, sizeof line, len, " | pad %llx %d %d %d %d", (unsigned long long)obs_in.pad->buttons, obs_in.pad->lx, obs_in.pad->ly, obs_in.pad->rx, obs_in.pad->ry);
         fprintf(stderr, "%s\n", line);
         return 1;
     }
