@@ -802,7 +802,6 @@ static int world_ready(struct world_gate *g, uintptr_t player, uintptr_t scene, 
     g->clock = clock;
     return g->advances == 2;
 }
-#ifndef LONK_TARGET_GUEST
 static float spawn_resolve_y(float player_y, float floor_y, int have_floor, float up_offset) {
     float fallback = player_y + up_offset;
     if (!have_floor || !isfinite(player_y) || !isfinite(floor_y) || !isfinite(up_offset) ||
@@ -820,7 +819,6 @@ static int spawn_prop_at(uintptr_t player, const float off[3], float out[3]) {
     out[1] = spawn_resolve_y(pos[1], floor_y, have_floor, off[2]);
     return valid_xyz(out);
 }
-#endif
 static struct world_gate companion_gate;
 static int companion_permission(uintptr_t player) {
     static const uint32_t signature[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
