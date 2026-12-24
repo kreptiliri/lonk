@@ -645,6 +645,9 @@ static int anim_command(uintptr_t actor, const char *name, int slot) {
     if (!play || !anim_state(actor)) return -1;
     static const char *const names[] = {"PauseMenuWait", "UseItem", "FaceDefault"};   /* the game may keep the name pointer */
     static char other[64];
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(other);
+#endif
     const char *held = NULL;
     for (unsigned k = 0; k < sizeof names / sizeof *names; k++) if (!strcmp(name, names[k])) held = names[k];
     if (!held) { snprintf(other, sizeof other, "%s", name); held = other; }
@@ -684,6 +687,8 @@ enum { GAIT_IDLE, GAIT_WALK, GAIT_RUN, GAIT_DASH, GAIT_PARTY, GAIT_LOOK, GAIT_SU
        GAIT_BOW_CARRY, GAIT_BOW_READY, GAIT_BOW_LOAD, GAIT_BOW_AIM, GAIT_BOW_SHOOT,
        GAIT_BOW_AIR_LOAD, GAIT_BOW_AIR_AIM, GAIT_BOW_AIR_SHOOT,
        GAIT_BLOCK, GAIT_SHIELD_HIT, GAIT_PARRY, GAIT_HURT, GAIT_BREAK, GAIT_SURF, GAITS };
+#define GAIT_HOLD_DEFAULTS {0, 11, 12, 13, 14, 0, 0, 0, 0, 0, 15, 15, 0, 0, 0, 15, 15, 15, 15, 15, 15, 14, 14, 14, 14, \
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14}
 static const char *const gait_names[GAITS] = {"idle", "walk", "run", "dash", "party", "look around", "surprise", "eat", "meal", "yuck",
                                               "jump", "fall", "sulk", "look up", "draw", "swim", "tread water", "climb", "glide", "swing", "fast swim", "crouch", "sneak walk", "sneak run", "sneak hop",
                                               "lock", "advance", "retreat", "strafe left", "strafe right", "hop left", "hop right", "flip", "flip land", "hop forward",
@@ -713,6 +718,9 @@ static int bow_pose(const char *commands, int air) {
    acceleration. The actor supplies the turn, even during the short loop. */
 static int heavy_cut(const char *all, float dt) {
     static float held;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(held);
+#endif
     static const char *const names[] = {"ChargeAttack", "CutS1", "CutSF", "CutDash", "CutJumpSt", "CutJumpEd", "CutJumpLand"};
     size_t len = strcspn(all, "|");
     if (len == 16 && !strncmp(all, "ChargeLSwordSpin", len)) {
@@ -730,6 +738,9 @@ static int heavy_cut(const char *all, float dt) {
 static int sword_cut(const char *all) {
     static const char *const names[] = {"CutS1", "CutS2", "CutS3", "CutSF", "CutDash", "CutJumpSt", "CutJumpLand"};
     static int last;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(last);
+#endif
     size_t len = strcspn(all, "|");
     if (len == 10 && !strncmp(all, "ChargeWait", len)) {
         if (last == GAIT_CUT1 || last == GAIT_CUT3) last = GAIT_WINDUP_L;
@@ -930,8 +941,12 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
     pillion.pose = seated ? pillion_pose_temp(pillion.gear, pillion.curve, pillion.dismount) : 0;
     if (seated) gait = GAIT_IDLE;
     /* (the mod's cases sit at 11 to 15: at 1 to 5 the menu's AI took them for a weapon in his hands and drew his sword) */
-    static int hold[GAITS] = {0, 11, 12, 13, 14, 0, 0, 0, 0, 0, 15, 15, 0, 0, 0, 15, 15, 15, 15, 15, 15, 14, 14, 14, 14,
-                              14, 14, 14, 14, 14, 14, 14, 14, 14, 14};   /* (an emote: what's under it, the idle; the take-off: the fall after it) */
+    static int hold[GAITS] = GAIT_HOLD_DEFAULTS;   /* (an emote: what's under it, the idle; the take-off: the fall after it) */
+#ifdef LONK_TARGET_GUEST
+    typedef int hold_table[GAITS];
+    GUEST_CACHE_VAL(hold_table, hold, GAIT_HOLD_DEFAULTS);
+#endif
+#undef GAIT_HOLD_DEFAULTS
     /* (swimming, a fast swim, treading water, climbing, gliding and a sword swing sit under his fall in the mod, picked
        by four bools, below; with an older mod they're his fall) */
     /* Guard with the left arm alone, or both arms for sword and shield.
@@ -954,6 +969,9 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
     /* The arm draw is a one-shot. Keep its progress through landing,
        then change just the arm layer before the 24-frame clip wraps. */
     static double draw_age;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(draw_age);
+#endif
     int aiming = gait == GAIT_BOW_AIM || gait == GAIT_BOW_AIR_AIM;
     draw_age = aiming ? draw_age + fminf(lonk_dt_wall,1.f/15) : 0;
     if (draw_age >= .55f) hold[gait] = 32;
@@ -1015,6 +1033,9 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
         /* the party is still PauseMenuWait's case 4, under the root's sync: it waits for his loop to come round (writing
            the gait he has meanwhile, or the game's HoldAnimationType gets in) */
         static unsigned waited;
+#ifdef LONK_TARGET_GUEST
+        GUEST_CACHE(waited);
+#endif
         if (gait != GAIT_PARTY || gait == lonk_gait) waited = 0;
         else if (lonk_gait != GAIT_PARTY && !emote_cmd) {
             float phase = 0;
@@ -1036,6 +1057,9 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
            the same three bools for the menu's weapon and shield poses) */
         int on = waiting && lonk_gait >= 0 ? lonk_gait : gait, loop = on >= GAIT_SWIM && on <= GAIT_SWIMDASH;
         static int was_loop;
+#ifdef LONK_TARGET_GUEST
+        GUEST_CACHE(was_loop);
+#endif
         ((void (*)(uintptr_t, const void *, bool))set_bool)(bb, &a_key, !seated && !loop && lonk_armed != 0 && hold[on] != 15);
         if (seated) {
             struct { const char *name; uint64_t zero; } t_key = {"Temperature", 0};
@@ -1075,6 +1099,9 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
             if (spear_pose) pose = spear_pose;
             ((void (*)(uintptr_t, const void *, float))set_float)(bb, &key, pose);
             static int last_board;
+#ifdef LONK_TARGET_GUEST
+            GUEST_CACHE(last_board);
+#endif
             int fresh_board=on==GAIT_SURF && surf.pose!=last_board;
             last_board=on==GAIT_SURF?surf.pose:0;
             /* Wind-up/charge and jump/drop share a clip. A separate
@@ -1098,6 +1125,9 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
            clock keeps advancing. Give him a recovery beat, then restart
            the actual clip so the next hit follows a visible backswing. */
         static float spar_end;
+#ifdef LONK_TARGET_GUEST
+        GUEST_CACHE(spar_end);
+#endif
         float phase;
         if (on == GAIT_SWING && lonk_gait == on && !emote_cmd &&
             read_mem(body+0x1e0,&phase,4) && phase >= .999f && phase <= 1) {
@@ -1137,6 +1167,9 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
                The same command again did nothing, nor writing his slot's clock (+0xf8 the frame, +0x1e0 that over the
                clip's length: the game works them out again); another command and back in the same frame starts it over */
             static int was_fresh;
+#ifdef LONK_TARGET_GUEST
+            GUEST_CACHE(was_fresh);
+#endif
             int fresh_clip = climbs && (lonk_climb == 2 || climb_jump_t >= 0);
             if (fresh_clip && !was_fresh && !emote_cmd) {
                 float before = -1;
@@ -1155,6 +1188,9 @@ static void pouch_gait(int gait, float speed, uint64_t frame) {
             struct { const char *name; uint64_t zero; } d_key = {"Burning", 0};
             int dives = lonk_dive && on == GAIT_FALL;
             static int was_dive;
+#ifdef LONK_TARGET_GUEST
+            GUEST_CACHE(was_dive);
+#endif
             /* Guard poses already anchor the root. Nesting them under the
                standing blender brings back a metre of travel per stride. */
             int guarded = (hold[on] >= 16 && hold[on] <= 19) || (spear && hold[on] == 20);

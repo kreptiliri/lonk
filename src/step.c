@@ -416,6 +416,9 @@ static int wl_resolve(uintptr_t player,struct wl_prop *q) {
 }
 static void wl_scan(uintptr_t player,const float *a,const float *p) {
     static unsigned turn;
+# ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(turn);
+# endif
     struct wl_prop best={0};
     uint64_t saved=ray_layers;
     ray_layers=0xfffcffff00000003ull;
@@ -1042,6 +1045,7 @@ static int step_clock_and_player(struct step_ctx *ctx) {
         static float last_clock = -1;
         static uintptr_t last_body;
 #ifdef LONK_TARGET_GUEST
+        GUEST_CACHE_VAL(float, last_clock, -1);
         GUEST_CACHE(last_body); GUEST_CACHE(last_ns);
 #endif
         if (resume_world) {
@@ -1052,11 +1056,17 @@ static int step_clock_and_player(struct step_ctx *ctx) {
             swim_burst = 0;
             fit_frame = 0;
         }
-        uint64_t now_ns = lonk_plat_time_ns();
+        uint64_t now_ns = lonk_step_time_ns();
+#ifdef LONK_TARGET_GUEST
+        /* A failed adapter sample switches to the frame-number epoch. */
+        if (guest_clock_rebase) last_ns = 0;
+        guest_clock_rebase = 0;
+#endif
         float wall = last_ns && now_ns > last_ns ? (float)((now_ns - last_ns) / 1e9) : 1 / 60.0f, dt = wall, clock = -1;
         last_ns = now_ns;
         if (lonk_body) read_mem(lonk_body + 0x1ec, &clock, sizeof clock);
         static int bridged;
+        GUEST_CACHE(bridged);
         if (lonk_body && lonk_body == last_body && last_clock >= 0 && clock > last_clock) {   /* (a new clip starts its clock over) */
             bridged=0;
             float anim = (clock - last_clock) / 30;
@@ -1071,6 +1081,9 @@ static int step_clock_and_player(struct step_ctx *ctx) {
         lonk_dt = fminf(fmaxf(dt, 1 / 120.0f), 1 / 15.0f);   /* (a hitch doesn't fling him) */
         lonk_dt_wall = wall;
         static float carry;
+#ifdef LONK_TARGET_GUEST
+        GUEST_CACHE(carry);
+#endif
         carry += lonk_dt * 60;
         lonk_ticks = (unsigned)carry; carry -= (float)lonk_ticks;
     }
@@ -1082,10 +1095,13 @@ static int step_clock_and_player(struct step_ctx *ctx) {
     static float last_p[3];
     static unsigned fast_for;
     static uintptr_t last_player;
-#ifdef LONK_TARGET_GUEST
-    GUEST_CACHE(last_player);
-#endif
     static uint32_t last_id;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(last_p);
+    GUEST_CACHE(fast_for);
+    GUEST_CACHE(last_player);
+    GUEST_CACHE(last_id);
+#endif
     uint32_t id;
     if (!valid_xyz(p) || !read_mem(player + 0x10, &id, sizeof id)) return 0;
     int player_changed=last_player!=player || last_id!=id;
@@ -1154,6 +1170,7 @@ static int step_clock_and_player(struct step_ctx *ctx) {
     struct travel_input travel=travel_read(all);
     float pvx=(p[0]-last_p[0])/lonk_dt,pvz=(p[2]-last_p[2])/lonk_dt;
     static uint64_t last_frame;
+    GUEST_CACHE(last_frame);
     int discontinuity=changed || frame!=last_frame+1 || moved_p>2 || fabsf(bow_dy)>2 ||
                       lonk_dt_wall>1.f/15 || !isfinite(lonk_dt_wall);
     last_frame=frame;
@@ -1368,6 +1385,7 @@ static int step_ride_and_surf(struct step_ctx *ctx) {
 
     int escort=0, ride_run=0;
     static float stealth;
+    GUEST_CACHE(stealth);
     int crouch=travel.quiet || test_step || test_sneak;
     if (lonk_brain && !rv.phase && (crouch || travel.ride) &&
         (lonk_kind==LONK_FIGHT || lonk_kind==LONK_SPAR)) lonk_enter(LONK_BUDDY,120);
@@ -1447,6 +1465,9 @@ static int step_ride_and_surf(struct step_ctx *ctx) {
     /* A photo whistle advances the pose without changing the mood. */
     if (lonk_kind==LONK_PHOTO && !rv.phase) travel.whistle=0;
     static char your_cmds[4][48];
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(your_cmds);
+#endif
     whistle_left=tick_down(whistle_left);
     whistle_debounce=tick_down(whistle_debounce);
     gift_retry=tick_down(gift_retry);
@@ -1657,6 +1678,9 @@ static void step_choose_target(struct step_ctx *ctx) {
     static unsigned aid_left, aid_cooldown;
     static uintptr_t patient;
 #ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(pressure_delay); GUEST_CACHE(clear_time);
+    GUEST_CACHE(last_life); GUEST_CACHE(last_mode);
+    GUEST_CACHE(previous_hp);
     GUEST_CACHE(patient); GUEST_CACHE(aid_left); GUEST_CACHE(aid_cooldown);
 #endif
     int hp = melee_life(player);
@@ -1678,6 +1702,9 @@ static void step_choose_target(struct step_ctx *ctx) {
     int reset_team=player!=team.player || id!=team.player_id || buddy!=team.twin ||
                    moved_p>15 || fabsf(bow_dy)>15 || hp==0 || (last_mode==LONK_DUEL)!=(lonk_kind==LONK_DUEL);
     static uint32_t camp_buddy_id;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(camp_buddy_id);
+#endif
     if (camp_hit_count) camp_hit_age+=lonk_dt_wall;
     if (changed || reset_team || !buddy || buddy_id!=camp_buddy_id || camp_hit_age>1)
         camp_hit_count=0;
@@ -1769,6 +1796,7 @@ static void step_choose_target(struct step_ctx *ctx) {
     /* stalking you or behind you, he sprints when you do, or when he's fallen behind (more than 8 m off, till he's within 4).
        Behind only had his run: you sprinted off at 8 m/s and he jogged after you at 5.7 (tested) */
     static int stalk_dash;
+    GUEST_CACHE(stalk_dash);
     float off = hypotf(p[0] - a[0], p[2] - a[2]);
     stalk_dash = player_sprinting || off > 8 || (stalk_dash && off > 4);
     if ((lonk_kind == LONK_STALK || lonk_kind == LONK_BEHIND) && stalk_dash) speed = LONK_SPRINT;
@@ -1780,6 +1808,9 @@ static void step_choose_target(struct step_ctx *ctx) {
     struct pack_read pack=coop_pack(a);
     if (coop_plan.rescue || coop_plan.spin) medic=0;
     static float aid_wait;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(aid_wait);
+#endif
     if (!medic || !coop_active || !duel.committed) aid_wait=0;
     else aid_wait+=lonk_dt;
     if (team.quiet || ally_health.retreat || (coop_active && duel.recovery) ||
@@ -1872,6 +1903,9 @@ static void step_choose_target(struct step_ctx *ctx) {
         static unsigned look_left;   /* 4 times a second: how much floor is there in front of you? */
         static float room = 2.5f;
         static int in_front;   /* 1.5 m ahead of you counts as in front, under 0.3 as not any more */
+        GUEST_CACHE(look_left);
+        GUEST_CACHE_VAL(float, room, 2.5f);
+        GUEST_CACHE(in_front);
         if (entering) { look_left = 0; room = 2.5f; in_front = 0; }
 #if defined(TOTK_GAME_V143)
         /* at a cliff edge his spot was out over the drop: he sprinted back and forth along the edge (tested). So his spot
@@ -1908,6 +1942,10 @@ static void step_choose_target(struct step_ctx *ctx) {
         static unsigned stalled;
         static int done, ready;
         static unsigned wait_left;
+        GUEST_CACHE(finish); GUEST_CACHE(best);
+        GUEST_CACHE(stalled);
+        GUEST_CACHE(done); GUEST_CACHE(ready);
+        GUEST_CACHE(wait_left);
         /* set from the panel you're standing at your mouse, not running ("no race" every time, seen): he waits beside you,
            up to 10 s, and the race starts when you set off */
         if (entering) {
@@ -1963,6 +2001,9 @@ static void step_choose_target(struct step_ctx *ctx) {
         static float spot[2], side;
         static unsigned after, plan_left, blocked;
         static int have_spot;
+        GUEST_CACHE(spot); GUEST_CACHE(side);
+        GUEST_CACHE(after); GUEST_CACHE(plan_left); GUEST_CACHE(blocked);
+        GUEST_CACHE(have_spot);
         if (entering) {
             side = lonk_plat_rand_u32(2) ? .8f : -.8f;
             lonk_photo_there = have_spot = 0;
@@ -1973,7 +2014,7 @@ static void step_choose_target(struct step_ctx *ctx) {
         int plan = entering || (camera && (camera != lonk_you_camera || !plan_left));
         struct photo_view view;
         float c[9];
-        int live = (plan || have_spot) && lonk_read_camera(player, lonk_plat_time_ns(), c) &&
+        int live = (plan || have_spot) && lonk_read_camera(player, lonk_step_time_ns(), c) &&
                    photo_basis(c, p, &view);
         if (plan) {
             plan_left = 12;
@@ -2302,12 +2343,14 @@ static void step_choose_target(struct step_ctx *ctx) {
         /* after a wander and its emote, a couple of seconds' rest and he's off somewhere else (with the brain off, a
            wander used to be one trip, then standing there for the rest of the hour); a "goto" stays put */
         static unsigned rest, rest_goal;
+        GUEST_CACHE(rest); GUEST_CACHE(rest_goal);
         if (entering && lonk_goto_set) {   /* right of the player is (-fz, fx) */
             lonk_wander[0] = p[0] - fz * lonk_goto[0] + fx * lonk_goto[1]; lonk_wander[2] = p[2] + fx * lonk_goto[0] + fz * lonk_goto[1];
             lonk_goto_set = 0; to_goto = 1;
             lonk_emoted = 1;   /* the test course must not randomly eat or look up at a waypoint */
         } else if (entering) { lonk_pick_wander(a, p); to_goto = 0; }
         static float pace;   /* a stroll, one trip in three a jog (always running there looked like an errand) */
+        GUEST_CACHE(pace);
         if (entering && !to_goto) pace = lonk_plat_rand_u32(3) ? LONK_WALK : LONK_RUN;
         if (entering && !to_goto) { rest = 0; rest_goal = 120 + lonk_plat_rand_u32(120); }
         int there = hypotf(lonk_wander[0] - a[0], lonk_wander[2] - a[2]) <= 0.35f;
@@ -2346,6 +2389,10 @@ static void step_choose_target(struct step_ctx *ctx) {
         static int squeezed;         /* no room either side (a corridor): he walks behind you */
         static float buddy_room = 9;   /* (how much room his side has, the last look) */
         static unsigned buddy_swap_hold;
+        GUEST_CACHE(look_left);
+        GUEST_CACHE(squeezed);
+        GUEST_CACHE_VAL(float, buddy_room, 9);
+        GUEST_CACHE(buddy_swap_hold);
         float side = lonk_buddy_side;
         if (entering) { side = lonk_buddy_side = lonk_plat_rand_u32(2) ? 1 : -1; look_left = 0; squeezed = 0; lonk_buddy_round = 0; }
         /* you turn round: he stays on the side he's on and turns with you, instead of crossing over to his old side */
@@ -2397,6 +2444,8 @@ static void step_choose_target(struct step_ctx *ctx) {
            your turn, and halfway round you he no longer counted as being on your other side, so he walked all the way (tested) */
         static float last_yaw;
         static unsigned turn_hold;
+        GUEST_CACHE(last_yaw);
+        GUEST_CACHE(turn_hold);
         float yaw = atan2f(fx, fz), turn_rate = fabsf(remainderf(yaw - last_yaw, 6.2832f)) / fmaxf(lonk_dt, 0.001f);
         last_yaw = yaw;
         turn_hold = tick_down(turn_hold);
@@ -2421,6 +2470,9 @@ static void step_choose_target(struct step_ctx *ctx) {
         static float spot[2], closest;
         static int found, tries;
         static unsigned left, no_gain;   /* (his own 25 s: with the brain off the mood's own count is an hour) */
+        GUEST_CACHE(spot); GUEST_CACHE(closest);
+        GUEST_CACHE(found); GUEST_CACHE(tries);
+        GUEST_CACHE(left); GUEST_CACHE(no_gain);
         if (entering) { found = 0; tries = 0; left = 1500; }
         float to_spot = hypotf(spot[0] - a[0], spot[1] - a[2]);
         /* not getting any closer for 2 s (a wall, an edge on the way): somewhere else, three tries */
@@ -2454,6 +2506,9 @@ static void step_choose_target(struct step_ctx *ctx) {
         static float spot[2];
         static int step, how;
         static unsigned left;
+        GUEST_CACHE(spot);
+        GUEST_CACHE(step); GUEST_CACHE(how);
+        GUEST_CACHE(left);
         if (entering) {
             float way[2] = {0, 0}, free = 0;
 #if defined(TOTK_GAME_V143)
@@ -2499,6 +2554,7 @@ static void step_choose_target(struct step_ctx *ctx) {
         /* 25 m off, he stops and watches you; come within 12 m, he's off again. As a set mood he ran on till he was lost,
            popped back behind you, and ran again (seen) */
         static int watching;
+        GUEST_CACHE(watching);
         float off = hypotf(a[0] - p[0], a[2] - p[2]);
         if (entering) { lonk_pick_flee(a, lonk_flee_from_set ? lonk_flee_from : p, 0); lonk_flee_from_set = 0; watching = 0; }
         else if (watching && off < 12) { watching = 0; lonk_pick_flee(a, p, 0); }
@@ -2512,6 +2568,7 @@ static void step_choose_target(struct step_ctx *ctx) {
     /* behind you, out of your sight (behind your back) for 3 s: you can catch him again. Once a mood, he startled once
        at the start of a long behind and never again (tested) */
     static unsigned unseen;
+    GUEST_CACHE(unseen);
     unseen = lonk_kind == LONK_BEHIND && (a[0] - p[0]) * fx + (a[2] - p[2]) * fz < 0 ? unseen + lonk_ticks : 0;
     if (unseen > 180 && lonk_emoted && !lonk_emote_left) lonk_emoted = 0;
     /* arrived somewhere on a wander: looks around, looks up, or has a snack (which is sometimes gross) */
@@ -2609,6 +2666,8 @@ static void step_player_actions(struct step_ctx *ctx) {
        mid-jump. SideStep includes forward jumps: wait for travel to tell. */
     static int last_step, was_side;
     static float lock_left;
+    GUEST_CACHE(last_step); GUEST_CACHE(was_side);
+    GUEST_CACHE(lock_left);
     int side_step = !strncmp(all, "SideStep|", 9) || !strcmp(all, "SideStep");
     int flip = !strncmp(all, "BackFlip|", 9) || !strcmp(all, "BackFlip");
     int step = flip ? 2 : side_step;
@@ -2704,6 +2763,7 @@ static void step_player_actions(struct step_ctx *ctx) {
     /* CutJumpSt plays through frame 16 at 30 Hz. CutJumpEd resumes
        the same swing at 17, using the falling loop only on long drops. */
     static float raised, descending, landed;
+    GUEST_CACHE(raised); GUEST_CACHE(descending); GUEST_CACHE(landed);
     if (heavy == GAIT_HEAVY_JUMP) raised += lonk_dt;
     heavy_jump_rate = 1.f;
     if (heavy == GAIT_HEAVY_DROP) {
@@ -3018,6 +3078,7 @@ static void step_world_life_and_soul(struct step_ctx *ctx) {
         lonk_you_camera = camera;
     }
     static int supported;
+    GUEST_CACHE(supported);
     int ordinary=follows_low && !rv.phase && !lonk_enemy_left && !test_lock && !test_combo && grounded_low && !silent && !discontinuity && !locking && !shot && !cut &&
                  !lonk_emote_left && !lonk_you_moved && !travel.throwing && off<20 && ground_mode==GROUND_TERRAIN;
     int observe=ordinary && travel.jump && travel.empty_upper && !cues.hand && !cues.bits;
@@ -3156,6 +3217,7 @@ static void step_duel_contact(struct step_ctx *ctx) {
 
     /* you keep shoving him (in his 1.1 m, moving): he sulks */
     static unsigned shoved;
+    GUEST_CACHE(shoved);
     if (hypotf(p[0] - a[0], p[2] - a[2]) < 1.2f && player_speed > 1) shoved += lonk_ticks;
     else shoved = tick_down(shoved);
     if (!rv.phase && lonk_kind != LONK_DUEL && shoved > 90 && !lonk_emote_left) { lonk_emote_start(GAIT_SULK); shoved = 0; }
@@ -3345,6 +3407,7 @@ static void step_steer(struct step_ctx *ctx) {
            lands); before, he held the clip's last pose until the timer ran out (look around: a second of clip, three of
            standing there) */
         static unsigned back_frames, end_frames;
+        GUEST_CACHE(back_frames); GUEST_CACHE(end_frames);
         back_frames = lonk_gait == lonk_emote && lonk_emote != GAIT_JUMP && lonk_emote != GAIT_PARTY && !lonk_body_emote ? back_frames + 1 : 0;
         if (back_frames >= 2 && lonk_emote_left > 1) lonk_emote_left = 1;
         /* or when its clip sits at its last frame: since the mod's bone blender is over UseItem too, its other side (a
@@ -3373,6 +3436,8 @@ static void step_steer(struct step_ctx *ctx) {
        way on, the way he was going, instead of in one frame */
     static float brake_to[2];   /* (picked once: picked every frame, it ran ahead of him and he never stopped) */
     static int brake_set;
+    GUEST_CACHE(brake_to);
+    GUEST_CACHE(brake_set);
     if (hypotf(target[0] - a[0], target[2] - a[2]) < 0.01f && (lonk_v > 0.3f || brake_set) && !lonk_air) {
         if (!brake_set) {
             float brake = lonk_v * lonk_v / (2 * LONK_BRAKE);
@@ -3421,6 +3486,7 @@ static void step_steer(struct step_ctx *ctx) {
         float tx = p[0] - a[0], tz = p[2] - a[2], tl = hypotf(tx, tz);
         if (tl > 0.9f) { target[0] = p[0] - tx / tl * 0.8f; target[2] = p[2] - tz / tl * 0.8f; }
         static uint64_t said;
+        GUEST_CACHE(said);
         if (frame - said > 300) { lonk_say("[survey] lonk: swims to you (you're %.1f m up, out of the water)\n", p[1] - a[1]); said = frame; }
     }
 #if defined(TOTK_GAME_V143)
@@ -3451,6 +3517,7 @@ static void step_steer(struct step_ctx *ctx) {
     float dx = target[0] - a[0], dz = target[2] - a[2], dist = hypotf(dx, dz), want_v = 0, room = 0;
 #if defined(TOTK_GAME_V143)
     static int was_diving;
+    GUEST_CACHE(was_diving);
     int diving = strstr(all, "WaterDiveJump") != NULL;
     int launch_dive = diving && !was_diving && follows && ground_mode == GROUND_TERRAIN &&
         !lonk_air && !lonk_swim && !lonk_climb && !lonk_jump && lonk_falling <= 12 &&
@@ -3566,6 +3633,8 @@ static void step_steer(struct step_ctx *ctx) {
            that worked last time first, so he doesn't dither), then the other; boxed in, he stands still */
         static int steer = 1;
         static float detour[2];
+        GUEST_CACHE_VAL(int, steer, 1);
+        GUEST_CACHE(detour);
         wanted = step > 0.001f;
         int straight_blocked = wanted && isfinite(a[1]) && way_blocked(a, ux, uz);
         if (straight_blocked && detour_left && !way_blocked(a, detour[0], detour[1])) {
@@ -3591,6 +3660,7 @@ static void step_steer(struct step_ctx *ctx) {
     /* braking to a stop (or stopped), but only for a spot that stays put: right behind you on the run he's always within
        his braking distance, and counted as stopping he slid along after you in his idle pose (tested) */
     static float last_target[2];
+    GUEST_CACHE(last_target);
     float target_v = hypotf(target[0] - last_target[0], target[2] - last_target[1]) / fmaxf(lonk_dt, 0.001f);
     last_target[0] = target[0]; last_target[1] = target[2];
     int stopping = !lonk_air && target_v < 1.0f && room < lonk_v * lonk_v / (2 * LONK_BRAKE) + 0.02f;
@@ -3608,6 +3678,7 @@ static void step_steer(struct step_ctx *ctx) {
        the jump and that got him over) */
     float rise = p[1] - a[1], gap = hypotf(target[0] - a[0], target[2] - a[2]);
     static float closest;   /* not getting any closer (sliding along the ledge's foot counts as stuck too) */
+    GUEST_CACHE(closest);
     unsigned no_gain = lonk_no_gain;
     if (gap < closest - 0.3f || gap > closest + 3 || gap < stop + 0.5f) { closest = gap; no_gain = 0; } else no_gain += lonk_ticks;
     lonk_no_gain = follows && !sail.side ? no_gain : 0;
@@ -3615,6 +3686,7 @@ static void step_steer(struct step_ctx *ctx) {
 #if defined(TOTK_GAME_V143)
     {   /* how far off the wall Link climbs (at his chest and knees, as his are measured), once a second: his to match */
         static unsigned gap_look;
+        GUEST_CACHE(gap_look);
         if (lonk_you_climb && !lonk_fake_climb && !(gap_look = tick_down(gap_look))) {
             gap_look = 60;
             float gaps[2];
@@ -3695,6 +3767,7 @@ static void step_steer(struct step_ctx *ctx) {
     /* (why he isn't climbing up to you, once a second while you're over 1.2 m above him: for the recorder) */
     if (follows && !lonk_climb && !lonk_you_climb && rise > 1.2f && rise < 25) {
         static unsigned why_left;
+        GUEST_CACHE(why_left);
         if (!(why_left = tick_down(why_left))) {
             why_left = 60;
             int edge = lonk_at_edge(a, p), walk = lonk_walk_up(a, p);
@@ -3744,12 +3817,14 @@ static void step_steer(struct step_ctx *ctx) {
     /* a second of trying to get somewhere without getting 0.4 m further: a wander picks somewhere else, a flee turns,
        anything else counts as stuck (three such seconds and he pops back next to you, below) */
     static float watch_from[2];
+    GUEST_CACHE(watch_from);
     if (wanted) watch_wanted += lonk_ticks;
     if ((watch_frames += lonk_ticks) >= 60) {
         int stuck = watch_wanted > 40 && hypotf(a[0] - watch_from[0], a[2] - watch_from[1]) < 0.4f && !lonk_climb;
         /* or pacing: 3 s of running somewhere still far off and ending up within 1.5 m of where he was (he ran up and down
            a ledge's edge at full speed for 15 s, getting 0.4 m further every second, tested) */
         static float was_at[3][2];
+        GUEST_CACHE(was_at);
         int busy = watch_wanted > 40 && hypotf(target[0] - a[0], target[2] - a[2]) > stop + 2;
         busy_seconds = busy ? busy_seconds + 1 : 0;
         if (!stuck && !lonk_climb && busy_seconds >= 3 && hypotf(a[0] - was_at[1][0], a[2] - was_at[1][1]) < 1.5f) {
@@ -3929,6 +4004,8 @@ static void step_gait_and_facing(struct step_ctx *ctx) {
         /* A one-frame correction to his spot shouldn't restart the stride. */
         static int low_move, candidate;
         static float held;
+        GUEST_CACHE(low_move); GUEST_CACHE(candidate);
+        GUEST_CACHE(held);
         float pace = moved / lonk_dt;
         int want = pace < .18f ? GAIT_LOW :
                    pace > 2.15f || (low_move == GAIT_SCURRY && pace > 1.75f) ? GAIT_SCURRY : GAIT_CREEP;
@@ -3940,6 +4017,7 @@ static void step_gait_and_facing(struct step_ctx *ctx) {
     }
     float aim_x = fx, aim_z = fz;
     static float seen[3], visible, probe;
+    GUEST_CACHE(seen); GUEST_CACHE(visible); GUEST_CACHE(probe);
     if (reset_team || dueling || team.quiet) visible=probe=0;
     if (!dueling && (locking || dodge)) {
         /* Only converge on a recently sighted enemy on your sightline.
@@ -3980,6 +4058,9 @@ static void step_gait_and_facing(struct step_ctx *ctx) {
         float forward = mv[0]*aim_x + mv[1]*aim_z, right = mv[1]*aim_x - mv[0]*aim_z;
         static int stride, pending;
         static float held;
+#ifdef LONK_TARGET_GUEST
+        GUEST_CACHE(stride); GUEST_CACHE(pending); GUEST_CACHE(held);
+#endif
         int want = moved < .001f || moved > 2 || hypotf(forward,right) < .2f ? GAIT_LOCK :
                    fabsf(right) > fabsf(forward) ? (right > 0 ? GAIT_RIGHT : GAIT_LEFT) :
                    forward > 0 ? GAIT_ADVANCE : GAIT_RETREAT;
@@ -4008,6 +4089,7 @@ static void step_gait_and_facing(struct step_ctx *ctx) {
        looked frozen (seen) */
     int swim_g = lonk_swim_gait >= 0 ? lonk_swim_gait : GAIT_TREAD;
     static unsigned swim_held;
+    GUEST_CACHE(swim_held);
     /* (no fast swim: its clip lunges forward by itself, and with its own root bones he shot ahead and snapped back, seen;
        the swim plays faster instead) */
     /* (and while you swim, he swims: beside you he caught up, slowed, caught up, and flipped between swim and tread, each
@@ -4024,6 +4106,7 @@ static void step_gait_and_facing(struct step_ctx *ctx) {
     /* CutJumpSt adds a second upward impulse even at the top of
        a stationary jump. Apply once, never on the descent command. */
     static int was_jump_cut;
+    GUEST_CACHE(was_jump_cut);
     int jump_cut = airborne_cut && !strncmp(attack, "CutJumpSt", 9);
     /* On uneven ground he can touch down a frame before the
        attack arrives. Allow the same impulse from his own floor. */
@@ -4187,6 +4270,7 @@ static void step_climb(struct step_ctx *ctx) {
             /* (only once he's 0.4 m off, then all the way: while you hung still, your sway had him shuffle left and right,
                each step a climb sideways, seen) */
             static int sliding;
+            GUEST_CACHE(sliding);
             sliding = fabsf(off) > (sliding ? 0.1f : 0.4f);
             if (!sliding) off = 0;
             float slide = fminf(fmaxf(off * 2, -1.0f), 1.0f) * lonk_dt;
@@ -4336,6 +4420,7 @@ static void step_climb(struct step_ctx *ctx) {
             /* you let go: for a third of a second (your climb flickered off for a frame high up, and he dropped 15 m, seen),
                or you're 2 m below him, falling */
             static unsigned you_off;
+            GUEST_CACHE(you_off);
             you_off = lonk_you_climb ? 0 : you_off + lonk_ticks;
             int you_on = lonk_you_climb || (you_off <= 20 && p[1] > a[1] - 2) || lonk_climb_test;
             /* you're off the wall, at most 1 m below him: over the top (you're above: up after you), or stepped off it onto
@@ -4359,6 +4444,7 @@ static void step_climb(struct step_ctx *ctx) {
             /* you climb-jump (on a wall: up 4 m in under a second): so does he, the way yours goes (measured from yours: a
                0.13 s crouch, then 3.9 m in 0.4 s, 6 cm back, held to 0.95 s); he climbed on at 1.2 m/s and was 4 m behind */
             static int you_jumped;
+            GUEST_CACHE(you_jumped);
             if (lonk_you_climbjump && !you_jumped && climb_jump_t < 0 && lonk_climb == 1 && (p[1] > a[1] - 1.0f || lonk_climb_test)) { climb_jump_t = 0; climb_jump_y0 = a[1]; }
             you_jumped = lonk_you_climbjump;
             if (climb_jump_t >= 0 && lonk_climb == 1) {
@@ -4375,6 +4461,7 @@ static void step_climb(struct step_ctx *ctx) {
         {   /* which climb he plays: the way he goes most (up and down over sideways), still under 0.15 m/s; a new one only
                once it's held for 6 frames (speeds near the line flipped them) */
             static int want_was, want_for;
+            GUEST_CACHE(want_was); GUEST_CACHE(want_for);
             if (grabbing) want_was = want_for = 0;
             float up_v = fabsf(climb_vy), side_v = climb_side_v;
             /* (going both ways at once, the one he's in keeps on till the other is half as fast again: they flipped every
@@ -4434,6 +4521,7 @@ static void step_bow_pitch(const struct step_ctx *ctx) {
        follows the shot. Pivot around his hips and use the existing
        contact correction to keep both feet under the moving torso. */
     static float bow_pitch;
+    GUEST_CACHE(bow_pitch);
     int drawing = shot == GAIT_BOW_AIM || shot == GAIT_BOW_AIR_AIM;
     int releasing = shot == GAIT_BOW_SHOOT || shot == GAIT_BOW_AIR_SHOOT;
     float pitch = releasing ? bow_pitch : 0;
@@ -4604,6 +4692,7 @@ static void step_water_and_ground(struct step_ctx *ctx) {
                 float h_over, up_over;
                 if (!lonk_air && vy == 0 && isfinite(lonk_last_solid[0]) && ray_floor(a[0], a[2], feet + 1.5f, h + 0.3f, &h_over, &up_over) && h_over > feet - 0.6f && h_over < feet + 1.2f) {   /* (not a roof over his head) */
                     static uint64_t said;
+                    GUEST_CACHE(said);
                     if (frame - said > 120) lonk_say("[survey] lonk: into the ground (a floor %.2f m above his feet, his ray missed it), back to where he stood\n", h_over - feet);
                     said = frame;
                     a[0] = lonk_last_solid[0]; a[2] = lonk_last_solid[2]; feet = lonk_last_solid[1]; h = feet;
@@ -4758,6 +4847,7 @@ static void step_pose_and_transform(struct step_ctx *ctx) {
         if (ground_mode == GROUND_PHYSICS) read_mem(stalkers[i].actor + ACTOR_POS + 4, &y, sizeof y);   /* keep its own height */
         /* swimming, tilted head up (about his right side), eased in and out */
         static float tilt;
+        GUEST_CACHE(tilt);
         /* (and on a wall, leaning in with it: head forward, so the other way) */
         tilt += ((lonk_swim && lonk_swim_gait == GAIT_SWIM ? lonk_swim_pitch * 0.01745f : 0) - tilt) * ease(0.1f);
         if (lonk_climb || fabsf(climb_tilt) > 0.001f) tilt = -climb_tilt;
@@ -4772,10 +4862,13 @@ static void step_pose_and_transform(struct step_ctx *ctx) {
             static int pop_gait = -1, pop_wait, pop_into;
             static uint32_t pop_owner;
             static uintptr_t pop_model;
-#ifdef LONK_TARGET_GUEST
-            GUEST_CACHE(pop_model);
-#endif
             static float pop_rel[2][3]; static uint64_t pop_rel_at[2];
+#ifdef LONK_TARGET_GUEST
+            GUEST_CACHE_VAL(int, pop_gait, -1); GUEST_CACHE(pop_wait); GUEST_CACHE(pop_into);
+            GUEST_CACHE(pop_owner);
+            GUEST_CACHE(pop_model);
+            GUEST_CACHE(pop_rel); GUEST_CACHE(pop_rel_at);
+#endif
             float wb[3], ap[3], cl[3]; int from;
             if (pop_owner!=edge.id || pop_rel_at[1]+1!=frame) {
                 pop_wait=0;
@@ -4824,6 +4917,7 @@ static void step_pose_and_transform(struct step_ctx *ctx) {
            Squat_Step_F) but also its vertical motion. Restore the height
            from the legs as the poses blend. Leave the anchor on the floor. */
         static float squat_drop, last_fit, hop_blend;
+        GUEST_CACHE(squat_drop); GUEST_CACHE(last_fit); GUEST_CACHE(hop_blend);
         if ((lonk_gait >= GAIT_LOW && lonk_gait <= GAIT_RIGHT) || lonk_gait == GAIT_FLIP_LAND) sneak_release = .32f;
         else sneak_release = fmaxf(0, sneak_release-lonk_dt);
         if (sneak_release > 0 && !lonk_air && !lonk_climb && !lonk_swim) {
@@ -4862,6 +4956,8 @@ static void step_pose_and_transform(struct step_ctx *ctx) {
            arm clock, which loops independently once the string is taut. */
         static float rise, sway, previous_split;
         static uint64_t split_frame;
+        GUEST_CACHE(rise); GUEST_CACHE(sway); GUEST_CACHE(previous_split);
+        GUEST_CACHE(split_frame);
         float up_step = 0, side_step = 0;
         if (lonk_gait >= GAIT_BOW_CARRY && lonk_gait <= GAIT_BOW_SHOOT &&
             (bow_legs == GAIT_WALK || bow_legs == GAIT_RUN ||

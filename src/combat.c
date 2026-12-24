@@ -441,12 +441,15 @@ static void arrow_nock(uintptr_t player, uint64_t frame, bool drawing) {
 static uint64_t shot_frame;
 static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
     static uintptr_t last_owner, last_shooter;
-#ifdef LONK_TARGET_GUEST
-    GUEST_CACHE(last_owner); GUEST_CACHE(last_shooter);
-#endif
     static uint64_t last_frame;
     static uint32_t last_seq;
     static float last_pos[3], last_player[3];
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(last_owner); GUEST_CACHE(last_shooter);
+    GUEST_CACHE(last_frame);
+    GUEST_CACHE(last_seq);
+    GUEST_CACHE(last_pos); GUEST_CACHE(last_player);
+#endif
     int releasing = lonk_gait == GAIT_BOW_SHOOT || lonk_gait == GAIT_BOW_AIR_SHOOT;
     if (!lonk_twin || lonk_pose >= 0 || (!drawing && !releasing)) return;
 
@@ -465,6 +468,9 @@ static void arrow_step(uintptr_t player, uint64_t frame, bool drawing) {
     /* Snapshot on draw. Consume each change even if the shot is blocked,
        so a later frame, menu exit or warp can't replay it. */
     static bool was_drawing;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(was_drawing);
+#endif
     bool continuous=last_owner==him && last_shooter==source && frame==last_frame+1 &&
                     arrow_distance(pos,last_pos)<2 && arrow_distance(you,last_player)<2;
     if (!continuous) mirror_armed=was_drawing=false;
@@ -708,6 +714,10 @@ static void arrow_update(uintptr_t player, uint64_t frame) {
     /* Consume the release before cancelling any unused nock. */
     static int aimed;
     static unsigned serial;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(aimed);
+    GUEST_CACHE(serial);
+#endif
     if (rival_quiet()) {
         aimed = 0;
         rival_arrow(player,frame,0);
@@ -804,11 +814,13 @@ static int duel_blade(uintptr_t owner, const float target[3], const float *shiel
 static int duel_incoming(uintptr_t player, uint64_t frame, const char *cmd, const float a[3],
                          const float *shield, int *arrow, int reset) {
     static struct { uintptr_t actor; uint32_t id; uint64_t frame; float pos[3]; int spent; } flight[64];
-#ifdef LONK_TARGET_GUEST
-    GUEST_CACHE(flight);
-#endif
     static char swing[32];
     static int spent;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(flight);
+    GUEST_CACHE(swing);
+    GUEST_CACHE(spent);
+#endif
     if (reset) { memset(flight, 0, sizeof flight); swing[0] = 0; spent = 0; }
     size_t len = strcspn(cmd, "|");
     if (len != strlen(swing) || strncmp(cmd,swing,len)) {
@@ -826,11 +838,13 @@ static int duel_incoming(uintptr_t player, uint64_t frame, const char *cmd, cons
         if (hit) { spent = 1; return hit; }
     }
     static uintptr_t previous;
-#ifdef LONK_TARGET_GUEST
-    GUEST_CACHE(previous);
-#endif
     static uint32_t sequence;
     static uint64_t sampled;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(previous);
+    GUEST_CACHE(sequence);
+    GUEST_CACHE(sampled);
+#endif
     uintptr_t shooter;
     unsigned count;
     uintptr_t pool = arrow_pool(player,&shooter,&count);
@@ -885,6 +899,10 @@ static void twin_watch(uintptr_t player, int resumed) {
     static const unsigned links[6] = {0, 3, 4, 8, 9, 10}, slots[6] = {0, 7, 8, 9, 10, 11};
     static unsigned fast, slow;
     static int changed;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(fast); GUEST_CACHE(slow);
+    GUEST_CACHE(changed);
+#endif
     if (lonk_paused) return;
     slow+=lonk_ticks;
     fast+=lonk_ticks;
@@ -924,6 +942,9 @@ static void twin_watch(uintptr_t player, int resumed) {
        player's equipment name. Repair just that slot, with a grace
        period for asynchronous equipment swaps and a bounded retry rate. */
     static int missing_weapon;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(missing_weapon);
+#endif
     /* The last hit can break the copy after the target has disappeared. */
     if (changed || !eu_link_actor(pe,0) || eu_link_actor(eu,0)) missing_weapon=0;
     else if (++missing_weapon>=2) {
@@ -938,6 +959,10 @@ static void twin_watch(uintptr_t player, int resumed) {
        re-copied everything over and over; and a change counts once it's held for two checks) */
     static char seen_names[256], was_names[256];
     static int fused_watching, names_held;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(seen_names); GUEST_CACHE(was_names);
+    GUEST_CACHE(fused_watching); GUEST_CACHE(names_held);
+#endif
     char fused[256] = "", names[4][64];
     uintptr_t parts[4];
     unsigned np = fuse_parts(pe, parts, 3), nn = 0;
@@ -956,6 +981,11 @@ static void twin_watch(uintptr_t player, int resumed) {
     static const uint32_t w_drawn[] = {0xd101c3ff, 0xa9017bfd, 0xf90013fb, 0xa90367fa, 0xa9045ff8, 0xa90557f6};
     bool (*drawn)(uintptr_t, uint32_t) = (bool (*)(uintptr_t, uint32_t))game_fn(0x3e322c, w_drawn, 6);
     static int flag_w = -9, flag_s = -9, seen_w = -9, seen_s = -9, was_w = -9, was_s = -9;   /* (-9: not seen out yet) */
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE_VAL(int, flag_w, -9); GUEST_CACHE_VAL(int, flag_s, -9);
+    GUEST_CACHE_VAL(int, seen_w, -9); GUEST_CACHE_VAL(int, seen_s, -9);
+    GUEST_CACHE_VAL(int, was_w, -9); GUEST_CACHE_VAL(int, was_s, -9);
+#endif
     if (drawn && drawn(pe, 0)) { int v = bb_bool(player, "IsAttachedWeapon"); if (v == 0 || v == 1) flag_w = v; }
     if (drawn && drawn(pe, 4)) { int v = bb_bool(player, "IsAttachedShield"); if (v == 0 || v == 1) flag_s = v; }
     /* A change counts once it has held: the part names for three checks (around a draw or the menu the list misses a part
@@ -966,6 +996,9 @@ static void twin_watch(uintptr_t player, int resumed) {
     int flags_held = flag_w == was_w && flag_s == was_s;
     snprintf(was_names, sizeof was_names, "%s", fused); was_w = flag_w; was_s = flag_s;
     static unsigned settle;   /* (you just put something on and he copied it, fuse and all: let it settle) */
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(settle);
+#endif
     if (changed) settle = 3;
     changed=0;
     if (seen_w == -9) seen_w = flag_w;
@@ -1020,6 +1053,10 @@ static int lonk_move_gait(float v, int stopping, int quick) {   /* quick: v only
     static const float edge[3] = {0.4f, 4.0f, 7.3f};   /* idle | walk | run | dash (Link's walk fades into his run from 2.9 to 5.6 m/s) */
     static int g = GAIT_IDLE;
     static unsigned held;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE_VAL(int, g, GAIT_IDLE);
+    GUEST_CACHE(held);
+#endif
     int want = g;
     while (want < GAIT_DASH && v > edge[want] + 0.3f) want++;
     while (want > GAIT_IDLE && v < edge[want - 1] - 0.3f) want--;
@@ -1981,6 +2018,11 @@ static void contact_step(float impact, float speed_before, int stopping, int gro
                          float fx, float fz, uint64_t frame, const float a[3]) {
     static float land_age, land_power, brake_age, brake_power, approach;
     static int lead;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(land_age); GUEST_CACHE(land_power); GUEST_CACHE(brake_age);
+    GUEST_CACHE(brake_power); GUEST_CACHE(approach);
+    GUEST_CACHE(lead);
+#endif
     drawn_contact = contact;
     contact = (struct contact_pose){0};
     if (!grounded || lonk_air || lonk_swim || lonk_climb || lonk_dive || foot_ik_off ||
@@ -2064,8 +2106,12 @@ static int roof_footprint(const float a[3],float height) {
 }
 static int sneak_path(const float p[3], const float a[3], int crouch, float target[3]) {
     static unsigned next, left, check, clear, recent, head, pending;
-    low_remaining=0;
     static int tunnel;
+# ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(next); GUEST_CACHE(left); GUEST_CACHE(check); GUEST_CACHE(clear);
+    GUEST_CACHE(recent); GUEST_CACHE(head); GUEST_CACHE(pending); GUEST_CACHE(tunnel);
+# endif
+    low_remaining=0;
     if (crouch<0 || lonk_you_moved || !trail_count || !isfinite(a[1])) {
         tunnel = left = check = clear = recent = pending = 0;
         head=trail_head;

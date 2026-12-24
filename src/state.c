@@ -12,6 +12,13 @@
 #include "lonk_platform.h"
 #endif
 
+#ifndef GUEST_CACHE
+#define GUEST_CACHE(var) ((void)0)
+#endif
+#ifndef GUEST_CACHE_VAL
+#define GUEST_CACHE_VAL(type, var, ...) ((void)0)
+#endif
+
 #ifndef LONK_TARGET_GUEST
 /* Hot reload (TOTK_LONK_PLUGIN=<lonk.dylib>): world_survey.c built with -DLONK_PLUGIN as a dylib takes over the survey
    while the game runs. The app's own copy loads it at start and again whenever the file changes or on "survey reload"
@@ -146,6 +153,13 @@ static KEEP float lonk_v;   /* the speed he moves at (m/s), speeding up and brak
    checked by tripling the rate), so his moves and his legs stay in step, and it's steadier than the wall clock between
    two of our frames (23 to 25 ms where the wall clock said 17 to 37); a new clip starts it over: the wall clock then. */
 static float lonk_dt = 1 / 60.0f, lonk_dt_wall = 1 / 60.0f;
+static inline uint64_t lonk_step_time_ns(void) {
+#ifdef LONK_TARGET_GUEST
+    return lonk_frame_ns;
+#else
+    return lonk_plat_time_ns();
+#endif
+}
 static float ease(float per_60th) { return 1 - powf(1 - per_60th, lonk_dt * 60); }   /* a smoothing made for 60 a second, for this frame */
 /* His timers (moods, emotes, cooldowns, "lost for 3 s") count 60ths of a second, not frames: at 40 frames a second they
    all lasted 1.5 times as long. This many 60ths went by this frame (0 to 4; the remainder carries over). */
@@ -532,6 +546,8 @@ static void spawn_request(const char *tag, const char *name, const float *off, u
     static uint32_t result;
     static void *pre;
 #ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(create_name);
+    GUEST_CACHE(result);
     GUEST_CACHE(pre);
 #endif
     create_name = spawn_name; result = 0xffffffffu; pre = NULL;
@@ -625,6 +641,7 @@ static void lonk_roll(void) {
     if (lonk_no_buddy) weight[LONK_BUDDY] = 0;   /* "survey lonk nobuddy": he never picks buddy himself (your whistle still works) */
     if (lonk_no_stalk) weight[LONK_STALK] = 0;   /* "survey lonk nostalk": nor stalking */
     static int last_kind = -1;
+    GUEST_CACHE_VAL(int, last_kind, -1);
     if (last_kind == LONK_GIFT) weight[LONK_GIFT] = 0;   /* no two gifts in a row */
     if (last_kind == LONK_RACE) weight[LONK_RACE] = 0;
     unsigned total = 0, pick;

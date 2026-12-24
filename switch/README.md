@@ -19,16 +19,21 @@ make test
 LONK_PROFILE=canary ./build_docker.sh
 # After a successful live canary, build the default observer.
 LONK_PROFILE=observe ./build_docker.sh
+# Build a recomp observer with the local devkitA64 toolchain.
+make EXLAUNCH_DIR=../exlaunch LONK_PROFILE=observe-recomp
 ```
 
 The script checks out pinned exlaunch and builds offline in a pinned
 devkitA64 container. For local devkitA64, libnx and switch-tools with
 the same upstream revision and liblz4, use `make EXLAUNCH_DIR=../exlaunch`.
 See the [SDK compatibility notes](patches/README.md) and
-[GPLv2 distribution notice](LICENSE-EXLAUNCH.md). CI builds all three profiles.
+[GPLv2 distribution notice](LICENSE-EXLAUNCH.md). Both CI and the Docker
+wrapper build all five profiles.
 The verifier compares raw or LZ4-decoded segments to the linked ELF,
 checks the 256 KiB NSO BSS limit and requires `DT_INIT` to point to
-`exl_module_init`.
+`exl_module_init`. It also checks the linked AArch64 text for forbidden
+thread SVCs and checks the recomp probe and its callbacks against the
+allowed SVC list.
 Only a manual workflow run uploads binaries with corresponding source.
 
 ## Test sequence
@@ -60,7 +65,17 @@ Remove the pair together to disable the probe. No RomFS assets are required.
 3. **observe-2dabb8** is an optional timing comparison with its own
    four-word signature and BL relocation test. It replaces the default
    site. There is no arbitrary-offset build option.
+4. **observe-recomp** (`0x2dab68`) and **observe-2dabb8-recomp** (`0x2dabb8`)
+   target `totk-pc-recomp` after the same canary. With `LONK_MEM_BOUNDS_ONLY=1`,
+   startup records main, alias, heap, stack, module data and the live
+   thread stack. Missing bounds disable installation. Check for
+   `Lonk registered bounds=` and `svc_calls=0` during observation. These
+   static ranges cannot detect unmapped pages inside a reservation.
+   Use the regular observers on Switch and emulators for per-tick
+   `svcQueryMemory` checks.
 
+All observers use the `tpidrro_el0` thread-local pointer as the thread
+identity in logs. A zero value drops the callback and resets the pad edge.
 The observer reads the game-consumed default Player pad. It skips custom
 routes, changing identities and unreadable selectors. For the common
 FullKey, Handheld and JoyDual conversion, Plus emits both bits of `0x00c00`
@@ -74,4 +89,4 @@ The unsigned NPDM preserves the stock 49 services, FS mask, save owner,
 stack and system resource size. The canary retains stock kernel capabilities.
 Observation adds only session creation, reply/receive and process map/unmap
 for exlaunch's temporary page aliases. The host-only INI parser is tested
-separately and omitted from both binaries.
+separately and omitted from all profiles.

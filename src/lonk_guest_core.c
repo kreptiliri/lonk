@@ -60,15 +60,33 @@ static int guest_spawn_submitted;
 
 /* Function-local caches must be forgotten even if the allocator reuses
    the same addresses after a load. Register each static once, without a heap. */
-struct guest_cache { void *ptr; size_t size; struct guest_cache *next; };
+struct guest_cache { void *ptr; const void *init; size_t size; struct guest_cache *next; };
 static struct guest_cache *guest_caches;
-#define GUEST_CACHE(var) do { \
+#define GUEST_CACHE_REGISTER(var, initial) do { \
     static struct guest_cache cache; \
     if (!cache.ptr) { \
-        cache = (struct guest_cache){&(var), sizeof(var), guest_caches}; \
+        cache = (struct guest_cache){&(var), (initial), sizeof(var), guest_caches}; \
         guest_caches = &cache; \
     } \
 } while (0)
+#define GUEST_CACHE(var) GUEST_CACHE_REGISTER(var, NULL)
+#define GUEST_CACHE_VAL(type, var, ...) do { \
+    static type const initial_value = __VA_ARGS__; \
+    _Static_assert(sizeof initial_value == sizeof(var), "guest cache default size"); \
+    GUEST_CACHE_REGISTER(var, &initial_value); \
+} while (0)
+
+/* Supply the platform's fallback sequence with world-local state whenever
+   the adapter has no RNG. This leaves the header's process seed unused. */
+static uint32_t guest_uniform(void *ctx, uint32_t bound) {
+    (void)ctx;
+    static uint32_t seed = 1;
+    GUEST_CACHE_VAL(uint32_t, seed, 1);
+    seed = seed * 1664525u + 1013904223u;
+    return (uint32_t)(((uint64_t)seed * bound) >> 32);
+}
+
+static int guest_clock_rebase;
 
 #include "state.c"
 #include "physics.c"
@@ -126,6 +144,7 @@ static struct {
     unsigned advance_streak, transient_misses;
     int sampled;
 #if LONK_GUEST_ALLOW_ACTIVE
+    uint64_t last_mono_ns;
     uintptr_t world_ptr;
     unsigned attempts, backoff, body_misses;
     int multiple;
@@ -173,7 +192,12 @@ void lonk_guest_set_config(const lonk_guest_config *cfg) {
 #if LONK_GUEST_ALLOW_ACTIVE
 static void guest_clear_gameplay(void) {
     forget_pending_refs();
-    for (struct guest_cache *c = guest_caches; c; c = c->next) memset(c->ptr, 0, c->size);
+    for (struct guest_cache *c = guest_caches; c; c = c->next) {
+        if (c->init) memcpy(c->ptr, c->init, c->size);
+        else memset(c->ptr, 0, c->size);
+    }
+    lonk_dt = lonk_dt_wall = 1 / 60.0f;
+    lonk_ticks = 1;
 #define CLEAR(x) memset(&(x), 0, sizeof(x))
     CLEAR(spawn_name); CLEAR(spawn_tag); CLEAR(request);
     CLEAR(stalkers); CLEAR(stalker_id); CLEAR(lonk_anchor); CLEAR(trail);
@@ -217,6 +241,8 @@ static void guest_clear(void) {
     guest.preset = config.initial_preset;
     guest.apply = 1;
 #if LONK_GUEST_ALLOW_ACTIVE
+    lonk_frame_ns = 0;
+    guest_clock_rebase = 0;
     guest_clear_gameplay();
 #endif
 }
@@ -275,6 +301,7 @@ int lonk_guest_init(const lonk_image_info *img, const lonk_platform_ops *ops, co
             return 0;
         }
         lonk_active = 1;
+        if (!lonk_ops.uniform_below) lonk_ops.uniform_below = guest_uniform;
         survey_force = (void (*)(void *, const float *, uint32_t))(survey_main + FORCE_MATRIX);
         guest_native_create = (spawn_create_fn)(survey_main + SPAWN_CREATE);
         survey_spawn_create = guest_create;
@@ -367,6 +394,7 @@ static void guest_pause(void) {
     guest.chord = guest.summon = 0;
     guest.last_chord = 0;
 #if LONK_GUEST_ALLOW_ACTIVE
+    guest.last_mono_ns = 0;
     guest.armed = 0;
     companion_gate = (struct world_gate){0};
     lonk_paused = resume_world = 1;
@@ -666,6 +694,26 @@ static void guest_reconcile(uint64_t frame, uintptr_t player_model) {
         lonk_plat_invalidate();
     }
 }
+
+/* Sample once per admitted tick. Keep the synthetic epoch across pauses,
+   but never charge paused time to gameplay. Preserve hitches for the step
+   discontinuity check, which caps movement separately from wall time. */
+static void guest_frame_clock(uint64_t frame) {
+    const uint64_t nominal = UINT64_C(16666667);
+    uint64_t now = lonk_ops.monotonic_ns ? lonk_ops.monotonic_ns(lonk_ops.ctx) : 0;
+    if (!now) {
+        if (guest.last_mono_ns) guest_clock_rebase = 1;
+        lonk_frame_ns = frame * nominal;
+    } else {
+        uint64_t delta = nominal;
+        if (guest.last_mono_ns) {
+            delta = now > guest.last_mono_ns ? now - guest.last_mono_ns : UINT64_C(8333333);
+            if (delta > UINT64_C(250000000)) delta = UINT64_C(250000000);
+        }
+        lonk_frame_ns += delta;
+    }
+    guest.last_mono_ns = now;
+}
 #endif
 
 void lonk_guest_tick(uint64_t frame, uint32_t btn_held, uint32_t btn_pressed) {
@@ -678,7 +726,7 @@ void lonk_guest_tick(uint64_t frame, uint32_t btn_held, uint32_t btn_pressed) {
     if ((guest.sampled && frame == guest.sample.frame) ||
         !lonk_guest_observe_tick(frame, &s) || !s.world_ready || s.paused_or_menu ||
         !lonk_active || !lonk_ops.write_bytes || config.mode == LONK_GUEST_OBSERVE) return;
-    lonk_frame_ns = frame * UINT64_C(16666667);
+    guest_frame_clock(frame);
     uintptr_t player = s.player;
     uintptr_t (*model)(uintptr_t) = game_fn(V143_SIG_MODEL);
     if (!model || !guest_dependencies() || !guest_identity()) goto held;

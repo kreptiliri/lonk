@@ -57,6 +57,7 @@ static int ray_cast(const float start[3], const float end[3], float hit[3], floa
     }
     if (!ok) return 0;
     static _Alignas(16) uint8_t q[0x200];   /* static: "survey height" logs the last hit */
+    GUEST_CACHE(q);
     memset(q, 0, sizeof q);
     uintptr_t vt = survey_main + 0x361da10 + 0x10, filter = (uintptr_t)(q + 0x128), filter_vt = survey_main + 0x3929490 + 0x10;
     float fraction = -1;

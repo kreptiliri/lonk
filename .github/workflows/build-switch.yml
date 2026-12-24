@@ -36,8 +36,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for profile in canary observe observe-2dabb8; do
-            LONK_SOURCE_BUNDLE=1 LONK_PROFILE="$profile" ./switch/build_docker.sh
+          # Build the canary with the pinned wrapper. Reuse its exact source
+          # bundle and image offline for all four observers.
+          LONK_SOURCE_BUNDLE=1 LONK_PROFILE=canary ./switch/build_docker.sh
+          tar -xzf switch/out/exlaunch.tar.gz -C "$RUNNER_TEMP"
+          image=$(sed -n 's/^image=//p' switch/build_docker.sh)
+          for profile in canary observe observe-2dabb8 observe-recomp observe-2dabb8-recomp; do
+            if [[ $profile != canary ]]; then
+              mkdir -p switch/out/exefs
+              docker run --rm --network=none \
+                -v "$RUNNER_TEMP/exlaunch:/exlaunch:ro" -v "$PWD/src:/work/src:ro" \
+                -v "$PWD/switch:/work/switch:ro" -v "$PWD/switch/out/exefs:/work/switch/out/exefs" \
+                --tmpfs /work/switch/build.work:exec -w /work/switch "$image" \
+                make -j2 EXLAUNCH_DIR=/exlaunch LONK_PROFILE="$profile"
+            fi
             test "$(head -c 4 switch/out/exefs/subsdk9)" = NSO0
             python3 switch/npdm/verify.py check "$profile" switch/out/exefs/main.npdm
             test -s switch/out/exefs/lonk_exefs_manifest.json

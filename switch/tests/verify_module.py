@@ -8,9 +8,10 @@ from pathlib import Path
 import json
 import struct
 
-PROFILES = ("canary", "observe", "observe-2dabb8")
+PROFILES = ("canary", "observe", "observe-2dabb8", "observe-recomp", "observe-2dabb8-recomp")
 MANIFEST = "lonk_exefs_manifest.json"
 BSS_LIMIT = 262144
+REACH_SVCS = {0x0b, 0x1e, 0x26, 0x27}
 
 
 def check(ok, field):
@@ -43,13 +44,12 @@ def payload(nso, i):
     return buf.raw
 
 
-def init_address(elf):
+def elf_functions(elf):
     # Read defined functions from both SHT_SYMTAB and SHT_DYNSYM.
     offset, = struct.unpack_from("<Q", elf, 40)
     stride, count = struct.unpack_from("<HH", elf, 58)
     check(stride >= 64 and offset + count * stride <= len(elf), "ELF section headers")
     sections = [struct.unpack_from("<II4QII2Q", elf, offset + i*stride) for i in range(count)]
-    addresses = set()
     for _, kind, _, _, start, size, link, _, _, step in sections:
         if kind not in (2, 11):
             continue
@@ -58,14 +58,182 @@ def init_address(elf):
         strings, length = sections[link][4:6]
         check(strings + length <= len(elf), "ELF string table")
         for pos in range(start, start + size, step):
-            name, info, _, section, value, _ = struct.unpack_from("<IBBHQQ", elf, pos)
+            name, info, _, section, value, length_fn = struct.unpack_from("<IBBHQQ", elf, pos)
             if kind == 11 and pos != start:
                 check(section, "undefined dynamic symbol in SHT_DYNSYM")
-            if (info & 15 == 2 and 0 < section < count and
-                    elf.startswith(b"exl_module_init\0", strings + name, strings + length)):
-                addresses.add(value)
-    check(len(addresses) == 1, "exl_module_init symbol")
-    return addresses.pop()
+            if info & 15 == 2 and 0 < section < count:
+                end = elf.find(b"\0", strings + name, strings + length)
+                check(end >= 0, "ELF function name")
+                yield kind, bytes(elf[strings + name:end]), value, length_fn
+
+
+def branch_target(pc, word):
+    if word & 0x7c000000 == 0x14000000:  # B, BL
+        bits, shift = 26, 0
+    elif word & 0xff000010 == 0x54000000 or word & 0x7e000000 == 0x34000000:
+        bits, shift = 19, 5  # B.cond, CBZ, CBNZ
+    elif word & 0x7e000000 == 0x36000000:  # TBZ, TBNZ
+        bits, shift = 14, 5
+    else:
+        return None
+    sign = 1 << (bits - 1)
+    imm = (word >> shift) & (2 * sign - 1)
+    return pc + 4 * ((imm ^ sign) - sign)
+
+
+def is_unconditional_terminator(word):
+    return (
+        word >> 26 == 5  # B
+        or word & 0xfffffc1f in (0xd61f0000, 0xd65f0000)  # BR, RET
+        or word & 0xfffffbff == 0xd65f0bff  # RETAA, RETAB
+        or word == 0xd69f03e0  # ERET
+        or word & 0xffe0001f in (0xd4200000, 0xd4400000)  # BRK, HLT
+        or word >> 16 == 0  # UDF
+    )
+
+
+def update_reg_state(text, pc, word, regs):
+    if word & 0x9f000000 == 0x90000000:  # ADRP Xd, page
+        rd = word & 31
+        if rd < 31:
+            imm = ((word >> 5 & 0x7ffff) << 2) | (word >> 29 & 3)
+            offset = (imm ^ 0x100000) - 0x100000
+            regs[rd] = ("page", (pc & ~4095) + (offset << 12))
+    elif word & 0x9f000000 == 0x10000000:  # ADR Xd, addr
+        rd = word & 31
+        if rd < 31:
+            imm = ((word >> 5 & 0x7ffff) << 2) | (word >> 29 & 3)
+            offset = (imm ^ 0x100000) - 0x100000
+            regs[rd] = ("addr", pc + offset)
+    elif word & 0xff800000 == 0x91000000:  # ADD Xd, Xn, #imm12{, lsl #12}
+        rd, rn = word & 31, word >> 5 & 31
+        if rd < 31:
+            base = regs.get(rn)
+            if base is not None:
+                imm = (word >> 10 & 4095) << (12 if word & 0x00400000 else 0)
+                regs[rd] = ("addr", base[1] + imm)
+            else:
+                regs.pop(rd, None)
+    elif word & 0xffe0ffe0 == 0xaa0003e0:  # MOV Xd, Xm
+        rd, rm = word & 31, word >> 16 & 31
+        if rd < 31:
+            if rm < 31 and rm in regs:
+                regs[rd] = regs[rm]
+            else:
+                regs.pop(rd, None)
+    elif word & 0xff000000 == 0x58000000:  # LDR Xt, #literal (64-bit)
+        rt = word & 31
+        if rt < 31:
+            imm = word >> 5 & 0x7ffff
+            lit = pc + 4 * ((imm ^ 0x40000) - 0x40000)
+            if 0 <= lit <= len(text) - 8:
+                regs[rt] = ("addr", struct.unpack_from("<Q", text, lit)[0])
+            else:
+                regs.pop(rt, None)
+    elif word >> 26 == 0x25 or word & 0xfffffc1f == 0xd63f0000:  # BL, BLR
+        for r in range(19):
+            regs.pop(r, None)
+    elif is_unconditional_terminator(word):
+        regs.clear()
+    elif (word == 0xd503201f  # NOP
+          or branch_target(pc, word) is not None
+          or word & 0xffe0001f == 0xd4000001  # SVC
+          or (word & 0x3b000000 == 0x39000000 and not (word & 0x00400000))  # STR*
+          or word & 0x3a400000 == 0x28000000  # STP*
+          or word & 0x7f20001f == 0x6b00001f  # CMP reg
+          or word & 0x7f80001f == 0x7100001f):  # CMP imm
+        pass
+    else:
+        regs.pop(word & 31, None)
+
+
+def check_thread_svcs(text):
+    # The pinned svc.s uses 37 decimal (0x25). Also ban immediate 0x37.
+    check(len(text) % 4 == 0, "AArch64 text alignment")
+    for pc, (word,) in enumerate(struct.iter_unpack("<I", text)):
+        if word in (0xd40004a1, 0xd40006e1):
+            raise ValueError(f"forbidden svc #{word >> 5 & 0xffff:#x} at {pc*4:#x}")
+
+
+def check_probe_svcs(text, functions):
+    # Retained C callbacks can be reached through function pointers. The linker
+    # may discard unused helpers such as lonk_mem_write in observe-only builds.
+    required = {b"lonk_probe", b"lonk_probe_tick", b"lonk_mem_read", b"lonk_mem_invalidate",
+                b"lonk_guest_observe_tick", b"lonk_pad_read"}
+    roots = set()
+    sizes = {}
+    found = set()
+    for kind, name, start, size in functions:
+        if kind != 2:  # SHT_SYMTAB only
+            continue
+        if name in required or name.startswith(b"lonk_mem_") or any(
+                callback in name for callback in (b"6now_nsE", b"9log_bytesE")):
+            roots.add(start)
+            found.add(name)
+        if start < len(text):
+            sizes[start] = max(size, sizes.get(start, 0))
+    check(required <= found, f"missing probe symbols {sorted(required - found)}")
+
+    def inspect_insn(pc, regs, pending):
+        word, = struct.unpack_from("<I", text, pc)
+        if word & 0xffe0001f == 0xd4000001:
+            svc = word >> 5 & 0xffff
+            check(svc in REACH_SVCS, f"reachable svc #{svc:#x} at {pc:#x}")
+        target = branch_target(pc, word)
+        if target is not None:
+            pending.append(target)
+        elif word & 0xfffffc1f in (0xd61f0000, 0xd63f0000):  # BR, BLR
+            resolved = regs.get(word >> 5 & 31)
+            if resolved is not None and resolved[0] == "addr":
+                pending.append(resolved[1])
+        update_reg_state(text, pc, word, regs)
+        return word
+
+    pending = list(roots)
+    visited = set()
+    while pending:
+        start = pending.pop()
+        if start in visited:
+            continue
+        check(0 <= start <= len(text) - 4 and not start % 4, "probe branch target")
+        size = sizes.get(start, 0)
+        if size:
+            # Cover complete function bodies (including jump-table blocks),
+            # resolve separated address construction only at actual BR/BLR,
+            # and follow executable fallthrough past the symbol boundary.
+            check(not size % 4 and start + size <= len(text), "text function extent")
+            end = start + size
+            regs = {}
+            for pc in range(start, end, 4):
+                visited.add(pc)
+                inspect_insn(pc, regs, pending)
+            local = [start]
+            reached = set()
+            while local:
+                pc = local.pop()
+                if pc in reached or not (start <= pc < end):
+                    continue
+                reached.add(pc)
+                word, = struct.unpack_from("<I", text, pc)
+                target = branch_target(pc, word)
+                if target is not None and start <= target < end:
+                    local.append(target)
+                if not is_unconditional_terminator(word):
+                    if pc + 4 < end:
+                        local.append(pc + 4)
+                    elif end < len(text):
+                        pending.append(end)
+        else:
+            # Follow unsized assembly stubs or mid-function entries straight through.
+            pc = start
+            regs = {}
+            while pc not in visited:
+                check(0 <= pc <= len(text) - 4 and not pc % 4, "probe branch target")
+                visited.add(pc)
+                word = inspect_insn(pc, regs, pending)
+                if is_unconditional_terminator(word):
+                    break
+                pc += 4
 
 
 def dynamic_symbols(ro, base, tags):
@@ -141,7 +309,8 @@ def check_dynamic(ro, base, data, pos):
 
 def check_profile(ro, profile):
     markers = [p for p in PROFILES if b"LONK_PROFILE=" + p.encode() + b"\0" in ro]
-    check(markers == [profile], "compiled profile")
+    check(len(markers) == 1 and profile in (None, markers[0]), "compiled profile")
+    return markers[0]
 
 
 def verify(elf, nso, profile=None):
@@ -164,8 +333,8 @@ def verify(elf, nso, profile=None):
         check(sha256(segment).digest() == nso[0xa0+32*i:0xc0+32*i], "NSO segment hash")
         segments.append(segment)
     text, ro, data = segments
-    if profile is not None:
-        check_profile(ro, profile)
+    profile = check_profile(ro, profile)
+    check_thread_svcs(text)
     base, data_base = loads[1][3], loads[2][3]
     entry, mod, sdk = struct.unpack_from("<3I", text)
     check(loads[0][3] == 0 and entry >> 26 == 5 and 12 <= (entry & 0x3ffffff)*4 < len(text), "entry")
@@ -182,9 +351,14 @@ def verify(elf, nso, profile=None):
           nso[64:84] and any(nso[64:84]), "GNU build ID")
     entries = check_dynamic(ro, base, data, dyn-data_base)
     check(24 in entries or entries.get(30, 0) & 8 or entries.get(0x6ffffffb, 0) & 1, "BIND_NOW")
-    init = init_address(elf)
+    functions = list(elf_functions(elf))
+    addresses = {addr for _, name, addr, _ in functions if name == b"exl_module_init"}
+    check(len(addresses) == 1, "exl_module_init symbol")
+    init = addresses.pop()
     check(0 < init <= len(text)-4 and not init % 4 and entries.get(12) == init,
           "DT_INIT != exl_module_init")
+    if profile.endswith("-recomp"):
+        check_probe_svcs(text, functions)
     return loads[2][6] - loads[2][5]
 
 
@@ -208,7 +382,9 @@ def check_manifest(directory, profile):
     check_profile(ro, profile)
     base, = struct.unpack_from("<I", nso, 0x24)
     data_base, = struct.unpack_from("<I", nso, 0x34)
-    mod, = struct.unpack_from("<I", payload(nso, 0), 4)
+    text = payload(nso, 0)
+    check_thread_svcs(text)
+    mod, = struct.unpack_from("<I", text, 4)
     check(mod == base + 24 and ro[24:28] == b"MOD0", "extended MOD0")
     dyn, = struct.unpack_from("<i", ro, 28)
     check_dynamic(ro, base, payload(nso, 2), mod + dyn - data_base)

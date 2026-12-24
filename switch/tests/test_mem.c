@@ -6,6 +6,56 @@
 #include <string.h>
 
 static unsigned char page[34][16];
+#if LONK_MEM_BOUNDS_ONLY
+static void test_bounds(void) {
+    lonk_mem_ctx c;
+    lonk_mem_init(&c);
+    uintptr_t a = (uintptr_t)page;
+    unsigned char in[] = {1, 2, 3, 4}, out[4] = {0};
+    assert(!lonk_mem_add_region(NULL, a, 16, 5, 3));
+    assert(!lonk_mem_add_region(&c, 0, 16, 5, 3));
+    assert(!lonk_mem_add_region(&c, a, 0, 5, 3));
+    assert(!lonk_mem_add_region(&c, UINTPTR_MAX - 15, 16, 5, 3));
+    assert(!c.count && !lonk_mem_read(&c, a, out, 1));
+    assert(lonk_mem_add_region(&c, a, 16, 5, 3));
+    assert(lonk_mem_add_region(&c, a, 16, 5, 3) && c.count == 1);
+    assert(lonk_mem_add_region(&c, a + 16, 16, 0x0b, 3));
+    assert(!lonk_mem_write(&c, a + 14, in, 4));
+    c.allow_writes = 1;
+    c.cache_enabled = 0;
+    assert(lonk_mem_write(&c, a + 14, in, 4));
+    lonk_mem_invalidate(&c);
+    assert(c.count == 2 && lonk_mem_read(&c, a + 14, out, 4) && !memcmp(in, out, 4));
+    assert(c.stats.cache_hits == 4 && c.stats.cache_misses == 1);
+    assert(!lonk_mem_write(&c, a + 30, in, 4) && !page[1][14]);
+    assert(!lonk_mem_read(&c, UINTPTR_MAX - 3, out, 4));
+
+    // A longer RO span and two shorter RW spans overlap the live stack.
+    assert(lonk_mem_add_region(&c, a + 32, 16, 0x0b, 1));
+    assert(lonk_mem_add_region(&c, a + 32, 2, 0x0b, 3));
+    assert(lonk_mem_add_region(&c, a + 32, 8, 0x0b, 3));
+    assert(lonk_mem_add_region(&c, a + 32, 1, 0x0b, 3));
+    uint64_t hits = c.stats.cache_hits;
+    assert(lonk_mem_write(&c, a + 32, in, 4) && c.stats.cache_hits == hits + 1);
+    assert(!lonk_mem_write(&c, a + 39, in, 4));
+    assert(lonk_mem_read(&c, a + 39, out, 4));
+    assert(lonk_mem_add_region(&c, a + 48, 16, 3, 5));
+    assert(lonk_mem_add_region(&c, a + 64, 16, 0x14, 1));
+    assert(lonk_mem_add_region(&c, a + 80, 16, 4, 3));
+    assert(lonk_mem_add_region(&c, a + 96, 16, 2, 7));
+    for (size_t i = 48; i <= 96; i += 16) {
+        assert(lonk_mem_read(&c, a + i, out, 4));
+        assert(!lonk_mem_write(&c, a + i, in, 4));
+    }
+    assert(lonk_mem_add_region(&c, a + 112, 16, 0xff, 3));
+    assert(!lonk_mem_read(&c, a + 112, out, 1) && !lonk_mem_write(&c, a + 112, in, 1));
+    while (c.count < LONK_MEM_REGIONS)
+        assert(lonk_mem_add_region(&c, a + 128 + c.count, 1, 2, 3));
+    assert(!lonk_mem_add_region(&c, a + 256, 1, 2, 3));
+    assert(!c.stats.svc_calls && c.count == LONK_MEM_REGIONS && c.regions[0].base == a);
+    puts("PASS static bounds, overflow, deduplication, capacity, adjacent and overlapping permissions, zero SVCs");
+}
+#else
 static lonk_mem_region maps[34];
 static unsigned queries;
 static int failure;
@@ -112,6 +162,7 @@ static void test_cache(void) {
     puts("PASS 32-region eviction, invalidation and SVC counts (100 uncached, 1 cached)");
 }
 
+#endif
 #define PARSE(s) lonk_config_parse(s, sizeof(s) - 1)
 static void defaults(lonk_switch_config c) {
     assert(!c.mode && c.auto_spawn && !c.preset && !c.enable_chords);
@@ -142,9 +193,13 @@ static void test_config(void) {
 }
 
 int main(void) {
+#if LONK_MEM_BOUNDS_ONLY
+    test_bounds();
+#else
     for (int i = 0; i < 34; ++i)
         maps[i] = (lonk_mem_region){(uintptr_t)page[i], 16, 5, 3};
     test_access();
     test_cache();
+#endif
     test_config();
 }

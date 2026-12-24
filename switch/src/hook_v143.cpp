@@ -6,6 +6,9 @@
 #if (defined(LONK_PROFILE_CANARY) + defined(LONK_PROFILE_OBSERVE_2DAB68) + defined(LONK_PROFILE_OBSERVE_2DABB8)) != 1
 #error Select exactly one verified Lonk profile
 #endif
+#if defined(LONK_PROFILE_CANARY) && LONK_MEM_BOUNDS_ONLY
+#error The canary has no bounds-only observer
+#endif
 #if LONK_GUEST_ALLOW_ACTIVE
 #error Switch probes must use the observe-only core
 #endif
@@ -16,6 +19,9 @@
 #include <cmath>
 extern "C" void lonk_probe();
 extern "C" char lonk_resume[];
+#ifdef LONK_SWITCH_MOCK_SVC
+extern "C" u64 lonk_mock_thread_id();
+#endif
 #endif
 
 namespace {
@@ -56,6 +62,57 @@ void segment(const char *name, v143::Mapping m) {
 
 #ifndef LONK_PROFILE_CANARY
 lonk_mem_ctx memory;
+#if LONK_MEM_BOUNDS_ONLY
+// discover logs each candidate starting with RX, even if its build ID later fails.
+// Publish only the winning candidate and only after all required bounds succeed.
+bool discover_bounds() {
+    lonk_mem_ctx bounds{};
+    bool complete = false;
+    auto collect = [&](const char *name, v143::Mapping m) {
+        segment(name, m);
+        if (m.perm == 5) {
+            lonk_mem_init(&bounds);
+            complete = true;
+        }
+        complete = complete && lonk_mem_add_region(&bounds, m.start, m.size, m.type, m.perm);
+    };
+    if (!v143::discover(query, collect, image)) {
+        report("Lonk disabled: main bounds or build ID mismatch");
+        return false;
+    }
+    if (!complete) {
+        report("Lonk disabled: main bounds table full");
+        return false;
+    }
+    auto range = [&](u32 id, u32 state) {
+        u64 start = 0, size = 0;
+        return !svcGetInfo(&start, id, CUR_PROCESS_HANDLE, 0) &&
+               !svcGetInfo(&size, id + 1, CUR_PROCESS_HANDLE, 0) &&
+               lonk_mem_add_region(&bounds, start, size, state, LONK_MEM_PERM_R | LONK_MEM_PERM_W);
+    };
+    if (!range(2, 0x02) || !range(4, 0x05) || !range(14, 0x0b)) {
+        report("Lonk disabled: svcGetInfo alias, heap or stack bounds unavailable");
+        return false;
+    }
+    auto local = [&](uintptr_t address) {
+        v143::Mapping m{};
+        return query(address, m) && m.start <= address && address - m.start < m.size &&
+               m.perm == (LONK_MEM_PERM_R | LONK_MEM_PERM_W) &&
+               lonk_mem_add_region(&bounds, m.start, m.size, m.type, m.perm);
+    };
+    volatile uintptr_t stack_probe = 0;
+    if (!local(reinterpret_cast<uintptr_t>(&memory)) ||
+        !local(reinterpret_cast<uintptr_t>(&stack_probe))) {
+        report("Lonk disabled: subsdk9 or nnMain stack bounds unavailable");
+        return false;
+    }
+    memory = bounds;
+    char line[64];
+    std::snprintf(line, sizeof line, "Lonk registered bounds=%zu", memory.count);
+    report(line);
+    return true;
+}
+#endif
 lonk_pad_edge_state edge;
 std::atomic_flag ticking = ATOMIC_FLAG_INIT;
 std::atomic<unsigned> dropped{};
@@ -190,8 +247,15 @@ extern "C" void lonk_probe_tick() {
         ++dropped;
         return;
     }
-    u64 tid{};
-    if (svcGetThreadId(&tid, CUR_THREAD_HANDLE) || !tid) {
+#if defined(LONK_SWITCH_MOCK_SVC)
+    const u64 tid = lonk_mock_thread_id();
+#elif defined(__aarch64__)
+    uint64_t tid = 0;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tid));
+#else
+#error The observer requires AArch64 thread-local storage
+#endif
+    if (!tid) {
         ++dropped;
         lonk_pad_edge_reset(&edge);
     } else sample(tid);
@@ -224,6 +288,10 @@ bool install() {
 extern "C" void exl_main(void *, void *) {
 #if defined(LONK_PROFILE_CANARY)
     static constexpr char profile[] = "LONK_PROFILE=canary";
+#elif LONK_MEM_BOUNDS_ONLY && defined(LONK_PROFILE_OBSERVE_2DABB8)
+    static constexpr char profile[] = "LONK_PROFILE=observe-2dabb8-recomp";
+#elif LONK_MEM_BOUNDS_ONLY
+    static constexpr char profile[] = "LONK_PROFILE=observe-recomp";
 #elif defined(LONK_PROFILE_OBSERVE_2DABB8)
     static constexpr char profile[] = "LONK_PROFILE=observe-2dabb8";
 #else
@@ -232,10 +300,14 @@ extern "C" void exl_main(void *, void *) {
     // Keep the NUL-terminated profile marker in .rodata for packaging.
     svcOutputDebugString(profile, sizeof profile - 1);
     svcOutputDebugString("\n", 1);
+#if LONK_MEM_BOUNDS_ONLY
+    if (!discover_bounds()) return;
+#else
     if (!v143::discover(query, segment, image)) {
         report("Lonk disabled: main bounds or build ID mismatch");
         return;
     }
+#endif
     if (!v143::signature(image.base, site)) {
         report("Lonk disabled: site signature mismatch");
         return;
@@ -243,7 +315,9 @@ extern "C" void exl_main(void *, void *) {
 #ifdef LONK_PROFILE_CANARY
     report("LONK_CANARY_OK");
 #else
+#if !LONK_MEM_BOUNDS_ONLY
     lonk_mem_init(&memory);
+#endif
     memory.allow_writes = 0;
     lonk_guest_config guest{};
     guest.mode = LONK_GUEST_OBSERVE;

@@ -26,7 +26,7 @@ except ModuleNotFoundError as error:
 TITLE = 0x0100F2C0115B6000
 EXEFS = ('subsdk9', 'main.npdm')
 EXEFS_MANIFEST = 'lonk_exefs_manifest.json'
-PROFILES = ('canary', 'observe', 'observe-2dabb8')
+PROFILES = ('canary', 'observe', 'observe-2dabb8', 'observe-recomp', 'observe-2dabb8-recomp')
 BUILD_ID = '277178b7dba1b6d4949a84778d4abc58b31b34f5'
 SHARED = tuple('romfs/' + name for name in
                (ACTOR_INFO, GAME_INFO, ELINK, SLINK, SIZES, alias(ASB), alias(BAEV), alias(PACK)))

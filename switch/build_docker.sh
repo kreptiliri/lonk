@@ -6,7 +6,7 @@ image=devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd7
 revision=f9f4b0dd07b68f97958cb9c79228bbca22ca80d5
 profile=${LONK_PROFILE:-observe}
 case "$profile" in
-    canary|observe|observe-2dabb8) ;;
+    canary|observe|observe-2dabb8|observe-recomp|observe-2dabb8-recomp) ;;
     *) echo "Unsupported LONK_PROFILE" >&2; exit 2 ;;
 esac
 command -v docker >/dev/null || { echo "Docker is required for this build" >&2; exit 1; }

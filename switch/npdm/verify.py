@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import struct
 
+PROFILES = ("canary", "observe", "observe-2dabb8", "observe-recomp", "observe-2dabb8-recomp")
 TEMPLATE = Path(__file__).with_name("lonk_v143.json")
 EXTRA = dict(svcCreateSession="0x40", svcReplyAndReceive="0x43",
              svcMapProcessMemory="0x74", svcUnmapProcessMemory="0x75")
@@ -98,7 +99,7 @@ def verify(data, observe=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["prepare", "finish", "check"])
-    parser.add_argument("profile", choices=["canary", "observe", "observe-2dabb8"])
+    parser.add_argument("profile", choices=PROFILES)
     parser.add_argument("path", type=Path)
     args = parser.parse_args()
     observe = args.profile != "canary"

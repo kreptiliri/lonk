@@ -631,6 +631,8 @@ static void duel_framing(uintptr_t pre, int enable) {
             memcmp((char *)row + 0x14, "Enemy_Drake_Attention", sizeof "Enemy_Drake_Attention")) return;
         row[0xd0 / 4] = UINT32_MAX;
 #ifdef LONK_TARGET_GUEST
+        /* Native code can retain the published copy across a body reset.
+           Forget the handles on reset and fully replace the bytes on reuse. */
         static _Alignas(16) uint32_t descriptor[0xd8 / 4];
         void *copy = descriptor;
 #else
@@ -678,6 +680,7 @@ static void duel_camera(uintptr_t player, uintptr_t target, uint64_t frame) {
         float limits[] = {7.3f * 1.10f, 5.3f * 1.10f};
         memcpy(copy + 0x84/4, limits, sizeof limits);
 #ifdef LONK_TARGET_GUEST
+        /* Like descriptor, this may still be installed in a native slot. */
         static _Alignas(16) uint32_t zoom[0xa8 / 4];
         duel_zoom = (uintptr_t)zoom;
 #else

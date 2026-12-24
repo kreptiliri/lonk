@@ -246,6 +246,11 @@ static void twin_equip(TwinEquip equip,uintptr_t eu,uintptr_t pe,unsigned slot) 
     static const char *empty="";
     static char bases[3][64];
     static const char *names[3];
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE_VAL(const char *, empty, "");
+    GUEST_CACHE(bases);
+    GUEST_CACHE(names);
+#endif
     unsigned k=slot==0 ? 0 : slot==8 ? 2 : 1;
     if (k!=1) {
         checked_gear[k].parent=0;
@@ -426,6 +431,9 @@ static void dress_keep(uintptr_t player) {
     static const uint32_t w_done[] = {0x52887508, 0x8b080008, 0xb9400109, 0x7100053f, 0x54000500, 0xb9400909};
     static const uint32_t w_model[] = {0xf9411408, 0xb4000168, 0xf9400500, 0xb4000100, 0xf9400008};
     static unsigned frames, moved;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(frames); GUEST_CACHE(moved);
+#endif
     uint32_t (*all_created)(uintptr_t) = (uint32_t (*)(uintptr_t))game_fn(0x1b7be9c, w_done, 6);
     uintptr_t (*get_model)(uintptr_t) = (uintptr_t (*)(uintptr_t))game_fn(0xba8854, w_model, 5);
     if (!all_created || !get_model) return;
@@ -642,8 +650,18 @@ static void dress_run(uintptr_t player) {
     if (!equip) { lonk_plat_log("[survey] dress: function mismatch\n"); return; }
     static const char *empty = "", *hand = "PlayerRaulHand", *hair = "Armor_999_Head", *upper = "Armor_Default_Upper", *lower = "Armor_Default_Lower";
     static char held[64];   /* the game may keep the name pointer */
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE_VAL(const char *, empty, ""); GUEST_CACHE_VAL(const char *, hand, "PlayerRaulHand");
+    GUEST_CACHE_VAL(const char *, hair, "Armor_999_Head");
+    GUEST_CACHE_VAL(const char *, upper, "Armor_Default_Upper");
+    GUEST_CACHE_VAL(const char *, lower, "Armor_Default_Lower");
+    GUEST_CACHE(held);
+#endif
     snprintf(held, sizeof held, "%s", dress_name);
     static const char *one;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(one);
+#endif
     one = held;
     for (unsigned i = 0; i < stalker_count; i++) {
         if (!is_lonk_name(stalkers[i].name)) continue;
@@ -661,6 +679,10 @@ static void dress_run(uintptr_t player) {
                 twin_items[k].seeded=twin_item(k,&twin_items[k].copied);
             static char set[3][24];
             static const char *set_ptr[3];
+#ifdef LONK_TARGET_GUEST
+            GUEST_CACHE(set);
+            GUEST_CACHE(set_ptr);
+#endif
             for (int k = 0; k < 3; k++) {
                 snprintf(set[k], sizeof set[k], "Armor_%03d_%s", lonk_outfit, k == 0 ? "Head" : k == 1 ? "Upper" : "Lower");
                 set_ptr[k] = set[k];
@@ -1195,6 +1217,9 @@ static void twin_draw(uintptr_t player) {
         }
         if (drawn(eu, 3)) {
             static unsigned times; static uint64_t said_at;
+#ifdef LONK_TARGET_GUEST
+            GUEST_CACHE(times); GUEST_CACHE(said_at);
+#endif
             sheathe(eu, 3, 0);
             if (!planned_sheath) {
                 ++times;
@@ -1334,6 +1359,11 @@ static void board_fade(uint64_t frame,const float *pos,const float *cell) {
     static float prev[3];
     static uint32_t owner;
     static uint64_t seen;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(prev);
+    GUEST_CACHE(owner);
+    GUEST_CACHE(seen);
+#endif
     int consecutive=owner==surf.owner_id && seen+1==frame;
     owner=surf.owner_id;
     seen=frame;
@@ -1373,6 +1403,9 @@ static void board_fade(uint64_t frame,const float *pos,const float *cell) {
    can retire the shield between the movement and attachment passes. */
 static void board_place(uintptr_t player,uintptr_t him,uint64_t frame) {
     static uint32_t last_owner,last_shield;
+#ifdef LONK_TARGET_GUEST
+    GUEST_CACHE(last_owner); GUEST_CACHE(last_shield);
+#endif
     int riding=surf.pose!=0;
     surf.restore=0;
     if (!him || lonk_paused || !lonk_twin || (!riding && !last_shield)) return;

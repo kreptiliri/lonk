@@ -3,6 +3,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef LONK_MEM_BOUNDS_ONLY
+#define LONK_MEM_BOUNDS_ONLY 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -37,6 +41,7 @@ int lonk_mock_query_memory(uintptr_t address, lonk_mem_region *out);
 #endif
 
 void lonk_mem_init(lonk_mem_ctx *ctx);
+int lonk_mem_add_region(lonk_mem_ctx *ctx, uintptr_t base, size_t size, uint32_t state, uint32_t perm);
 void lonk_mem_invalidate(void *ctx);
 int lonk_mem_read(void *ctx, uintptr_t address, void *out, size_t size);
 int lonk_mem_write(void *ctx, uintptr_t address, const void *in, size_t size);

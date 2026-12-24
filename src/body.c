@@ -100,6 +100,7 @@ static void body_track(uintptr_t player, uintptr_t get_model_fn, uint64_t frame)
             }
             /* which 0x30 blocks from the palette on changed since the last frame (1024 of them), as ranges */
             static float last_sum[2][1024];
+            GUEST_CACHE(last_sum);
             uintptr_t pal = holder ? read_ptr(holder + 8) : 0;
             len = snprintf(line, sizeof line, "[survey] palbuf f=%llu %s changed blocks (bones %u):", (unsigned long long)frame, w ? "him" : "you", m->count);
             int run = -1;
