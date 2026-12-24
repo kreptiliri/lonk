@@ -160,11 +160,20 @@ static void guest_status(void) {
 #if LONK_GUEST_ALLOW_ACTIVE
     static const char *const presets[] = {"Buddy", "Fight", "Duel", "Nemesis"};
     const lonk_obs_snapshot *s = &guest.sample;
-    snprintf(status, sizeof status, "Lonk %s | world %u %s | %s%s%s | %s",
-             config.mode == LONK_GUEST_FULL ? "Full" : config.mode == LONK_GUEST_FOLLOW ? "Follow" : "Observe",
+    int full = config.mode == LONK_GUEST_FULL;
+    const char *mode = guest.stay ? "Stay" : presets[guest.preset];
+    if (full && !guest.apply)
+        mode = !stalk_left ? "stop" : rv.nemesis ? "nemesis" : lonk_brain ? "brain" : lonk_names[lonk_kind];
+    snprintf(status, sizeof status, "Lonk %s | world %u %s | %s%s | %s",
+             full ? "Full" : config.mode == LONK_GUEST_FOLLOW ? "Follow" : "Observe",
              generation, !s->world_ready ? "loading" : s->paused_or_menu ? "paused" : "ready",
-             presets[guest.preset], guest.stay ? " Stay" : "", lonk_twin ? " Twin" : "",
+             mode, lonk_twin ? " Twin" : "",
              s->companion_alive ? (guest.multiple ? "multiple" : "alive") : spawn_left ? "spawning" : "absent");
+    if (full) {
+        size_t used = strlen(status);
+        snprintf(status + used, sizeof status - used, " | ff=%s sfx=%s",
+                 !melee_ff ? "auto" : melee_ff > 0 ? "on" : "off", sfx.mute ? "off" : "on");
+    }
     if (pending_count) strcpy(status, "Lonk held | pending ActorLink release");
 #else
     snprintf(status, sizeof status, "Lonk Observe | world %u %s", generation,
@@ -217,6 +226,9 @@ static void guest_clear_gameplay(void) {
     guest_spawn_submitted = 0;
     spawn_body = lonk_twin = 1;
     lonk_outfit = lonk_brain = lonk_entered = lonk_phase_left = 0;
+    melee_ff = lonk_pose_left = lonk_cling = lonk_recopy = 0;
+    lonk_no_buddy = lonk_no_stalk = 0;
+    lonk_pose = lonk_mad_force = -1;
     lonk_home = dress_slot = -1;
     lonk_kind = LONK_BUDDY;
     dress_left = dress_watch = pouch_idle_left = pouch_idle_tries = 0;
@@ -494,7 +506,258 @@ done:
 }
 
 #if LONK_GUEST_ALLOW_ACTIVE
+/* Parse the panel's decimal offsets without pulling scanf or locale state
+   into the guest. Reject truncated words and trailing arguments. */
+static int guest_offset(const char *p, float *out) {
+    int negative = *p == '-', digits = 0;
+    if (negative || *p == '+') ++p;
+    float value = 0;
+    while (*p >= '0' && *p <= '9') {
+        value = value * 10 + (*p++ - '0');
+        ++digits;
+    }
+    if (*p == '.') {
+        ++p;
+        for (float place = .1f; *p >= '0' && *p <= '9'; place *= .1f) {
+            value += (*p++ - '0') * place;
+            ++digits;
+        }
+    }
+    if (!digits || *p || !isfinite(value) || value > 30) return 0;
+    *out = negative ? -value : value;
+    return 1;
+}
+
+static int guest_prop(int count, char words[][64]) {
+    if (count < 4 || strcmp(words[2], "prop")) return 0;
+    const char *name = words[3];
+    if (!strcmp(name, "Player") || !strcmp(name, "PouchPlayer") || is_lonk_name(name)) {
+        lonk_say("[survey] tag=prop status=rejected\n");
+        return 0;
+    }
+    for (const char *p = name; *p; ++p)
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+              (*p >= '0' && *p <= '9') || *p == '_')) return 0;
+    float off[] = {2, 0, 1.5f};
+    for (int i = 4; i < count; ++i)
+        if (!guest_offset(words[i], &off[i-4])) return 0;
+    if (request.kind || spawn_left) {
+        lonk_say("[survey] tag=prop status=busy\n");
+        return 1;
+    }
+    strcpy(request.name, name);
+    strcpy(request.tag, "prop");
+    memcpy(request.off, off, sizeof off);
+    request.kind = 3;
+    return 1;
+}
+
+static int guest_mood(const char *word, const char *arg) {
+    int start = !strcmp(word, "start");
+    if (start) word = *arg ? arg : "brain";
+    int mood = !strcmp(word, "brain") ? LONK_KINDS : -1;
+    for (int i = 0; i < LONK_KINDS; ++i)
+        if (!strcmp(word, lonk_names[i])) mood = i;
+    if (mood < 0 || mood == LONK_MAD || mood == LONK_PHOTO) return 0;
+    unsigned frames = 216000000;
+    if (!start && *arg) {
+        frames = 0;
+        for (; *arg; ++arg) {
+            if (*arg < '0' || *arg > '9') return 0;
+            frames = frames * 10 + (*arg - '0');
+            if (frames > 216000000) frames = 216000000;
+        }
+    }
+    if (mood == LONK_DUEL && (rv.phase || rv.cooldown || !frames)) {
+        lonk_say("[survey] lonk: rival: unavailable %s cooldown=%.1f\n", rv_names[rv.phase], rv.cooldown);
+        return 1;
+    }
+    int present = companion_present();
+    if (start && !present) {
+        guest.summon = 1;
+        guest.backoff = 0;
+    }
+    if (mood == LONK_DUEL) rival_begin(RV_ACTIVE);
+    else rival_end();
+    guest.apply = 0;
+    guest.stay = mood == LONK_STAY;
+    guest.preset = mood == LONK_DUEL ? 2 : mood == LONK_FIGHT ? 1 : 0;
+    stalk_left = frames;
+    lonk_brain = mood == LONK_KINDS;
+    stalk_speed = start && lonk_brain ? LONK_RUN : 2.5f;
+    stalk_stop = 1.5f;
+    lonk_home = lonk_brain ? -1 : mood;
+    if (lonk_brain) lonk_phase_left = 0;
+    else lonk_enter(mood, frames);
+    if (start) lonk_say("[survey] lonk: %s%s\n", present ? "already here, now: " : "starting: body + ", word);
+    else lonk_say("[survey] lonk: %s for %u frames, %u body pieces, ground=%s\n",
+                  word, stalk_left, stalker_count, ground_names[ground_mode]);
+    return 1;
+}
+
+static int guest_dispatch(const char *line) {
+    char words[7][64] = {{0}};
+    int count = 0;
+    while (*line) {
+        if (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n') { ++line; continue; }
+        if (count == 7) return 0;
+        int n = 0;
+        while (*line && *line != ' ' && *line != '\t' && *line != '\r' && *line != '\n') {
+            if (n == 63) return 0;
+            words[count][n++] = *line++;
+        }
+        ++count;
+    }
+    if (count < 3 || strcmp(words[0], "survey")) return 0;
+    if (!strcmp(words[1], "spawn")) return guest_prop(count, words);
+    if (strcmp(words[1], "lonk") || count > 5) return 0;
+    const char *op = words[2], *arg = words[3];
+    if (count == 5) {
+        if (strcmp(op, "vfx") || strcmp(arg, "elemental") ||
+            (strcmp(words[4], "on") && strcmp(words[4], "off"))) return 0;
+        element.enabled = !strcmp(words[4], "on");
+        lonk_say("[survey] lonk: elemental=%s\n", words[4]);
+        return 1;
+    }
+    int on = !strcmp(arg, "on"), off = !strcmp(arg, "off"), query = !strcmp(arg, "status");
+    if (!strcmp(op, "stop") && !*arg) {
+        rival_end();
+        rv.cooldown = 0;
+        stalk_left = lonk_brain = guest.apply = guest.summon = 0;
+        lonk_say("[survey] lonk: stopped\n");
+    } else if (!strcmp(op, "nemesis")) {
+        if (*arg && !on && !off && !query) return 0;
+        if (off || (!*arg && rv.nemesis)) {
+            if (rv.nemesis) rival_end();
+            guest.preset = lonk_home == LONK_FIGHT;
+            guest.stay = lonk_home == LONK_STAY;
+        } else if (!query && !rv.phase && !rv.cooldown && stalker_count &&
+                   !coop_active && !lonk_enemy_left && !dress_left) {
+            rival_begin(RV_HIDE);
+            stalk_left = 216000000;
+            guest.apply = guest.stay = 0;
+            guest.preset = 3;
+        }
+        lonk_say("[survey] lonk: nemesis: %s phase=%s hp=%d/%d apples=%d cooldown=%.1f ff=%d\n",
+                 rv.nemesis ? "on" : "off",rv_names[rv.phase],rv.health.hp,rv.health.max,
+                 rv.health.apples,rv.cooldown,melee_friendly());
+    } else if (!strcmp(op, "outfit") || (!*arg && (!strcmp(op, "twin") || !strcmp(op, "naked")))) {
+        static const struct { const char *name; int n; } sets[] = {{"hylian", 1}, {"wild", 5}, {"zora", 6}, {"desert", 8}, {"snowquill", 9},
+            {"flamebreaker", 11}, {"stealth", 12}, {"climbing", 14}, {"radiant", 17}, {"soldier", 20}, {"rubber", 46}, {"barbarian", 48},
+            {"royal", 179}, {"glide", 1006}, {"froggy", 1046}, {"miner", 1051}, {"ember", 1061}, {"charged", 1066}, {"frostbite", 1071},
+            {"mystic", 1086}, {"zonaite", 1091}, {"awakening", 1096}, {"depths", 1141}, {"yiga", 1300}};
+        int outfit = 0, naked = !strcmp(op, "naked");
+        if (!strcmp(op, "outfit")) {
+            unsigned size = sizeof sets / sizeof *sets;
+            if (!strcmp(arg, "random")) arg = sets[lonk_plat_rand_u32(size)].name;
+            for (unsigned i = 0; i < size; ++i)
+                if (!strcmp(arg, sets[i].name)) outfit = sets[i].n;
+            if (!outfit) return 0;
+        }
+        rival_end();
+        if (naked) twin_reset();
+        lonk_twin = !naked;
+        lonk_outfit = outfit;
+        dress_slot = -1;
+        dress_left = 1;
+        dress_invalidate();
+        if (outfit) lonk_say("[survey] lonk: puts on the %s set\n", arg);
+        else lonk_say("[survey] lonk: %s\n", naked ? "back in his underwear" : "twins! he dresses like you");
+    } else if (!strcmp(op, "recopy") && !*arg) {
+        lonk_recopy = 1;
+        lonk_say("[survey] lonk: re-copying your weapons at the next check\n");
+    } else if (!strcmp(op, "emote")) {
+        static const struct { const char *name; int gait; } names[] = {{"eat", GAIT_EAT}, {"meal", GAIT_MEAL}, {"yuck", GAIT_YUCK},
+            {"jump", GAIT_JUMP}, {"sulk", GAIT_SULK}, {"look", GAIT_LOOK}, {"lookup", GAIT_LOOKUP}, {"surprise", GAIT_SURPRISE}};
+        for (unsigned i = 0; i < sizeof names / sizeof *names; ++i) {
+            if (strcmp(arg, names[i].name)) continue;
+            if (!lonk_air) {
+                lonk_emote_start(names[i].gait);
+                if (names[i].gait == GAIT_JUMP) lonk_jump = LONK_JUMP;
+            }
+            return 1;
+        }
+        return 0;
+    } else if (!strcmp(op, "hit")) {
+        int m = -1;
+        for (int i = 0; i < MAD_KINDS; ++i) if (!strcmp(arg, mad_names[i])) m = i;
+        if (*arg && m < 0) return 0;
+        rival_end();
+        lonk_mad_force = m;
+        lonk_enter(LONK_MAD, 600);
+        lonk_emote_start(GAIT_SURPRISE);
+    } else if (!strcmp(op, "pose")) {
+        static const struct { const char *name; int gait, cling; } poses[] = {
+            {"swim", GAIT_SWIM, 0}, {"tread", GAIT_TREAD, 0}, {"climb", GAIT_CLIMB, 0}, {"cling", GAIT_CLIMB, 1}, {"climbdown", GAIT_CLIMB, 2}, {"climbleft", GAIT_CLIMB, 3}, {"climbright", GAIT_CLIMB, 4}, {"glide", GAIT_GLIDE, 0}, {"swing", GAIT_SWING, 0}, {"fastswim", GAIT_SWIMDASH, 0},
+            {"bowidle", GAIT_BOW_CARRY, 0}, {"bowwalk", GAIT_BOW_AIM, 0}, {"bowair", GAIT_BOW_AIR_AIM, 0}, {"off", -1, 0}};
+        for (unsigned i = 0; i < sizeof poses / sizeof *poses; ++i) {
+            if (strcmp(arg, poses[i].name)) continue;
+            lonk_pose = poses[i].gait;
+            lonk_cling = poses[i].cling;
+            lonk_pose_left = 300;
+            lonk_say("[survey] lonk: pose %s\n", arg);
+            return 1;
+        }
+        return 0;
+    } else if (!strcmp(op, "surf")) {
+        if (!strcmp(arg, "run")) surf.request = 1;
+        else if (off) surf.request = -1;
+        else if (!query) return 0;
+        lonk_say("[survey] surf pose=%d speed=%.2f up=%.3f gap=%.3f samples=%u socket=%u buffers=%u child=%u ik=%u\n",
+                 surf.pose,hypotf(surf.v[0],surf.v[2]),surf.up[1],surf.gap,surf.samples,surf.socket,surf.buffers,surf.children,surf.pose?fik_writes-surf.writes:0);
+    } else if (!strcmp(op, "ff")) {
+        if (on || off || !strcmp(arg, "auto")) melee_ff = on - off;
+        else if (*arg && !query) return 0;
+        lonk_say("[survey] lonk: friendly fire %s (%s)\n", melee_friendly() ? "on" : "off",
+                 melee_ff ? "manual" : "auto in duel");
+    } else if (!strcmp(op, "sfx")) {
+        if (on || off) sfx.mute = off;
+        else if (!query) return 0;
+        unsigned active=0;
+        for (unsigned i=0;i<S_COUNT;i++) active+=!!sfx.slots[i].left;
+        lonk_say("[survey] lonk: sfx %s active=%u starts=%u positions=%u stops=%u ended=%u id=%u calls=%u bank_mask=%u\n",
+                 sfx.mute ? "off" : "on",active,sfx.starts,sfx.positions,sfx.stops,sfx.ended,
+                 sfx_ext.active,sfx_ext.calls,sfx_ext.bank_mask);
+        if (query) for (unsigned i = 0; i < S_END-S_JUST; ++i) {
+            SoundStats *st = &sfx_ext.stats[i];
+            lonk_say("[survey] sfx: id=%u req=%u starts=%u stops=%u busy=%u bank=%u\n",
+                     sound_specs[i].id, st->req, st->starts, st->stops, st->busy, st->bank);
+        }
+    } else if (!strcmp(op, "vfx") && !*arg) {
+        lonk_say("[survey] lonk: vfx active=%u gait=%d clock=%.1f fired=%d\n",
+                 vfx.active, vfx.gait, vfx.clock, vfx.fired);
+        lonk_say("[survey] lonk: elemental=%s key=%s status=%s native=%d owned=%d\n",
+                 element.enabled?"on":"off",element_key[element.kind],element_status,element.native,element.owned);
+    } else if (!*arg && (!strcmp(op, "nobuddy") || !strcmp(op, "buddyok"))) {
+        lonk_no_buddy = op[0] == 'n';
+        if (lonk_no_buddy && lonk_kind == LONK_BUDDY && lonk_brain) lonk_phase_left = 0;
+        lonk_say("[survey] lonk: buddy mode %s\n", lonk_no_buddy ? "off (whistle still calls him)" : "back on");
+    } else if (!*arg && (!strcmp(op, "nostalk") || !strcmp(op, "stalkok"))) {
+        lonk_no_stalk = op[0] == 'n';
+        if (lonk_no_stalk && lonk_kind == LONK_STALK && lonk_brain) lonk_phase_left = 0;
+        lonk_say("[survey] lonk: stalk mode %s\n", lonk_no_stalk ? "off" : "back on");
+    } else return guest_mood(op, arg);
+    return 1;
+}
+#endif
+
+int lonk_guest_command(const char *line) {
+#if LONK_GUEST_ALLOW_ACTIVE
+    if (!line || !lonk_active || config.mode != LONK_GUEST_FULL || !guest_dispatch(line)) return 0;
+    guest_status();
+    return 1;
+#else
+    (void)line;
+    return 0;
+#endif
+}
+
+#if LONK_GUEST_ALLOW_ACTIVE
 static void guest_chords(uint64_t frame, uint32_t held, uint32_t pressed) {
+    if (held & LONK_BTN_INVALID) {
+        guest.armed = 0;
+        return;
+    }
     const uint32_t shoulders = LONK_BTN_L | LONK_BTN_R;
     const uint32_t pad = LONK_BTN_DUP | LONK_BTN_DDOWN | LONK_BTN_DLEFT | LONK_BTN_DRIGHT;
     uint32_t edge = pressed & pad, directions = (held | pressed) & pad;
@@ -508,6 +771,7 @@ static void guest_chords(uint64_t frame, uint32_t held, uint32_t pressed) {
     if (guest.chord && frame - guest.last_chord < 12) return;
     guest.last_chord = frame;
     guest.chord = 1;
+    if (!stalk_left) guest.apply = 1;
     if (edge == LONK_BTN_DUP) {
         guest.preset = (guest.preset + 1) % 4;
         guest.apply = 1;
@@ -586,11 +850,20 @@ static void guest_follow(uint64_t frame, uintptr_t player, int summon) {
 
 static void guest_full_effects(uintptr_t player, uint64_t frame) {
     if (sheathe_request) { sheathe_request = 0; lonk_sheathe(); }
-    if (surf.pose && !lonk_twin) surf = (struct surf_state){.restore = 1};
+    if (surf.pose && (!stalk_left || !lonk_twin)) surf = (struct surf_state){.restore = 1};
     melee_update(player, frame);
     vfx_update(player, frame);
     duel_target(player, frame);
     duel_camera(player, !rival_quiet() && lonk_kind == LONK_DUEL ? duel_link.actor : 0, frame);
+    if (!stalk_left) {
+        if (surf.restore && stalker_count) board_place(player, stalkers[0].actor, frame);
+        mirror_armed = false;
+        arrow_cancel(frame, 0);
+        if (rival_quiet() || !melee_friendly()) rival_arrow(player, frame, 0);
+        sound_update(player, frame);
+        rv.cleanup = 0;
+        return;
+    }
     arrow_update(player, frame);
     if (nock.frame != frame && (nock.arrow || arrow_fuse.watcher)) arrow_cancel(frame, 1);
     sound_update(player, frame);
@@ -601,6 +874,18 @@ static void guest_full_effects(uintptr_t player, uint64_t frame) {
         foot_ik(stalkers[0].actor, frame, lonk_pose >= 0);
         board_place(player, stalkers[0].actor, frame);
     }
+}
+
+static int guest_is_inline_ascii(uintptr_t word) {
+    if (!(word >> 48)) return 0;
+    unsigned printable = 0;
+    for (unsigned i = 0; i < 8; ++i, word >>= 8) {
+        unsigned c = word & 0xff;
+        if (!c) continue;
+        if (c < 0x20 || c > 0x7e) return 0;
+        ++printable;
+    }
+    return printable >= 2;
 }
 
 /* The resident list covers persistent actors. Dynamically spawned bodies
@@ -630,8 +915,15 @@ static int guest_find_body(struct guest_match *body) {
             if ((children[i] & 7) || sp == sizeof stack / sizeof *stack) return 0;
             stack[sp++] = children[i];
         }
-        uintptr_t actor = node - 0x390;
+        uintptr_t actor = node - 0x390, name = 0;
         if (actor == guest.player) continue;
+        if (!read_ptr_checked(actor, GAME_ACTOR_NAME, &name)) return 0;
+        char probe[16];
+        if (!name || !read_mem(name, probe, sizeof LONK_ACTOR)) {
+            if (guest_is_inline_ascii(name)) continue;
+            return 0;
+        }
+        if (memcmp(probe, LONK_ACTOR, sizeof LONK_ACTOR)) continue;
         if (!guest_match_actor(actor, LONK_ACTOR, 0, body)) return 0;
         if (body->multiple) break;
     }
@@ -676,7 +968,7 @@ static void guest_reconcile(uint64_t frame, uintptr_t player_model) {
         dress_begin(actor, id, frame);
         guest.multiple = match.multiple;
         guest_spawn_submitted = 1;
-        guest.apply = 1;
+        guest.summon = 0;
         return;
     }
     /* Keep looking for a late body after the last automatic attempt. */
@@ -687,7 +979,6 @@ static void guest_reconcile(uint64_t frame, uintptr_t player_model) {
     lonk_anchored = 0;
     guest_spawn_submitted = 0;
     spawn_request("lonk", LONK_ACTOR, (float[]){4, 0, 0}, frame, guest.player);
-    guest.apply = 1;
     if (guest_spawn_submitted) {
         ++guest.attempts;
         guest.backoff = 120;
@@ -770,10 +1061,30 @@ void lonk_guest_tick(uint64_t frame, uint32_t btn_held, uint32_t btn_pressed) {
     if (dress_gate(player, frame, running) || !running || pending_count) goto done;
     if (guest.apply) guest_apply_preset();
     int full = config.mode == LONK_GUEST_FULL;
+    if (full && !spawn_left && request.kind == 3) {
+        spawn_body = 0;
+        float at[3];
+        if (!survey_spawn_create || !read_ptr(survey_main + SPAWN_MGR) ||
+            !spawn_prop_at(player, request.off, at)) {
+            report(request.tag, "spawn_unavailable", frame, 0);
+        } else {
+            spawn_where = at;
+            spawn_request(request.tag, request.name, request.off, frame, player);
+            spawn_where = NULL;
+        }
+        request.kind = 0;
+    }
+    if (full && !stalk_left) {
+        // Release duel targets, hitboxes and looping effects even while AI is stopped.
+        if (rv.phase) rival_end();
+        guest_full_effects(player, frame);
+        goto done;
+    }
     if (full && !guest.summon) {
         if (!nock.arrow && (arrow_fuse.watcher || arrow_fuse.arrow)) arrow_cancel(frame, 0);
         rival_validate(player);
         lonk_step(frame, player);
+        if (stalk_left && !--stalk_left) lonk_say("[survey] lonk: done\n");
     } else guest_follow(frame, player, guest.summon);
     guest.summon = 0;
     if (pouch_idle_left && !--pouch_idle_left && !pouch_anim("PauseMenuWait", 1) && --pouch_idle_tries)

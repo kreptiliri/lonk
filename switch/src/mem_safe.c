@@ -123,6 +123,8 @@ int lonk_mem_read(void *opaque, uintptr_t address, void *out, size_t size) {
     ++ctx->stats.reads;
     if (!out || !extent(ctx, address, size, 0)) {
         ++ctx->stats.rejected_reads;
+        ctx->stats.last_miss_addr = address;
+        ctx->stats.last_miss_size = size;
         return 0;
     }
     memmove(out, (const void *)address, size);
@@ -139,4 +141,9 @@ int lonk_mem_write(void *opaque, uintptr_t address, const void *in, size_t size)
     else ++ctx->stats.rejected_writes;
     lonk_mem_invalidate(ctx);
     return ok;
+}
+
+int lonk_mem_check_writable(void *opaque, uintptr_t address, size_t size) {
+    lonk_mem_ctx *ctx = opaque;
+    return ctx && ctx->allow_writes && extent(ctx, address, size, 1);
 }

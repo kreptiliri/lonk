@@ -25,8 +25,8 @@ def svc(imm):
     return 0xd4000001 | imm << 5
 
 
-def fixture(profile, flags, bss=262144, init=16, *, undefined=0, plt=0, gnu=False, reloc=1,
-            instructions=None):
+def fixture(profile, flags, bss=262144, init=16, *, undefined=0, plt=0, gnu=False, reloc=0,
+            instructions=None, sd=None, jump=1026, duplicate_slot=False, slot=0x2210):
     # Three PT_LOADs and an ELF function symbol independent of DT_INIT.
     elf = bytearray(0x4000)
     struct.pack_into("<6s12xH12xQQ4x6H", elf, 0, b"\x7fELF\2\1", 183, 64, 256,
@@ -50,7 +50,7 @@ def fixture(profile, flags, bss=262144, init=16, *, undefined=0, plt=0, gnu=Fals
     nso = bytearray(256)
     struct.pack_into("<4s8xI", nso, 0, b"NSO0", flags | 0x38)
     nso[64:84] = bytes(range(20))
-    ro, data = bytearray(512), bytearray(4096)
+    ro, data = bytearray(1024), bytearray(4096)
     mod = 0x1018
     ret = 0xd65f03c0
     struct.pack_into("<4I", text, 0, 0x14000003, mod, mod+52, ret)
@@ -70,17 +70,32 @@ def fixture(profile, flags, bss=262144, init=16, *, undefined=0, plt=0, gnu=Fals
     struct.pack_into("<III4s20s", ro, 96, 4, 20, 3, b"GNU\0", nso[64:84])
     marker = f"LONK_PROFILE={profile}".encode()
     ro[144:144+len(marker)] = marker
-    names = b"\0_ZN2nn2ro6detail35g_LookupGlobalManualFunctionPointerE\0"
-    ro[320:320+len(names)] = names
-    struct.pack_into("<II4QII2Q", elf, 576, 0, 11, 2, 0x1100, 0x2100, 48, 3, 1, 8, 24)
-    struct.pack_into("<IBBHQQ", ro, 280, 1, undefined or 0x11, 0, 0 if undefined else 1, 16, 4)
+    if sd is None and profile == "full-recomp" and not undefined:
+        sd = sorted(module.SD_CMD_IMPORTS)
+    names = bytearray(b"\0")
+    entries = sd or [b"_ZN2nn2ro6detail35g_LookupGlobalManualFunctionPointerE"]
+    count = len(entries) + 1
+    for i, name in enumerate(entries, 1):
+        imported = sd or undefined
+        struct.pack_into("<IBBHQQ", ro, 256+i*24, len(names), undefined or 0x12, 0,
+                         0 if imported else 1, 0 if imported else 16, 0)
+        names.extend(name + b"\0")
+    ro[448:448+len(names)] = names
+    struct.pack_into("<II4QII2Q", elf, 576, 0, 11, 2, 0x1100, 0x2100, count*24, 6, 1, 8, 24)
+    struct.pack_into("<II4QII2Q", elf, 640, 0, 3, 2, 0x11c0, 0x21c0, len(names), 0, 0, 1, 0)
+    struct.pack_into("<H", elf, 60, 7)
     if gnu:
-        struct.pack_into("<4IQII", ro, 192, 1, 1, 1, 5, 0, 1, 1)
+        struct.pack_into("<4IQII", ro, 192, 1, count-1, 1, 5, 0, count-1, 1)
     else:
-        struct.pack_into("<5I", ro, 192, 1, 2, 1, 0, 0)
-    struct.pack_into("<QQq", ro, 384, 0x2200, (reloc << 32) | 1025, 0)
-    tags = {12: init, 24: 0, 6: 0x1100, 11: 24, 5: 0x1140, 10: len(names),
-            (0x6ffffef5 if gnu else 4): 0x10c0, 7: 0x1180, 8: 24, 9: 24}
+        struct.pack_into("<3I", ro, 192, 1, count, 1)
+    struct.pack_into("<QQq", ro, 768, 0x2200, (reloc << 32) | 1027, 0)
+    tags = {12: init, 24: 0, 6: 0x1100, 11: 24, 5: 0x11c0, 10: len(names),
+            (0x6ffffef5 if gnu else 4): 0x10c0, 7: 0x1300, 8: 24, 9: 24}
+    if sd:
+        for i in range(len(sd)):
+            index = 1 if duplicate_slot else i+1
+            struct.pack_into("<QQq", ro, 792+i*24, slot+i*8, (index << 32) | jump, 0)
+        tags.update({23: 0x1318, 2: len(sd)*24, 20: 7})
     if plt:
         tags[plt] = 24
     for i, item in enumerate(tags.items()):
@@ -144,6 +159,35 @@ def test_dynamic():
         refused("RELA symbol index", module.verify, *fixture("canary", 7, reloc=2, gnu=gnu))
         for tag in (23, 2):
             refused("DT_JMPREL", module.verify, *fixture("canary", 7, plt=tag, gnu=gnu))
+        sd = sorted(module.SD_CMD_IMPORTS)
+        module.verify(*fixture("full-recomp", 7, gnu=gnu))
+        # BL from tick to ADRP/LDR/ADD/BR at 0x80, loading GOT[0x2210].
+        stub = {40: 0x94000016, 128: 0xd0000010, 132: 0xf9400211 | (0x210 // 8 << 10),
+                136: 0x91000210 | (0x210 << 10), 140: 0xd61f0220}
+        module.verify(*fixture("full-recomp", 7, gnu=gnu, instructions=stub))
+        refused("unverified PLT slot", module.verify,
+                *fixture("full-recomp", 7, gnu=gnu, instructions=stub, slot=0x2240))
+        for profile in ("follow-recomp", "observe", "observe-recomp"):
+            refused("unverified PLT slot", module.verify,
+                    *fixture(profile, 7, gnu=gnu, instructions=stub))
+        # DT_INIT must never reach a PLT stub (including HOST_FS in full-recomp or canary).
+        init_stub = {20: 0x9400001b, 128: 0xd0000010, 132: 0xf9400211 | (0x210 // 8 << 10),
+                     136: 0x91000210 | (0x210 << 10), 140: 0xd61f0220}
+        for profile in module.PROFILES:
+            refused("unverified PLT slot", module.verify,
+                    *fixture(profile, 7, gnu=gnu, instructions=init_stub))
+        for names in (sd[:-1], sd + [b"other"]):
+            refused("DT_JMPREL", module.verify, *fixture("full-recomp", 7, sd=names, gnu=gnu))
+        for names in (sd[:-1] + [b"other"], sd[:-1] + sd[:1]):
+            refused("undefined dynamic symbol", module.verify, *fixture("full-recomp", 7, sd=names, gnu=gnu))
+        for slot in (0x1000, 0x2200, 0x2211, 0x3000):
+            refused("relocation target", module.verify, *fixture("full-recomp", 7, slot=slot, gnu=gnu))
+        for bad in (dict(jump=1025), dict(duplicate_slot=True)):
+            refused("unexpected PLT", module.verify, *fixture("full-recomp", 7, gnu=gnu, **bad))
+        for profile in module.PROFILES:
+            if profile != "full-recomp":
+                refused("DT_JMPREL", module.verify, *fixture(profile, 7, sd=sd, gnu=gnu))
+            refused("R_AARCH64_RELATIVE", module.verify, *fixture(profile, 7, reloc=1, gnu=gnu))
     print("PASS SysV/GNU dynamic symbols, strong/weak import, RELA and PLT guards")
 
 
@@ -221,7 +265,8 @@ def test_manifest(directory):
             refused("manifest", module.check_manifest, directory, profile)
             (directory / name).write_bytes(data)
         # A fresh manifest must not legitimize an imported symbol in a packed NSO.
-        _, imported = fixture(profile, 7, undefined=0x11)
+        _, imported = fixture(profile, 7, undefined=0x11, sd=(sorted(module.SD_CMD_IMPORTS)[:-1] + [b"other"]
+                                                             if profile == "full-recomp" else None))
         (directory / "subsdk9").write_bytes(imported)
         path.write_text(json.dumps(module.manifest(directory, profile)))
         refused("undefined dynamic symbol", module.check_manifest, directory, profile)
@@ -234,8 +279,8 @@ def test_manifest(directory):
         refused("compiled profile", module.check_manifest, directory, other)
         refused("compiled profile", module.verify, elf, nso, other)
     if shutil.which("elf2nso"):
-        print("PASS switch-tools elf2nso conversion of five synthetic AArch64 ELF profiles")
-    print("PASS five ExeFS manifests, both file hashes, sizes and compiled profile binding")
+        print("PASS switch-tools elf2nso conversion of seven synthetic AArch64 ELF profiles")
+    print("PASS seven ExeFS manifests, both file hashes, sizes and compiled profile binding")
 
 
 if __name__ == "__main__":

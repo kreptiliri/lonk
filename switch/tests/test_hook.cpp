@@ -1,6 +1,7 @@
 // Run the actual adapter against synthetic mapped memory. The branch is
 // inspected as data. Never execute the emulated game or the AArch64 probe.
 #include <cassert>
+#include <cstdlib>
 #include <string>
 #include "../src/hook_v143.cpp"
 #include "mappings.hpp"
@@ -70,14 +71,54 @@ extern "C" {
 void lonk_probe() {}
 alignas(4096) char lonk_resume[4096];
 }
+#if LONK_GUEST_ALLOW_ACTIVE
+static unsigned mounts, opens, closes, commands;
+static std::string history = "stale\n";
+static bool missing;
+namespace nn::fs {
+Result MountSdCard(const char *) { ++mounts; return 0; }
+Result OpenFile(FileHandle *, const char *, int) {
+    ++opens;
+    if (opens == 1) return missing ? 0x202 : 0x402;
+    return 0;
+}
+Result GetFileSize(long *size, FileHandle) {
+    *size = !missing && opens == 3 ? -1 : long(history.size());
+    return !missing && opens == 2;
+}
+Result ReadFile(FileHandle, long offset, void *out, unsigned long n) {
+    assert(offset >= 0 && offset + n <= history.size());
+    std::memcpy(out, history.data() + offset, n);
+    return 0;
+}
+void CloseFile(FileHandle) { ++closes; }
+}
+extern "C" int lonk_guest_command(const char *line) {
+    assert(!std::strcmp(line, "fresh"));
+    ++commands;
+    return 1;
+}
+extern "C" const char *lonk_guest_status_line() { return "mock"; }
+extern "C" void lonk_guest_tick(uint64_t frame, uint32_t held, uint32_t pressed) {
+    if (frame == 10 || frame == 18) assert(held == LONK_BTN_INVALID && !pressed);
+    if (frame == 11 || frame == 19)
+        assert(held == (LONK_BTN_L | LONK_BTN_R | LONK_BTN_DUP) && !pressed);
+    if (frame == 15) assert(pressed == held && pressed);
+}
+#endif
 static bool reject;
 static u64 ticks, thread = 1;
 u64 svcGetSystemTick() { return ticks += 320000; }
 extern "C" u64 lonk_mock_thread_id() { return thread; }
 extern "C" int lonk_guest_init(const lonk_image_info *img, const lonk_platform_ops *ops,
                                 const lonk_guest_config *cfg) {
+#if LONK_GUEST_ALLOW_ACTIVE
+    assert(img->base == base && ops->write_bytes && memory.allow_writes);
+    assert(cfg->mode == LONK_GUEST_FULL && cfg->enable_chords);
+#else
     assert(img->base == base && !ops->write_bytes && ops->read_bytes == lonk_mem_read);
     assert(!memory.allow_writes && cfg->mode == LONK_GUEST_OBSERVE && !cfg->enable_chords);
+#endif
     return !reject;
 }
 extern "C" int lonk_guest_observe_tick(uint64_t frame, lonk_obs_snapshot *obs) {
@@ -125,9 +166,15 @@ int main() {
 #ifdef LONK_PROFILE_CANARY
     assert(output.starts_with("LONK_PROFILE=canary\n"));
 #else
+#if LONK_GUEST_ALLOW_ACTIVE
+    missing = std::getenv("LONK_TEST_MISSING") != nullptr;
+    if (missing) history.clear();
+    std::string marker = "LONK_PROFILE=full-recomp";
+#else
     std::string marker = "LONK_PROFILE=observe";
     if (site.offset == 0x2dabb8) marker += "-2dabb8";
     if (LONK_MEM_BOUNDS_ONLY) marker += "-recomp";
+#endif
     assert(output.starts_with(marker + "\n"));
 #endif
     std::memcpy(module + site.offset, site.words, sizeof site.words);
@@ -211,7 +258,7 @@ int main() {
         assert(!setups && v143::signature(base, site) && output.find("LONK_CANARY_OK") != std::string::npos);
         check_guest();
 #else
-        assert(setups == 1 && output.find("LONK_OBSERVE_OK") != std::string::npos);
+        assert(setups == 1 && output.find(LONK_GUEST_ALLOW_ACTIVE ? "LONK_ACTIVE_OK" : "LONK_OBSERVE_OK") != std::string::npos);
 #if LONK_MEM_BOUNDS_ONLY
         assert(output.find("Lonk registered bounds=" + std::to_string(memory.count)) != std::string::npos);
         size_t index = 0;
@@ -259,16 +306,29 @@ int main() {
             assert(edge.armed);
             thread = 2;
         }
+#if LONK_GUEST_ALLOW_ACTIVE
+        if (i == (missing ? 8 : 45)) history += "fresh\n";
+#endif
         float value = float(i);
         std::memcpy(module + 0x71ec, &value, sizeof value);
         if (i == 10 || i == 15) store_ptr(0x9114, 0x16000);
         if (i == 14) store_ptr(0x9114, 0);
+        if (i == 18 || i == 19) module[0x9178] = i == 19;
         lonk_probe_tick();
-        if (i == 10) assert(!edge.armed && !stats.edges);
+        if (i == 10) assert(!edge.armed && !stats.edges && !stats.pad_valid);
+        if (i == 18 || i == 19) {
+            assert(stats.pad_valid == (i == 19));
+            assert(stats.prev_held == (LONK_BTN_L | LONK_BTN_R | LONK_BTN_DUP));
+            assert(stats.edges == 1);
+        }
         if (i == 30) assert(output.find("frame=30 state=held ready_to_held=1") != std::string::npos);
         if (i == 32) assert(output.find("frame=32 state=ready ready_to_held=1 held_to_ready=2 "
                                         "ready_same_ptr_cycles=1") != std::string::npos);
     }
+#if LONK_GUEST_ALLOW_ACTIVE
+    assert(mounts == 1 && opens > 4 && closes == opens - 1 && commands == 1);
+    std::puts("PASS SD attachment, command cursor and interrupted pad samples");
+#endif
     assert(stats.frame == 120 && stats.changes == 1 && dropped == 1);
     assert(stats.ready == 115 && stats.held == 4 && stats.rejected == 1);
     assert(stats.advances == 116 && stats.no_clock == 1 && stats.edges == 1);
@@ -286,7 +346,7 @@ int main() {
     assert(output.find("player_delta=1 ") != std::string::npos && output.find("edges=1") != std::string::npos);
     thread = 0;
     lonk_probe_tick();
-    assert(dropped == 2 && !edge.armed);
+    assert(dropped == 2 && !edge.armed && !stats.pad_valid);
     std::printf("PASS @%x conflict refusal, one-word installation, thread reset, timing and same-pointer transitions\n",
                 unsigned(site.offset));
 #endif

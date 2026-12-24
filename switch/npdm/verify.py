@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 import struct
 
-PROFILES = ("canary", "observe", "observe-2dabb8", "observe-recomp", "observe-2dabb8-recomp")
+PROFILES = ("canary", "observe", "observe-2dabb8", "observe-recomp", "observe-2dabb8-recomp",
+            "follow-recomp", "full-recomp")
 TEMPLATE = Path(__file__).with_name("lonk_v143.json")
 EXTRA = dict(svcCreateSession="0x40", svcReplyAndReceive="0x43",
              svcMapProcessMemory="0x74", svcUnmapProcessMemory="0x75")

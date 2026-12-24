@@ -48,7 +48,8 @@ enum {
     LONK_BTN_DLEFT  = 1u << 12,
     LONK_BTN_DUP    = 1u << 13,
     LONK_BTN_DRIGHT = 1u << 14,
-    LONK_BTN_DDOWN  = 1u << 15
+    LONK_BTN_DDOWN  = 1u << 15,
+    LONK_BTN_INVALID = 1u << 31
 };
 
 /* Exclusive section ends, relative to main. A matching build ID is mandatory. */
@@ -63,6 +64,7 @@ int  lonk_guest_init(const lonk_image_info *img, const lonk_platform_ops *ops, c
 void lonk_guest_set_config(const lonk_guest_config *cfg);
 void lonk_guest_reset_world(void);
 int  lonk_guest_observe_tick(uint64_t frame, lonk_obs_snapshot *out);
+int  lonk_guest_command(const char *line);
 void lonk_guest_tick(uint64_t frame, uint32_t btn_held, uint32_t btn_pressed);
 const char *lonk_guest_status_line(void);
 #ifdef __cplusplus

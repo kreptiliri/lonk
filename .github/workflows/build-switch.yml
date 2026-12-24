@@ -1,9 +1,9 @@
 name: Build Switch module
 on:
   push:
-    paths: ['switch/**', 'src/**', '.github/workflows/build-switch.yml']
+    paths: ['switch/**', 'src/**', 'tools/lonk_patcher.py', 'tools/lonk_panel_win.cs', 'tools/build_win_panel.bat', '.github/workflows/build-switch.yml']
   pull_request:
-    paths: ['switch/**', 'src/**', '.github/workflows/build-switch.yml']
+    paths: ['switch/**', 'src/**', 'tools/lonk_patcher.py', 'tools/lonk_panel_win.cs', 'tools/build_win_panel.bat', '.github/workflows/build-switch.yml']
   workflow_dispatch:
 
 permissions:
@@ -23,25 +23,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          flags=(-std=c11 -DLONK_TARGET_GUEST -DTOTK_GAME_V143 -DLONK_GUEST_ALLOW_ACTIVE=0)
-          clang "${flags[@]}" -fsyntax-only src/lonk_guest_core.c
-          clang "${flags[@]}" -O2 -c src/lonk_guest_core.c -o "$RUNNER_TEMP/guest.o"
-          nm -g --defined-only "$RUNNER_TEMP/guest.o" > "$RUNNER_TEMP/guest.sym"
-          for sym in init set_config reset_world observe_tick tick status_line; do
-            grep -Eq " T lonk_guest_${sym}$" "$RUNNER_TEMP/guest.sym"
+          for active in 0 1; do
+            flags=(-std=c11 -DLONK_TARGET_GUEST -DTOTK_GAME_V143 -DLONK_GUEST_ALLOW_ACTIVE="$active")
+            clang "${flags[@]}" -fsyntax-only src/lonk_guest_core.c
+            clang "${flags[@]}" -O2 -c src/lonk_guest_core.c -o "$RUNNER_TEMP/guest.o"
+            nm -g --defined-only "$RUNNER_TEMP/guest.o" > "$RUNNER_TEMP/guest.sym"
+            for sym in init set_config reset_world observe_tick tick command status_line; do
+              grep -Eq " T lonk_guest_${sym}$" "$RUNNER_TEMP/guest.sym"
+            done
+            size "$RUNNER_TEMP/guest.o"
+            size "$RUNNER_TEMP/guest.o" | awk 'NR==2 {ok=($3>0 && $3<=262144)} END {exit !ok}'
           done
-          size "$RUNNER_TEMP/guest.o"
-          size "$RUNNER_TEMP/guest.o" | awk 'NR==2 {ok=($3>0 && $3<=262144)} END {exit !ok}'
       - name: Check linked NSO payloads, BSS, DT_INIT, NPDM and profile manifests
         shell: bash
         run: |
           set -euo pipefail
           # Build the canary with the pinned wrapper. Reuse its exact source
-          # bundle and image offline for all four observers.
+          # bundle and image offline for the remaining six profiles.
           LONK_SOURCE_BUNDLE=1 LONK_PROFILE=canary ./switch/build_docker.sh
           tar -xzf switch/out/exlaunch.tar.gz -C "$RUNNER_TEMP"
           image=$(sed -n 's/^image=//p' switch/build_docker.sh)
-          for profile in canary observe observe-2dabb8 observe-recomp observe-2dabb8-recomp; do
+          for profile in canary observe observe-2dabb8 observe-recomp observe-2dabb8-recomp follow-recomp full-recomp; do
             if [[ $profile != canary ]]; then
               mkdir -p switch/out/exefs
               docker run --rm --network=none \
@@ -69,4 +71,25 @@ jobs:
         with:
           name: Lonk-Switch-ExeFS
           path: switch/out/
+          if-no-files-found: error
+
+  windows-panel:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the floating HUD
+        shell: cmd
+        run: tools\build_win_panel.bat
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: Lonk-Windows-Panel
+          path: |
+            tools/LonkPanel.exe
+            tools/lonk_panel_win.cs
+            tools/build_win_panel.bat
+            LICENSE
           if-no-files-found: error

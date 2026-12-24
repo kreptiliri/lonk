@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install experimental Lonk diagnostics or build resources for TOTK 1.4.3.
+"""Install Lonk modules or build resources for TOTK 1.4.3.
 
 Run with no arguments for the desktop installer, or use --help for CLI options.
 For RomFS builds install zstandard with python -m pip install zstandard==0.25.0.
@@ -16,17 +16,18 @@ import tempfile
 import uuid
 
 SCRIPT = Path(__file__).resolve()
-sys.path[:0] = [str(SCRIPT.parents[1] / name) for name in ('mod', 'switch')]
+sys.path[:0] = [str(SCRIPT.parents[1] / name) for name in ('mod', 'switch', 'switch/tests')]
 try:
+    from verify_module import PROFILES, check_dynamic, check_thread_svcs
     from make_mod import (ACTOR_INFO, GAME_INFO, ELINK, SLINK, SIZES, ASB, BAEV, PACK,
                           BASE_SHA256, alias, build_romfs, validate_romfs_v143)
 except ModuleNotFoundError as error:
-    sys.exit(f'Cannot load {error.name}. Keep tools and mod together.')
+    sys.exit(f'Cannot load {error.name}. Keep tools, mod and switch together.')
 
 TITLE = 0x0100F2C0115B6000
 EXEFS = ('subsdk9', 'main.npdm')
 EXEFS_MANIFEST = 'lonk_exefs_manifest.json'
-PROFILES = ('canary', 'observe', 'observe-2dabb8', 'observe-recomp', 'observe-2dabb8-recomp')
+ACTIVE_PROFILES = ('follow-recomp', 'full-recomp')
 BUILD_ID = '277178b7dba1b6d4949a84778d4abc58b31b34f5'
 SHARED = tuple('romfs/' + name for name in
                (ACTOR_INFO, GAME_INFO, ELINK, SLINK, SIZES, alias(ASB), alias(BAEV), alias(PACK)))
@@ -36,7 +37,7 @@ BUNDLES = (SCRIPT.parents[1] / 'switch/out/exefs', SCRIPT.with_name('exefs'))
 RESERVED = {'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'} | {
     prefix + digit for prefix in ('COM', 'LPT') for digit in '123456789¹²³'}
 RESOURCES = ('Resources only. These files do not activate Lonk. '
-             'The experimental ExeFS diagnostics are separate.')
+             'Gameplay requires an active ExeFS module.')
 
 
 def check_component(name):
@@ -180,19 +181,11 @@ def validate_nso(data, profile):
     if (bss_size > 256 << 10 or not rw_base == lo <= dyn < hi <= bss <= runtime <= stop-0x200
             or hi % 4096 or stop > memory_end + bss_size or dyn % 8):
         raise ValueError('subsdk9 has invalid BSS, RELRO or dynamic section bounds.')
-    init = None
-    for pos in range(dyn-rw_base, len(rw)-15, 16):
-        tag, value = struct.unpack_from('<QQ', rw, pos)
-        if tag == 0:
-            break
-        if tag == 12:
-            if init is not None or not 0 < value <= len(text)-4 or value % 4:
-                raise ValueError('subsdk9 has an invalid DT_INIT.')
-            init = value
-    else:
-        raise ValueError('subsdk9 has no DT_NULL.')
-    if init is None:
-        raise ValueError('subsdk9 has no DT_INIT.')
+    check_thread_svcs(text)
+    entries = check_dynamic(ro, base, rw, dyn-rw_base, profile, rw_base)
+    init = entries.get(12, 0)
+    if not 0 < init <= len(text)-4 or init % 4:
+        raise ValueError('subsdk9 has an invalid DT_INIT.')
 
 
 def validate_npdm(data, profile):
@@ -218,9 +211,12 @@ def read_exefs(folder):
     if not path.is_file():
         raise ValueError(f'Expected {EXEFS_MANIFEST} in {folder}.')
     manifest = json.loads(path.read_text(encoding='utf-8'))
-    if (not isinstance(manifest, dict) or manifest.get('schema') != 'lonk-exefs-v1'
+    if (not isinstance(manifest, dict)
+            or set(manifest) != {'schema', 'profile', 'title_id', 'v143_build_id', 'files'}
+            or manifest.get('schema') != 'lonk-exefs-v1'
             or manifest.get('profile') not in PROFILES or manifest.get('title_id') != f'{TITLE:016X}'
-            or manifest.get('v143_build_id') != BUILD_ID or not isinstance(manifest.get('files'), dict)):
+            or manifest.get('v143_build_id') != BUILD_ID or not isinstance(manifest.get('files'), dict)
+            or set(manifest['files']) != set(EXEFS)):
         raise ValueError(f'Invalid profile, schema, title or build in {EXEFS_MANIFEST}.')
     profile = manifest['profile']
     pair = {}
@@ -229,7 +225,7 @@ def read_exefs(folder):
         if not path.is_file():
             raise ValueError(f'Expected an ExeFS file at {path}')
         record = manifest['files'].get(name)
-        if (not isinstance(record, dict) or type(record.get('size')) is not int
+        if (not isinstance(record, dict) or set(record) != {'size', 'sha256'} or type(record.get('size')) is not int
                 or path.stat().st_size != record['size']):
             raise ValueError(f'{name} size does not match {EXEFS_MANIFEST}.')
         data = path.read_bytes()
@@ -351,7 +347,7 @@ def install(romfs, target, exefs=None, mod_name='Lonk', resources_only=False,
     if exefs_only:
         romfs = None
     elif romfs is None:
-        raise ValueError('Provide --romfs or use --exefs-only for diagnostics.')
+        raise ValueError('Provide --romfs or use --exefs-only.')
     if not resources_only and exefs is None:
         exefs = discover_exefs()
     previous, resources, modules = check_paths(romfs, target, exefs, mod_name)
@@ -375,9 +371,15 @@ def install(romfs, target, exefs=None, mod_name='Lonk', resources_only=False,
     if not resources_only and exefs is None:
         raise ValueError(f'Provide --exefs with subsdk9, main.npdm and {EXEFS_MANIFEST} or use --resources-only.')
     profile, pair = (None, {}) if resources_only else read_exefs(exefs)
-    summary = (RESOURCES if resources_only else
-               f'Verified ExeFS manifest profile {profile} in {exefs}. Experimental diagnostics. '
-               'Only install builds you trust.')
+    summary = RESOURCES
+    if profile:
+        summary = f'Verified ExeFS manifest profile {profile} in {exefs}. Only install builds you trust. '
+        if profile in ACTIVE_PROFILES:
+            summary += 'Active gameplay requires all 8 RomFS files. '
+            if exefs_only:
+                summary += 'Warning: ExeFS-only skips these files. Supply them separately before launch.'
+        else:
+            summary += 'Diagnostic only. No RomFS required. This profile cannot activate gameplay.'
     if check_only:
         if romfs is not None:
             report('Valid TOTK 1.4.3 RomFS.')
@@ -458,7 +460,7 @@ def desktop():
         ttk.Entry(panel, textvariable=field).grid(row=i, column=1, sticky='ew', padx=6)
         ttk.Button(panel, text='Browse…', command=lambda f=field: browse(f)).grid(row=i, column=2)
     ttk.Label(panel, text='Install mode').grid(row=3, column=0, sticky='w')
-    modes = ('Full', 'Resources only', 'ExeFS diagnostics only')
+    modes = ('Full', 'Resources only', 'ExeFS only')
     ttk.Combobox(panel, textvariable=mode, values=modes, state='readonly').grid(
         row=3, column=1, padx=6, sticky='ew')
     ttk.Checkbutton(panel, variable=force, text='Allow overlapping RomFS files in sibling mods').grid(
@@ -475,14 +477,14 @@ def desktop():
         if busy:
             return
         values = [f.get().strip() for f in fields]
-        resources, diagnostics = mode.get() == modes[1], mode.get() == modes[2]
+        resources, exefs_only = mode.get() == modes[1], mode.get() == modes[2]
         if resources:
             values[2] = ''
-        if not values[1] or (not diagnostics and not values[0]):
-            show('Choose a title mods folder.' if diagnostics else 'Choose the extracted RomFS and title mods folders.')
+        if not values[1] or (not exefs_only and not values[0]):
+            show('Choose a title mods folder.' if exefs_only else 'Choose the extracted RomFS and title mods folders.')
             return
         paths = tuple(Path(v).expanduser() if v else None for v in values)
-        settings = dict(resources_only=resources, exefs_only=diagnostics,
+        settings = dict(resources_only=resources, exefs_only=exefs_only,
                         force_sibling_conflict=force.get(), check_only=not build)
         busy = True
         for widget in inputs:
@@ -541,7 +543,7 @@ def main():
     parser.add_argument('--exefs', type=Path, help=f'folder with subsdk9, main.npdm and {EXEFS_MANIFEST} '
                         '(auto: switch/out/exefs or tools/exefs)')
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--exefs-only', action='store_true', help='install only experimental ExeFS diagnostics')
+    mode.add_argument('--exefs-only', action='store_true', help='install ExeFS only (active profiles still need 8 RomFS files)')
     mode.add_argument('--resources-only', action='store_true', help=RESOURCES)
     parser.add_argument('--allow-downgrade', action='store_true', help='let --resources-only remove an owned ExeFS pair')
     parser.add_argument('--force-sibling-conflict', action='store_true', help='permit sibling RomFS overlaps only')

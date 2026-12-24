@@ -20,7 +20,11 @@ twice and he puts on the Yiga set and hunts you down.
   </tr>
 </table>
 
-> Single-player companion & rival mod built for Apple silicon Macs on top of [MacNativeGames](https://github.com/ly05010419/MacNativeGames) (you supply your own 1.4.3 dump). Jump to [Trying it](#trying-it) or read [how he works](docs/how-it-works.md).
+> Play on **Apple silicon Macs** with [MacNativeGames](https://github.com/ly05010419/MacNativeGames)
+> or **Windows/Linux PCs** with `totk-pc-recomp`. Full gameplay and the floating HUD were
+> verified live on native Windows with `totk-pc-recomp v0.5.4`. Linux has not been live-tested here.
+> Modded Switch hardware and emulators remain unverified.
+> [Get started](#trying-it) · [How he works](docs/how-it-works.md)
 
 ## What he actually does
 
@@ -78,9 +82,34 @@ Runtime C sources, the integration patch, mod builder, and tools. Zero game asse
 
 ## Trying it
 
-You'll need an **Apple silicon Mac**, a source build of [MacNativeGames](https://github.com/ly05010419/MacNativeGames),
-your own **1.4.3 dump**, and a **copy of your whole save profile** kept outside the original (quit
-the game before copying). Start in the Lonk checkout and use one Terminal tab with absolute paths.
+Use your own **TOTK 1.4.3 dump** and a **copy of your whole save profile**. Quit the game
+before copying and keep the test profile separate from the original.
+
+### Windows (`totk-pc-recomp`) + Floating HUD
+
+1. From the repo root, build the eight RomFS files. Replace the placeholders with your paths.
+
+   ```sh
+   python3 -m pip install zstandard==0.25.0
+   python3 mod/make_mod.py --standalone <extracted-v143-romfs> <mod-dir>/romfs
+   ```
+
+2. Build [`full-recomp`](switch/README.md#build-and-test). Put its `subsdk9` and `main.npdm`
+   in `<game>/mods/Lonk/exefs/` and the eight files under `<game>/mods/Lonk/romfs/`,
+   preserving subfolders. Run the `totk-pc-recomp` installer to lift the plugin. Repeat this
+   step whenever you replace the module. Linux uses the same mod layout.
+3. On Windows, run [`tools\build_win_panel.bat`](tools/build_win_panel.bat). It compiles
+   [the HUD](tools/lonk_panel_win.cs) with the Windows .NET Framework compiler, with no
+   third-party dependencies. Put `tools\LonkPanel.exe` beside `totk.exe` and launch both.
+   **Alt+L** shows or hides the panel.
+
+The HUD appends commands to `<game>/profile/sdcard/lonk/commands.txt` and reads live status
+from `<game>/logs/totk.log`. You can also switch modes with **L+R+D-pad** or **Q+R+1/2/3/4**.
+
+### Apple silicon Macs
+
+Start in the Lonk checkout with a source build of [MacNativeGames](https://github.com/ly05010419/MacNativeGames).
+Use one Terminal tab with absolute paths.
 
 ### 1. Build once
 
@@ -250,17 +279,11 @@ git -C ../MacNativeGames apply --check --reverse ../lonk/patches/lonk.patch
 git diff --check
 ```
 
-## Experimental Switch and emulator port (source only)
+## ExeFS profiles and packaging
 
-The portable guest core ([lonk_guest_core.c](src/lonk_guest_core.c), [lonk_platform.h](src/lonk_platform.h)),
-pure-Python standalone RomFS builder ([make_mod.py](mod/make_mod.py), [asb_edit.py](mod/asb_edit.py)),
-offline patcher ([lonk_patcher.py](tools/lonk_patcher.py)), and Switch ExeFS diagnostic harness
-([switch/README.md](switch/README.md)) are in early development for Windows, Linux, Steam Deck,
-macOS emulators, and modded Switch setups running TOTK 1.4.3.
-
-Only the no-hook boot canary and observe-only diagnostic profiles are wired so far; live emulator
-and Switch boot and gameplay remain unverified. Start with the canary build in
-[switch/README.md](switch/README.md) before testing observation hooks.
+The [profile guide](switch/README.md) covers all seven modules, including the no-hook canary
+and read-only observers for testing new hosts. The [offline patcher](tools/lonk_patcher.py)
+checks the module pair against its build manifest and can build the RomFS overlay in one install.
 
 ## License
 

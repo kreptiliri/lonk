@@ -557,7 +557,7 @@ static void foot_ik(uintptr_t him, uint64_t frame, int posing) {   /* (posing: a
     float target[2] = {0, 0}, tn[2][3] = {{0, 1, 0}, {0, 1, 0}};
     /* (the ground as one slope through 5 rays around him, 0.35 m out: one ray right under each foot followed every
        bump and crease of rocky ground, and his legs twitched through them (the user: only on rock, never on grass)) */
-    float g0, gx = 0, gz = 0;
+    float g0 = 0, gx = 0, gz = 0;
     int have = 0;
     if (on && ray_floor(pos[0], pos[2], pos[1] + 0.8f, pos[1] - 1.0f, &g0, NULL)) {
         static const float ox[4] = {0.35f, -0.35f, 0, 0}, oz[4] = {0, 0, 0.35f, -0.35f};

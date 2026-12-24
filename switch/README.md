@@ -1,10 +1,35 @@
-# Lonk Switch probes
+# Lonk ExeFS modules
 
-Experimental v1.4.3 ExeFS diagnostics for `0100F2C0115B6000`. Live loader
-compatibility and callback cadence remain unverified. **Start with the canary**
-on a copied test profile. Neither stage mounts SD, loads an INI, invokes
-gameplay or writes game state. Only the observation stage changes code,
-installing a single four-byte branch at startup.
+Choose one profile for TOTK 1.4.3 (`0100F2C0115B6000`). Use a copied save profile.
+For PC gameplay, follow the [installation and HUD guide](../README.md#trying-it).
+
+| Profile | Purpose | Live verification |
+| --- | --- | --- |
+| `canary` | Loader and build checks, no hook | Windows |
+| `observe` | Read-only probe at `0x2dab68` with memory queries | Pending |
+| `observe-2dabb8` | Alternate read-only probe at `0x2dabb8` with memory queries | Pending |
+| `observe-recomp` | Read-only probe at `0x2dab68` with startup bounds | Windows |
+| `observe-2dabb8-recomp` | Read-only probe at `0x2dabb8` with startup bounds | Windows |
+| `follow-recomp` | Auto-spawn and follow at `0x2dabb8`, no chords or HUD commands | Windows |
+| `full-recomp` | Full companion AI at `0x2dabb8`, mode chords and HUD commands | Windows |
+
+Windows results are from native `totk-pc-recomp v0.5.4`, including the SD command bridge
+and `LonkPanel.exe`. Modded Switch hardware and emulators remain unverified.
+The canary and observers need only ExeFS. Both active profiles write game state and
+require the eight-file standalone RomFS.
+
+## Windows command bridge
+
+Only `full-recomp` calls `nn::fs::MountSdCard("sd")`. It mounts lazily from the gameplay
+hook because the recomp loader cannot resolve host filesystem calls during `DT_INIT`.
+After mounting, it skips existing commands and reads new lines from
+`sd:/lonk/commands.txt` every ten ticks. The Windows HUD writes to the matching
+`profile/sdcard/lonk/commands.txt` and reads `logs/totk.log` under the game directory.
+
+[`verify_module.py`](tests/verify_module.py) requires exactly five `HOST_FS` imports
+from `nn::fs` for this profile, each with one `R_AARCH64_JUMP_SLOT` relocation.
+They are `MountSdCard`, `OpenFile`, `GetFileSize`, `ReadFile` and `CloseFile`.
+All six other profiles require zero dynamic imports and no `DT_JMPREL`.
 
 ## Build and test
 
@@ -16,6 +41,9 @@ build ID plus each binary's byte count and SHA-256 digest.
 
 ```sh
 make test
+# For PC gameplay
+LONK_PROFILE=full-recomp ./build_docker.sh
+# For diagnostics on a new host
 LONK_PROFILE=canary ./build_docker.sh
 # After a successful live canary, build the default observer.
 LONK_PROFILE=observe ./build_docker.sh
@@ -27,8 +55,8 @@ The script checks out pinned exlaunch and builds offline in a pinned
 devkitA64 container. For local devkitA64, libnx and switch-tools with
 the same upstream revision and liblz4, use `make EXLAUNCH_DIR=../exlaunch`.
 See the [SDK compatibility notes](patches/README.md) and
-[GPLv2 distribution notice](LICENSE-EXLAUNCH.md). Both CI and the Docker
-wrapper build all five profiles.
+[GPLv2 distribution notice](LICENSE-EXLAUNCH.md). CI builds all seven profiles. The Docker
+wrapper builds one selected profile per invocation.
 The verifier compares raw or LZ4-decoded segments to the linked ELF,
 checks the 256 KiB NSO BSS limit and requires `DT_INIT` to point to
 `exl_module_init`. It also checks the linked AArch64 text for forbidden
@@ -36,7 +64,7 @@ thread SVCs and checks the recomp probe and its callbacks against the
 allowed SVC list.
 Only a manual workflow run uploads binaries with corresponding source.
 
-## Test sequence
+## Diagnostic test sequence
 
 Use an unused `subsdk9` slot. Put `subsdk9` and `main.npdm` together in
 the emulator mod's `exefs/` or in
@@ -87,6 +115,6 @@ pin mappings against concurrent unmaps.
 
 The unsigned NPDM preserves the stock 49 services, FS mask, save owner,
 stack and system resource size. The canary retains stock kernel capabilities.
-Observation adds only session creation, reply/receive and process map/unmap
+All hooked profiles add only session creation, reply/receive and process map/unmap
 for exlaunch's temporary page aliases. The host-only INI parser is tested
 separately and omitted from all profiles.

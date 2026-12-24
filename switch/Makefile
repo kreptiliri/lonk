@@ -5,19 +5,31 @@ PROGRAM_ID := 0100F2C0115B6000
 LONK_PROFILE ?= observe
 ifeq ($(LONK_PROFILE),canary)
 PROFILE_DEFINE := LONK_PROFILE_CANARY
+ACTIVE_FLAG := 0
 else ifneq ($(filter observe observe-recomp,$(LONK_PROFILE)),)
 PROFILE_DEFINE := LONK_PROFILE_OBSERVE_2DAB68
+ACTIVE_FLAG := 0
 else ifneq ($(filter observe-2dabb8 observe-2dabb8-recomp,$(LONK_PROFILE)),)
 PROFILE_DEFINE := LONK_PROFILE_OBSERVE_2DABB8
+ACTIVE_FLAG := 0
+else ifeq ($(LONK_PROFILE),follow-recomp)
+PROFILE_DEFINE := LONK_PROFILE_FOLLOW_RECOMP
+ACTIVE_FLAG := 1
+else ifeq ($(LONK_PROFILE),full-recomp)
+PROFILE_DEFINE := LONK_PROFILE_FULL_RECOMP
+ACTIVE_FLAG := 1
 else
 $(error Unsupported LONK_PROFILE)
 endif
 ifneq ($(words $(LONK_PROFILE)),1)
 $(error Select a single LONK_PROFILE)
 endif
-PROFILE_FLAGS := -D$(PROFILE_DEFINE)=1 -DLONK_GUEST_ALLOW_ACTIVE=0
+PROFILE_FLAGS := -D$(PROFILE_DEFINE)=1 -DLONK_GUEST_ALLOW_ACTIVE=$(ACTIVE_FLAG)
 ifneq ($(filter %-recomp,$(LONK_PROFILE)),)
 PROFILE_FLAGS += -DLONK_MEM_BOUNDS_ONLY=1
+endif
+ifeq ($(LONK_PROFILE),full-recomp)
+PROFILE_FLAGS += -DLONK_SD_COMMANDS=1
 endif
 
 .PHONY: all stage clean test
@@ -47,6 +59,10 @@ stage:
 	echo '}' >> "$(WORK)/init.cpp"
 	mv "$(WORK)/init.cpp" "$(WORK)/source/lib/init/init.cpp"
 	patch -d "$(WORK)" -p1 -F0 < patches/sdk20.patch
+ifeq ($(LONK_PROFILE),full-recomp)
+	sed 's/ -z defs / /' "$(WORK)/misc/specs/module.specs" > "$(WORK)/module.specs"
+	mv "$(WORK)/module.specs" "$(WORK)/misc/specs/module.specs"
+endif
 	awk '/^entrypoint:/ { print "entrypoint: b exl_exception_entry" } \
 	     /^entrypoint:/,/^    [.]word 0xdeadbeef/ { next } !/^[.]hidden exl_nx_module_runtime/' \
 	    "$(WORK)/source/lib/init/crt0.s" > "$(WORK)/crt0.s"

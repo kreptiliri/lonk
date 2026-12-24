@@ -44,6 +44,11 @@ for profile in CANARY OBSERVE_2DAB68 OBSERVE_2DABB8 OBSERVE_2DAB68_RECOMP OBSERV
         "${objs[@]}" -o "$tmp/hook"
     "$tmp/hook"
 done
+"${cxx[@]}" -std=c++20 "${flags[@]}" -Itests/stubs -DLONK_SWITCH_MOCK_SVC=1 \
+    -DLONK_GUEST_ALLOW_ACTIVE=1 -DLONK_PROFILE_FULL_RECOMP=1 -DLONK_MEM_BOUNDS_ONLY=1 \
+    -DLONK_SD_COMMANDS=1 tests/test_hook.cpp "$tmp/bounds.o" "$tmp/pad_v143.o" -o "$tmp/full"
+"$tmp/full"
+LONK_TEST_MISSING=1 "$tmp/full"
 if [[ $(uname -sm) == "Darwin arm64" ]]; then
     # Use Mach-O directives for the host. Keep the ELF probe body unchanged.
     cat tests/test_probe.s > "$tmp/native.s"
@@ -53,7 +58,8 @@ if [[ $(uname -sm) == "Darwin arm64" ]]; then
     "$tmp/native"
     echo "PASS native arm64 probe stack, LR, GPR, SIMD, NZCV, FPCR and FPSR"
 fi
-for bad in "-DLONK_PROFILE_CANARY -DLONK_PROFILE_OBSERVE_2DAB68" \
+for bad in "-DLONK_PROFILE_OBSERVE_2DAB68 -DLONK_SD_COMMANDS=1" \
+           "-DLONK_PROFILE_CANARY -DLONK_PROFILE_OBSERVE_2DAB68" \
            "-DLONK_PROFILE_CANARY -DLONK_MEM_BOUNDS_ONLY=1" \
            "-DLONK_PROFILE_OBSERVE_2DAB68 -DLONK_GUEST_ALLOW_ACTIVE=1"; do
     read -r -a defs <<< "$bad"
@@ -62,7 +68,7 @@ for bad in "-DLONK_PROFILE_CANARY -DLONK_PROFILE_OBSERVE_2DAB68" \
         echo "accepted invalid probe flags: $bad" >&2
         exit 1
     fi
-    grep -Eq 'Select exactly one verified Lonk profile|canary has no bounds-only observer|Switch probes must use the observe-only core' "$tmp/refusal"
+    grep -Eq 'LONK_SD_COMMANDS is restricted to full-recomp|Select exactly one verified Lonk profile|canary has no bounds-only observer|Switch probes must use the observe-only core' "$tmp/refusal"
 done
 echo "PASS compile-time rejection of mixed profiles and active gameplay"
 python3 -B tests/test_module.py

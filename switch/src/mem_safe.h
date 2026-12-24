@@ -25,6 +25,8 @@ typedef struct {
 typedef struct {
     uint64_t reads, writes, svc_calls, cache_hits, cache_misses;
     uint64_t rejected_reads, rejected_writes;
+    uintptr_t last_miss_addr;
+    size_t last_miss_size;
 } lonk_mem_stats;
 
 /* One owner per context. Counters survive invalidation. */
@@ -45,6 +47,7 @@ int lonk_mem_add_region(lonk_mem_ctx *ctx, uintptr_t base, size_t size, uint32_t
 void lonk_mem_invalidate(void *ctx);
 int lonk_mem_read(void *ctx, uintptr_t address, void *out, size_t size);
 int lonk_mem_write(void *ctx, uintptr_t address, const void *in, size_t size);
+int lonk_mem_check_writable(void *ctx, uintptr_t address, size_t size);
 
 #ifdef __cplusplus
 }

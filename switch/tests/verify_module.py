@@ -8,7 +8,8 @@ from pathlib import Path
 import json
 import struct
 
-PROFILES = ("canary", "observe", "observe-2dabb8", "observe-recomp", "observe-2dabb8-recomp")
+PROFILES = ("canary", "observe", "observe-2dabb8", "observe-recomp", "observe-2dabb8-recomp",
+            "follow-recomp", "full-recomp")
 MANIFEST = "lonk_exefs_manifest.json"
 BSS_LIMIT = 262144
 REACH_SVCS = {0x0b, 0x1e, 0x26, 0x27}
@@ -44,7 +45,16 @@ def payload(nso, i):
     return buf.raw
 
 
-def elf_functions(elf):
+SD_CMD_IMPORTS = {
+    b"_ZN2nn2fs11MountSdCardEPKc",
+    b"_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci",
+    b"_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE",
+    b"_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm",
+    b"_ZN2nn2fs9CloseFileENS0_10FileHandleE",
+}
+
+
+def elf_functions(elf, profile=None):
     # Read defined functions from both SHT_SYMTAB and SHT_DYNSYM.
     offset, = struct.unpack_from("<Q", elf, 40)
     stride, count = struct.unpack_from("<HH", elf, 58)
@@ -59,8 +69,10 @@ def elf_functions(elf):
         check(strings + length <= len(elf), "ELF string table")
         for pos in range(start, start + size, step):
             name, info, _, section, value, length_fn = struct.unpack_from("<IBBHQQ", elf, pos)
-            if kind == 11 and pos != start:
-                check(section, "undefined dynamic symbol in SHT_DYNSYM")
+            if kind == 11 and pos != start and not section:
+                end = elf.find(b"\0", strings + name, strings + length)
+                check(profile == "full-recomp" and end >= 0 and
+                      bytes(elf[strings + name:end]) in SD_CMD_IMPORTS, "undefined dynamic symbol in SHT_DYNSYM")
             if info & 15 == 2 and 0 < section < count:
                 end = elf.find(b"\0", strings + name, strings + length)
                 check(end >= 0, "ELF function name")
@@ -155,28 +167,20 @@ def check_thread_svcs(text):
             raise ValueError(f"forbidden svc #{word >> 5 & 0xffff:#x} at {pc*4:#x}")
 
 
-def check_probe_svcs(text, functions):
-    # Retained C callbacks can be reached through function pointers. The linker
-    # may discard unused helpers such as lonk_mem_write in observe-only builds.
-    required = {b"lonk_probe", b"lonk_probe_tick", b"lonk_mem_read", b"lonk_mem_invalidate",
-                b"lonk_guest_observe_tick", b"lonk_pad_read"}
-    roots = set()
-    sizes = {}
-    found = set()
-    for kind, name, start, size in functions:
-        if kind != 2:  # SHT_SYMTAB only
-            continue
-        if name in required or name.startswith(b"lonk_mem_") or any(
-                callback in name for callback in (b"6now_nsE", b"9log_bytesE")):
-            roots.add(start)
-            found.add(name)
-        if start < len(text):
-            sizes[start] = max(size, sizes.get(start, 0))
-    check(required <= found, f"missing probe symbols {sorted(required - found)}")
-
+def walk_text(text, sizes, roots, *, plt_slots=None, check_svcs=False):
     def inspect_insn(pc, regs, pending):
         word, = struct.unpack_from("<I", text, pc)
-        if word & 0xffe0001f == 0xd4000001:
+        # Check at BR so sized functions and unsized branch targets share the guard.
+        if word == 0xd61f0220 and pc >= 12:  # BR X17
+            adrp, ldr, add = struct.unpack_from("<3I", text, pc - 12)
+            if adrp & 0x9f00001f == 0x90000010 and ldr & 0xffc003ff == 0xf9400211:
+                pages = ((adrp >> 5 & 0x7ffff) << 2) | (adrp >> 29 & 3)
+                page = ((pc - 12) & ~4095) + (((pages ^ 0x100000) - 0x100000) << 12)
+                offset = (ldr >> 10 & 0xfff) * 8
+                check(offset < 4096 and add == 0x91000210 | (offset << 10)
+                      and (plt_slots or {}).get(page + offset) in SD_CMD_IMPORTS,
+                      f"unverified PLT slot at {page + offset:#x}")
+        if check_svcs and word & 0xffe0001f == 0xd4000001:
             svc = word >> 5 & 0xffff
             check(svc in REACH_SVCS, f"reachable svc #{svc:#x} at {pc:#x}")
         target = branch_target(pc, word)
@@ -236,6 +240,38 @@ def check_probe_svcs(text, functions):
                 pc += 4
 
 
+def symtab_sizes(text, functions):
+    sizes = {}
+    for kind, _, start, size in functions:
+        if kind == 2 and start < len(text):
+            sizes[start] = max(size, sizes.get(start, 0))
+    return sizes
+
+
+def check_init_plt(text, functions, init):
+    # DT_INIT may use allowed startup SVCs, but must never reach any PLT stub
+    # (including HOST_FS imports, which are hook-reachable only).
+    walk_text(text, symtab_sizes(text, functions), {init}, plt_slots=None, check_svcs=False)
+
+
+def check_probe_svcs(text, functions, plt_slots=None, *, recomp=True):
+    # Retained C callbacks can be reached through function pointers. The linker
+    # may discard unused helpers such as lonk_mem_write in observe-only builds.
+    required = {b"lonk_probe", b"lonk_probe_tick", b"lonk_mem_read", b"lonk_mem_invalidate",
+                b"lonk_guest_observe_tick", b"lonk_pad_read"}
+    roots = set()
+    found = set()
+    for kind, name, start, _ in functions:
+        if kind != 2:  # SHT_SYMTAB only
+            continue
+        if name in required or name.startswith(b"lonk_mem_") or any(
+                callback in name for callback in (b"6now_nsE", b"9log_bytesE")):
+            roots.add(start)
+            found.add(name)
+    check(required <= found, f"missing probe symbols {sorted(required - found)}")
+    walk_text(text, symtab_sizes(text, functions), roots, plt_slots=plt_slots, check_svcs=recomp)
+
+
 def dynamic_symbols(ro, base, tags):
     """Yield (name, binding, visibility, section, value) from mapped ELF64 rodata."""
     def offset(tag, size):
@@ -247,6 +283,7 @@ def dynamic_symbols(ro, base, tags):
     strings = offset(5, tags[10])
     limit = strings + tags[10]
     symbols = offset(6, 24)
+    check(not any(ro[symbols:symbols+24]), "null dynamic symbol")
     counts = []
     if 4 in tags:  # SysV nchain includes the null symbol and imports.
         buckets, count = struct.unpack_from("<II", ro, offset(4, 8))
@@ -290,7 +327,7 @@ def dynamic_symbols(ro, base, tags):
         yield bytes(ro[strings + name:end]), info >> 4, other & 3, section, value
 
 
-def check_dynamic(ro, base, data, pos):
+def check_dynamic(ro, base, data, pos, profile, data_base, *, plt_slots=None):
     entries = {}
     check(0 <= pos <= len(data)-16, "dynamic offset")
     for i in range(pos, len(data)-15, 16):
@@ -301,9 +338,40 @@ def check_dynamic(ro, base, data, pos):
         entries[key] = value
     else:
         raise ValueError("missing DT_NULL")
-    check(not entries.get(23) and not entries.get(2), "DT_JMPREL/DT_PLTRELSZ")
-    for name, _, _, section, _ in dynamic_symbols(ro, base, entries):
-        check(section, f"undefined dynamic symbol {name!r}")
+    allowed = SD_CMD_IMPORTS if profile == "full-recomp" else set()
+    check(not {17, 18, 19, 35, 36, 37}.intersection(entries), "unexpected REL/RELR table")
+    check(not {7, 8, 9}.intersection(entries) or
+          (entries.get(7) and entries.get(8) and entries.get(9) == 24), "incomplete DT_RELA")
+    check(entries.get(0x6ffffff9, 0) <= entries.get(8, 0) // 24, "DT_RELACOUNT")
+    if allowed:
+        check(entries.get(23) and entries.get(2) == 24 * len(allowed), "DT_JMPREL/DT_PLTRELSZ")
+    else:
+        check(not {23, 2, 20}.intersection(entries), "DT_JMPREL/DT_PLTRELSZ")
+    symbols = [None] + list(dynamic_symbols(ro, base, entries))
+    imports = set()
+    for name, binding, visibility, section, value in symbols[1:]:
+        if not section:
+            check(name in allowed and name not in imports and binding == 1 and not visibility
+                  and not value, f"undefined dynamic symbol {name!r}")
+            imports.add(name)
+    check(imports == allowed, "missing HOST_FS imports")
+    # dynamic_symbols has checked the table bounds, entry sizes and indices.
+    slots = set()
+    for table, size in ((23, 2), (7, 8)):
+        for delta in range(0, entries.get(size, 0), 24):
+            target, kind, index, addend = struct.unpack_from("<QIIq", ro, entries[table] - base + delta)
+            check(data_base <= target <= data_base + len(data) - 8 and not target % 8
+                  and target not in slots, "relocation target")
+            slots.add(target)
+            if table == 23:
+                check(kind == 1026 and index and not symbols[index][3] and not addend
+                      and symbols[index][0] in imports, "unexpected PLT relocation")
+                if plt_slots is not None:
+                    plt_slots[target] = symbols[index][0]
+                imports.remove(symbols[index][0])
+            else:
+                check(kind == 1027 and not index, "expected R_AARCH64_RELATIVE")
+    check(not imports, "missing HOST_FS jump slots")
     return entries
 
 
@@ -349,16 +417,18 @@ def verify(elf, nso, profile=None):
     check(ro[name-base:name_end-base] == struct.pack("<II4s", 0, 4, b"Lonk"), "name")
     check(ro[note-base:note_end-base] == struct.pack("<III4s", 4, 20, 3, b"GNU\0") +
           nso[64:84] and any(nso[64:84]), "GNU build ID")
-    entries = check_dynamic(ro, base, data, dyn-data_base)
+    plt_slots = {}
+    entries = check_dynamic(ro, base, data, dyn-data_base, profile, data_base, plt_slots=plt_slots)
     check(24 in entries or entries.get(30, 0) & 8 or entries.get(0x6ffffffb, 0) & 1, "BIND_NOW")
-    functions = list(elf_functions(elf))
+    functions = list(elf_functions(elf, profile))
     addresses = {addr for _, name, addr, _ in functions if name == b"exl_module_init"}
     check(len(addresses) == 1, "exl_module_init symbol")
     init = addresses.pop()
     check(0 < init <= len(text)-4 and not init % 4 and entries.get(12) == init,
           "DT_INIT != exl_module_init")
-    if profile.endswith("-recomp"):
-        check_probe_svcs(text, functions)
+    check_init_plt(text, functions, init)
+    if profile != "canary":
+        check_probe_svcs(text, functions, plt_slots, recomp=profile.endswith("-recomp"))
     return loads[2][6] - loads[2][5]
 
 
@@ -387,7 +457,7 @@ def check_manifest(directory, profile):
     mod, = struct.unpack_from("<I", text, 4)
     check(mod == base + 24 and ro[24:28] == b"MOD0", "extended MOD0")
     dyn, = struct.unpack_from("<i", ro, 28)
-    check_dynamic(ro, base, payload(nso, 2), mod + dyn - data_base)
+    check_dynamic(ro, base, payload(nso, 2), mod + dyn - data_base, profile, data_base)
 
 
 if __name__ == "__main__":
