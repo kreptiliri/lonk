@@ -20,11 +20,11 @@ twice and he puts on the Yiga set and hunts you down.
   </tr>
 </table>
 
-> Play on **Apple silicon Macs** with [MacNativeGames](https://github.com/ly05010419/MacNativeGames)
-> or **Windows/Linux PCs** with `totk-pc-recomp`. Full gameplay and the floating HUD were
-> verified live on native Windows with `totk-pc-recomp v0.5.4`. Linux has not been live-tested here.
-> Modded Switch hardware and emulators remain unverified.
-> [Get started](#trying-it) · [How he works](docs/how-it-works.md)
+> Play on **Windows/Linux PCs** with `totk-pc-recomp` or **Apple silicon Macs** with
+> [MacNativeGames](https://github.com/ly05010419/MacNativeGames). Full gameplay and the floating
+> HUD were verified live on native Windows (`totk-pc-recomp v0.5.4`) and macOS. Linux, modded
+> Switch hardware, and emulators remain unverified.
+> [Download v3.1](https://github.com/kreptiliri/lonk/releases/latest) · [Get started](#trying-it) · [How he works](docs/how-it-works.md)
 
 ## What he actually does
 
@@ -87,24 +87,45 @@ before copying and keep the test profile separate from the original.
 
 ### Windows (`totk-pc-recomp`) + Floating HUD
 
-1. From the repo root, build the eight RomFS files. Replace the placeholders with your paths.
+1. Download **`Lonk-v3.1-Windows-totk-pc-recomp.zip`** from the
+   [latest release](https://github.com/kreptiliri/lonk/releases/latest) and unzip it. It includes
+   the prebuilt CI-verified `full-recomp` plugin (`mods/Lonk/exefs/`), `LonkPanel.exe`,
+   `Launch Lonk.bat`, and the standalone RomFS builder (`mod-builder/`).
+2. Generate the eight RomFS files locally from your own extracted v1.4.3 RomFS (zero game assets
+   are distributed; needs Python 3 and `zstandard`):
+
+   ```bat
+   python -m pip install zstandard==0.25.0
+   python mod-builder\make_mod.py --standalone "C:\path\to\extracted-v143-romfs" "mods\Lonk\romfs"
+   ```
+
+3. Copy `mods\Lonk\`, `LonkPanel.exe`, and `Launch Lonk.bat` into your `totk-pc-recomp` game
+   folder (next to `totk.exe`, using a copied save profile). Re-run the `totk-pc-recomp`
+   installer once on that folder to lift the Lonk plugin, then double-click **`Launch Lonk.bat`**.
+   **Alt+L** shows or hides the floating panel.
+
+The HUD appends commands to `<game>\profile\sdcard\lonk\commands.txt` and reads live status
+from `<game>\logs\totk.log`. You can also switch modes with **L+R+D-pad** or **Q+R+1/2/3/4**.
+Linux uses the same `mods/Lonk/` ExeFS + RomFS layout without `LonkPanel.exe`.
+
+<details>
+<summary>Building the ExeFS plugin and Windows HUD from source</summary>
+
+1. Build the eight RomFS files from the repo root:
 
    ```sh
    python3 -m pip install zstandard==0.25.0
    python3 mod/make_mod.py --standalone <extracted-v143-romfs> <mod-dir>/romfs
    ```
 
-2. Build [`full-recomp`](switch/README.md#build-and-test). Put its `subsdk9` and `main.npdm`
-   in `<game>/mods/Lonk/exefs/` and the eight files under `<game>/mods/Lonk/romfs/`,
-   preserving subfolders. Run the `totk-pc-recomp` installer to lift the plugin. Repeat this
-   step whenever you replace the module. Linux uses the same mod layout.
-3. On Windows, run [`tools\build_win_panel.bat`](tools/build_win_panel.bat). It compiles
-   [the HUD](tools/lonk_panel_win.cs) with the Windows .NET Framework compiler, with no
-   third-party dependencies. Put `tools\LonkPanel.exe` beside `totk.exe` and launch both.
-   **Alt+L** shows or hides the panel.
+2. Build [`full-recomp`](switch/README.md#build-and-test), place its `subsdk9` and `main.npdm` in
+   `<game>/mods/Lonk/exefs/`, and re-run the `totk-pc-recomp` installer whenever you replace the
+   module.
+3. On Windows, run [`tools\build_win_panel.bat`](tools/build_win_panel.bat) to compile
+   [the HUD](tools/lonk_panel_win.cs) with the built-in .NET Framework `csc.exe` (zero third-party
+   dependencies) and copy `tools\LonkPanel.exe` beside `totk.exe`.
 
-The HUD appends commands to `<game>/profile/sdcard/lonk/commands.txt` and reads live status
-from `<game>/logs/totk.log`. You can also switch modes with **L+R+D-pad** or **Q+R+1/2/3/4**.
+</details>
 
 ### Apple silicon Macs
 
